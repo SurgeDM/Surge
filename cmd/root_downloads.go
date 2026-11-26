@@ -17,6 +17,7 @@ import (
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/orchestrator"
 	"github.com/SurgeDM/Surge/internal/service"
+	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 	"github.com/google/uuid"
@@ -170,7 +171,9 @@ func handleDownloadStatusRequest(w http.ResponseWriter, r *http.Request, service
 
 func handleDuplicateCheck(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		URL string `json:"url"`
+		URL      string `json:"url"`
+		Filename string `json:"filename"`
+		Path     string `json:"path"`
 	}
 	if err := decodeJSONBody(r, &request); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), jsonDecodeErrorStatus(err))
@@ -183,7 +186,31 @@ func handleDuplicateCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	primaryURL, _ := normalizeDownloadTargets(url, nil)
 	exists, _ := resolveDuplicateState(primaryURL)
-	writeJSONResponse(w, http.StatusOK, map[string]bool{"exists": exists})
+	result := struct {
+		Exists  bool   `json:"exists"`
+		MergeID string `json:"merge_id,omitempty"`
+	}{Exists: exists}
+	list, err := store.LoadMasterList()
+	if err == nil && list != nil {
+		for _, d := range list.Downloads {
+			if request.Path != "" && filepath.Clean(request.Path) != filepath.Dir(d.DestPath) {
+				continue
+			}
+			if !orchestrator.MatchesDownloadName(primaryURL, request.Filename, d.Filename) {
+				continue
+			}
+			result.Exists = true
+			if d.URL == primaryURL || (d.Status != "paused" && d.Status != "error") {
+				continue
+			}
+			if result.MergeID != "" {
+				result.MergeID = ""
+				break
+			}
+			result.MergeID = d.ID
+		}
+	}
+	writeJSONResponse(w, http.StatusOK, result)
 }
 
 func decodeAndValidateDownloadRequest(r *http.Request) (DownloadRequest, error) {

@@ -80,6 +80,19 @@ func (m RootModel) updatePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 
 // Update handles messages and updates the model
 func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if result, ok := msg.(mirrorAddedMsg); ok {
+		m.mirrorBusy = false
+		if result.err != nil {
+			m.addStyledLogEntry(logError, "Could not add mirror: "+result.err.Error())
+			return m, nil
+		}
+		m.addStyledLogEntry(logComplete, "Mirror added. Resume to use it.")
+		m.mirrorTargetID = ""
+		m.urlUpdateInput.SetValue("")
+		m.urlUpdateInput.Blur()
+		m.state = DashboardState
+		return m.showNextPendingRequest()
+	}
 	if result, ok := msg.(categoryAssignedMsg); ok {
 		if d := m.FindDownloadByID(result.id); d != nil {
 			d.moving = false

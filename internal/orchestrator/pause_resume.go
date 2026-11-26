@@ -78,6 +78,10 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
 		cfg.ChunkBitmap = saved.ChunkBitmap
 		cfg.ActualChunkSize = saved.ActualChunkSize
 	}
+	if len(saved.Mirrors) > 0 {
+		cfg.Mirrors = saved.Mirrors
+	}
+	cfg.MirrorHeaders = maps.Clone(saved.MirrorHeaders)
 	if len(cfg.Headers) == 0 && len(saved.Headers) > 0 {
 		cfg.Headers = maps.Clone(saved.Headers)
 	}
@@ -88,6 +92,8 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
 // Hot path: download is still in pool memory (same session) - extract config directly.
 // Cold path: download was paused in a prior session, only stored in DB.
 func (mgr *LifecycleManager) Resume(id string) error {
+	mgr.sourceMu.Lock()
+	defer mgr.sourceMu.Unlock()
 	if store.IsMoving(id) {
 		return types.ErrMoving
 	}
@@ -177,6 +183,8 @@ func (mgr *LifecycleManager) Resume(id string) error {
 
 // ResumeBatch resumes multiple paused downloads efficiently.
 func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
+	mgr.sourceMu.Lock()
+	defer mgr.sourceMu.Unlock()
 	errs := make([]error, len(ids))
 
 	if mgr.pool == nil {
@@ -439,10 +447,12 @@ func buildResumeConfig(id, outputPath string, entry *types.DownloadRecord, saved
 
 	var mirrorURLs []string
 	var headers map[string]string
+	var mirrorHeaders map[string]map[string]string
 	var dmState *progress.DownloadProgress
 
 	if savedState != nil {
 		headers = maps.Clone(savedState.Headers)
+		mirrorHeaders = maps.Clone(savedState.MirrorHeaders)
 		dmState = progress.New(id, savedState.TotalSize)
 		dmState.Bytes.Downloaded.Store(savedState.Downloaded)
 		dmState.Bytes.VerifiedProgress.Store(savedState.Downloaded)
@@ -498,6 +508,7 @@ func buildResumeConfig(id, outputPath string, entry *types.DownloadRecord, saved
 		Runtime:         runtime,
 		Mirrors:         mirrorURLs,
 		Headers:         headers,
+		MirrorHeaders:   mirrorHeaders,
 		RateLimit:       rateLimit,
 		RateLimitSet:    rateLimitSet,
 		Tasks:           tasks,

@@ -279,6 +279,19 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if key.Matches(msg, m.keys.Dashboard.AddMirror) {
+		if d := m.GetSelectedDownload(); d != nil {
+			if d.done || d.pausing || (!d.paused && d.err == nil) {
+				m.addStyledLogEntry(logError, "Pause the download before adding a mirror")
+				return m, nil
+			}
+			m.mirrorTargetID = d.ID
+			m.state = URLUpdateState
+			m.urlUpdateInput.SetValue("")
+			return m, m.urlUpdateInput.Focus()
+		}
+	}
+
 	// Refresh URL
 	if key.Matches(msg, m.keys.Dashboard.Refresh) {
 		if d := m.GetSelectedDownload(); d != nil {

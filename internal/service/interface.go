@@ -70,3 +70,8 @@ type DownloadService interface {
 type CategoryService interface {
 	AssignCategory(id, category string, move bool) error
 }
+
+// MirrorService is implemented by backends that can attach a source.
+type MirrorService interface {
+	AddMirror(ctx context.Context, id, source string, headers map[string]string) error
+}

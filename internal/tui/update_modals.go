@@ -166,6 +166,14 @@ func (m RootModel) updateSpeedLimits(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m RootModel) updateDuplicateWarning(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.mirrorBusy {
+		return m, nil
+	}
+	if key.Matches(msg, m.keys.Duplicate.Merge) {
+		if target := m.mergeTarget(); target != "" {
+			return m.addMirror(target, m.pendingURL, m.pendingHeaders)
+		}
+	}
 	if key.Matches(msg, m.keys.Duplicate.Continue) {
 		// Continue anyway - startDownload handles unique filename generation
 		m.state = DashboardState
@@ -309,8 +317,12 @@ func (m RootModel) updateBatchConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 }
 
 func (m RootModel) updateURLUpdate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.mirrorBusy {
+		return m, nil
+	}
 	if key.Matches(msg, m.keys.Input.Esc) {
 		m.state = DashboardState
+		m.mirrorTargetID = ""
 		m.urlUpdateInput.SetValue("")
 		m.urlUpdateInput.Blur()
 		return m, nil
@@ -318,6 +330,9 @@ func (m RootModel) updateURLUpdate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, m.keys.Input.Enter) {
 		newURL := strings.TrimSpace(m.urlUpdateInput.Value())
 		if newURL != "" {
+			if m.mirrorTargetID != "" {
+				return m.addMirror(m.mirrorTargetID, newURL, nil)
+			}
 			if d := m.GetSelectedDownload(); d != nil {
 				if err := m.Service.UpdateURL(d.ID, newURL); err != nil {
 					m.addStyledLogEntry(logError, fmt.Sprintf("\u2716 Failed to update URL: %s", err.Error()))
@@ -328,6 +343,7 @@ func (m RootModel) updateURLUpdate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.state = DashboardState
+		m.mirrorTargetID = ""
 		m.urlUpdateInput.SetValue("")
 		m.urlUpdateInput.Blur()
 		return m, nil

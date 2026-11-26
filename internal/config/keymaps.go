@@ -50,6 +50,7 @@ type DashboardKeyMap struct {
 	Search           key.Binding
 	Pause            key.Binding
 	Refresh          key.Binding
+	AddMirror        key.Binding
 	Delete           key.Binding
 	PurgeFile        key.Binding
 	Settings         key.Binding
@@ -100,6 +101,7 @@ type FilePickerKeyMap struct {
 
 // DuplicateKeyMap defines keybindings for duplicate warning
 type DuplicateKeyMap struct {
+	Merge    key.Binding
 	Continue key.Binding
 	Focus    key.Binding
 	Cancel   key.Binding
@@ -520,6 +522,7 @@ func DefaultKeyMap() *KeyMap {
 				key.WithKeys("p"),
 				key.WithHelp("p", "pause/resume"),
 			),
+			AddMirror: key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "add mirror")),
 			Refresh: key.NewBinding(
 				key.WithKeys("r"),
 				key.WithHelp("r", "refresh url"),
@@ -668,6 +671,7 @@ func DefaultKeyMap() *KeyMap {
 			),
 		},
 		Duplicate: DuplicateKeyMap{
+			Merge: key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "merge")),
 			Continue: key.NewBinding(
 				key.WithKeys("c", "C", "enter"),
 				key.WithHelp("c/enter", "continue"),
@@ -867,7 +871,7 @@ func (k DashboardKeyMap) ShortHelp() []key.Binding {
 func (k DashboardKeyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.TabAll, k.TabQueued, k.TabActive, k.TabDone, k.NextTab, k.PrevTab},
-		{k.Add, k.AddFromClipboard, k.BatchImport, k.Search, k.CategoryFilter, k.AssignCategory, k.Pause, k.Refresh, k.Delete, k.PurgeFile, k.Settings, k.SpeedLimits, k.PinTab},
+		{k.Add, k.AddFromClipboard, k.BatchImport, k.Search, k.CategoryFilter, k.AssignCategory, k.Pause, k.Refresh, k.AddMirror, k.Delete, k.PurgeFile, k.Settings, k.SpeedLimits, k.PinTab},
 		{k.Log, k.CopyURL, k.CopyID, k.OpenFile, k.OpenFolder, k.ToggleHelp, k.ReportBug, k.Quit},
 	}
 }
@@ -889,11 +893,11 @@ func (k FilePickerKeyMap) FullHelp() [][]key.Binding {
 }
 
 func (k DuplicateKeyMap) ShortHelp() []key.Binding {
-	return []key.Binding{k.Continue, k.Focus, k.Cancel}
+	return []key.Binding{k.Continue, k.Focus, k.Cancel, k.Merge}
 }
 
 func (k DuplicateKeyMap) FullHelp() [][]key.Binding {
-	return [][]key.Binding{{k.Continue, k.Focus, k.Cancel}}
+	return [][]key.Binding{{k.Continue, k.Focus, k.Cancel, k.Merge}}
 }
 
 func (k ExtensionKeyMap) ShortHelp() []key.Binding {

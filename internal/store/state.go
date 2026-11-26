@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,6 +68,7 @@ type persistedDetailRecord struct {
 	RateLimitSet    bool
 	Workers         int
 	MinChunkSize    int64
+	MirrorHeaders   map[string]map[string]string
 	Headers         map[string]string
 }
 
@@ -102,6 +104,7 @@ func toPersistedDetail(state *types.DownloadRecord) *persistedDetailRecord {
 		RateLimitSet:    state.RateLimitSet,
 		Workers:         state.Workers,
 		MinChunkSize:    state.MinChunkSize,
+		MirrorHeaders:   maps.Clone(state.MirrorHeaders),
 		Headers:         maps.Clone(state.Headers),
 	}
 }
@@ -138,6 +141,7 @@ func fromPersistedDetail(state *persistedDetailRecord) *types.DownloadRecord {
 		RateLimitSet:    state.RateLimitSet,
 		Workers:         state.Workers,
 		MinChunkSize:    state.MinChunkSize,
+		MirrorHeaders:   maps.Clone(state.MirrorHeaders),
 		Headers:         maps.Clone(state.Headers),
 	}
 }
@@ -496,6 +500,7 @@ func LoadMasterList() (*types.MasterList, error) {
 
 func sanitizeMasterDownload(download *types.DownloadRecord) {
 	download.Headers = nil
+	download.MirrorHeaders = nil
 	download.ProgressCh = nil
 	download.ProgressState = nil
 	download.Runtime = nil
@@ -1335,4 +1340,52 @@ func HasPendingPostDownloadWork() bool {
 		}
 	}
 	return false
+}
+
+// AttachMirror updates only the resume snapshot. The master record and partial
+// file retain their existing identity and progress.
+func AttachMirror(id, source string, size int64, headers map[string]string) error {
+	masterMu.Lock()
+	defer masterMu.Unlock()
+	if movingDownloads[id] {
+		return types.ErrMoving
+	}
+	list, err := loadMasterListUnlocked()
+	if err != nil {
+		return err
+	}
+	for _, entry := range list.Downloads {
+		if entry.ID != id {
+			continue
+		}
+		if entry.Status != "paused" && entry.Status != "error" {
+			return fmt.Errorf("pause the download before adding a mirror")
+		}
+		if entry.TotalSize <= 0 || entry.TotalSize != size {
+			return fmt.Errorf("mirror size does not match the existing download")
+		}
+		if source == entry.URL {
+			return fmt.Errorf("this is the primary URL; use Refresh URL to replace it")
+		}
+		path, err := getDetailPath(baseDir, id)
+		if err != nil {
+			return err
+		}
+		var detail DetailState
+		if err := loadGob(path, &detail); err != nil || detail.State == nil {
+			return fmt.Errorf("download has no saved resume state")
+		}
+		if len(detail.State.Tasks) == 0 {
+			return fmt.Errorf("download has no saved byte ranges to resume")
+		}
+		if detail.State.MirrorHeaders == nil {
+			detail.State.MirrorHeaders = make(map[string]map[string]string)
+		}
+		detail.State.MirrorHeaders[source] = maps.Clone(headers)
+		if !slices.Contains(detail.State.Mirrors, source) {
+			detail.State.Mirrors = append(detail.State.Mirrors, source)
+		}
+		return atomicWrite(path, detail)
+	}
+	return types.ErrNotFound
 }

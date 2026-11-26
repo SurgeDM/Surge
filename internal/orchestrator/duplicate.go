@@ -56,3 +56,12 @@ func CheckForDuplicate(url string, activeDownloads func() map[string]*types.Down
 
 	return nil
 }
+
+// MatchesDownloadName uses an explicit filename when available and otherwise
+// falls back to the URL path. It identifies candidates, not content identity.
+func MatchesDownloadName(source, filename, existing string) bool {
+	if filename == "" {
+		filename = InferFilenameFromURL(source)
+	}
+	return filename != "" && filename == existing
+}

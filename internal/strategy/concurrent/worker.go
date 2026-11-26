@@ -432,7 +432,11 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 	task := activeTask.Task
 
 	// Apply custom headers first (from browser extension: cookies, auth, referer, etc.)
-	for key, val := range d.Headers {
+	headers := d.Headers
+	if rawurl != d.URL {
+		headers = d.MirrorHeaders[rawurl]
+	}
+	for key, val := range headers {
 		// Set the range ourselves and request unencoded file bytes.
 		if !strings.EqualFold(key, "Range") && !strings.EqualFold(key, "Accept-Encoding") {
 			req.Header.Set(key, val)

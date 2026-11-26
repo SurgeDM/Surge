@@ -42,7 +42,7 @@ func (m RootModel) handleDownloadRequestMsg(msg types.DownloadEvent, queueIfBusy
 		isDefaultPath = false
 	}
 
-	duplicate := m.checkForDuplicate(msg.URL)
+	duplicate := m.checkForDuplicateSource(msg.URL, msg.Filename, msg.Path)
 	m.pendingSkipDuplicateWarning = msg.SkipDuplicateWarning
 
 	if duplicate != nil && config.Resolve[bool](m.Settings.General.WarnOnDuplicate) && !msg.SkipDuplicateWarning {

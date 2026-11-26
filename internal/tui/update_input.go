@@ -112,7 +112,7 @@ func (m RootModel) submitInputForm() (tea.Model, tea.Cmd) {
 	// Check if pending headers were populated from cURL parser
 	headers := m.pendingHeaders
 
-	if d := m.checkForDuplicate(url); d != nil {
+	if d := m.checkForDuplicateSource(url, filename, path); d != nil {
 		m.pendingDownloadID = ""
 		m.pendingURL = url
 		m.pendingMirrors = mirrors
@@ -184,7 +184,7 @@ func (m RootModel) updateExtensionConfirmation(msg tea.KeyPressMsg) (tea.Model, 
 		}
 
 		if !m.pendingSkipDuplicateWarning {
-			if d := m.checkForDuplicate(m.pendingURL); d != nil {
+			if d := m.checkForDuplicateSource(m.pendingURL, m.pendingFilename, m.pendingPath); d != nil {
 				utils.Debug("Duplicate download detected after confirmation for host %s", utils.URLHostForLog(m.pendingURL))
 				m.duplicateInfo = d.Filename
 				m.state = DuplicateWarningState

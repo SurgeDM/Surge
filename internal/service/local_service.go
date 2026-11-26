@@ -719,3 +719,10 @@ func statusFromDownloadRecord(entry types.DownloadRecord) types.DownloadStatus {
 }
 
 func (s *LocalDownloadService) SupportsArtifactPolicies() bool { return s.lifecycle != nil }
+
+func (s *LocalDownloadService) AddMirror(ctx context.Context, id, source string, headers map[string]string) error {
+	if s.lifecycle == nil {
+		return types.ErrServiceUnavailable
+	}
+	return s.lifecycle.AddMirror(ctx, id, source, headers)
+}

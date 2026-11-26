@@ -248,6 +248,8 @@ type RootModel struct {
 	pendingBatchRequestQueue []types.DownloadEvent
 	batchFilePath            string // Path to the batch file
 
+	mirrorTargetID string
+	mirrorBusy     bool
 	// URL Refresh
 	urlUpdateInput textinput.Model // Text input for updating URL
 

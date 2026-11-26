@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -220,7 +221,12 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		if len(mirrors) > 0 {
 			utils.Debug("Probing %d mirrors", len(mirrors))
 			// Always check primary + mirrors to ensure we are using the best set
-			allToCheck := append([]string{cfg.URL}, mirrors...)
+			allToCheck := []string{cfg.URL}
+			for _, source := range mirrors {
+				if _, added := cfg.MirrorHeaders[source]; !added {
+					allToCheck = append(allToCheck, source)
+				}
+			}
 			runCfg := &types.RuntimeConfig{
 				ProxyURL:  cfg.Runtime.ProxyURL,
 				CustomDNS: cfg.Runtime.CustomDNS,
@@ -238,11 +244,24 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 					activeMirrors = append(activeMirrors, v)
 				}
 			}
+			for _, source := range mirrors {
+				headers, added := cfg.MirrorHeaders[source]
+				if !added || source == cfg.URL || slices.Contains(activeMirrors, source) {
+					continue
+				}
+				probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				pr, err := probe.ProbeServerWithProxy(probeCtx, source, "", headers, cfg.Runtime)
+				cancel()
+				if err == nil && pr.SupportsRange && pr.FileSize == effectiveTotalSize {
+					activeMirrors = append(activeMirrors, source)
+				}
+			}
 			utils.Debug("Found %d active mirrors from %d candidates", len(activeMirrors), len(mirrors))
 		}
 
 		d := concurrent.NewConcurrentDownloader(cfg.ID, cfg.ProgressCh, progState, cfg.Runtime)
 		d.ImportThrottleState(cfg)
+		d.MirrorHeaders = cfg.MirrorHeaders
 		d.Headers = cfg.Headers // Forward custom headers from browser extension
 		d.Limiter = cfg.Limiter
 		d.RateLimitBps = cfg.RateLimit

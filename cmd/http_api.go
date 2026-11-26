@@ -376,6 +376,27 @@ func registerHTTPRoutes(mux *http.ServeMux, port int, defaultOutputDir string, s
 		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "updated"})
 	})))
 
+	mux.HandleFunc("/mirror", requireMethod(http.MethodPut, withRequiredID(func(w http.ResponseWriter, r *http.Request, id string) {
+		backend, ok := service.(downloadservice.MirrorService)
+		if !ok {
+			http.Error(w, "Adding mirrors is unsupported", http.StatusNotImplemented)
+			return
+		}
+		var req struct {
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		}
+		if err := decodeJSONBody(r, &req); err != nil {
+			http.Error(w, "Invalid request body", jsonDecodeErrorStatus(err))
+			return
+		}
+		if err := backend.AddMirror(r.Context(), id, strings.TrimSpace(req.URL), req.Headers); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "updated"})
+	})))
+
 	mux.HandleFunc("/update-url", requireMethod(http.MethodPut, withRequiredID(func(w http.ResponseWriter, r *http.Request, id string) {
 		var req map[string]string
 		if err := decodeJSONBody(r, &req); err != nil {

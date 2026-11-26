@@ -31,6 +31,7 @@ import (
 type IsNameActiveFunc func(dir, name string) bool
 
 type LifecycleManager struct {
+	sourceMu            sync.Mutex
 	settings            *config.Settings
 	settingsMu          sync.RWMutex
 	settingsRefreshedAt time.Time

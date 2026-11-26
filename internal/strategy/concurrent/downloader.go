@@ -42,6 +42,7 @@ type ConcurrentDownloader struct {
 	RateLimitSet       bool
 	TotalSize          int64
 	bufPool            sync.Pool
+	MirrorHeaders      map[string]map[string]string
 	Headers            map[string]string // Custom HTTP headers from browser (cookies, auth, etc.)
 	hostLimiter        *transport.HostRateLimiter
 	workerHosts        []string
@@ -834,6 +835,7 @@ func (d *ConcurrentDownloader) saveStateSnapshot(destPath string, fileSize int64
 		Workers:         d.Runtime.GetWorkers(),
 		MinChunkSize:    d.Runtime.GetMinChunkSize(),
 		Headers:         maps.Clone(d.Headers),
+		MirrorHeaders:   maps.Clone(d.MirrorHeaders),
 	}
 
 	d.State.SetPendingResumeState(s)

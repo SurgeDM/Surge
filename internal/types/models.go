@@ -81,14 +81,15 @@ type DownloadRecord struct {
 	// Runtime / Transient Configuration. The store controls persistence with
 	// explicit projections because encoding/gob ignores struct tags. Headers are
 	// retained only in per-download detail state for authenticated resumes.
-	IsResume           bool                 `json:"-"`
-	ProgressCh         chan<- DownloadEvent `json:"-"`
-	ProgressState      interface{}          `json:"-"` // typically *progress.DownloadProgress
-	Runtime            *RuntimeConfig       `json:"-"`
-	Headers            map[string]string    `json:"-"`
-	Limiter            ByteLimiter          `json:"-"`
-	IsExplicitCategory bool                 `json:"-"`
-	SupportsRange      bool                 `json:"-"`
+	IsResume           bool                         `json:"-"`
+	ProgressCh         chan<- DownloadEvent         `json:"-"`
+	ProgressState      interface{}                  `json:"-"` // typically *progress.DownloadProgress
+	Runtime            *RuntimeConfig               `json:"-"`
+	MirrorHeaders      map[string]map[string]string `json:"-"`
+	Headers            map[string]string            `json:"-"`
+	Limiter            ByteLimiter                  `json:"-"`
+	IsExplicitCategory bool                         `json:"-"`
+	SupportsRange      bool                         `json:"-"`
 }
 
 // MasterList holds all tracked downloads.
