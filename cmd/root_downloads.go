@@ -200,7 +200,7 @@ func handleDuplicateCheck(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			result.Exists = true
-			if d.URL == primaryURL || (d.Status != "paused" && d.Status != "error") {
+			if d.Status != "error" && (d.Status != "paused" || d.URL == primaryURL) {
 				continue
 			}
 			if result.MergeID != "" {

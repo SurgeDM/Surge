@@ -73,5 +73,5 @@ type CategoryService interface {
 
 // MirrorService is implemented by backends that can attach a source.
 type MirrorService interface {
-	AddMirror(ctx context.Context, id, source string, headers map[string]string) error
+	AddMirror(ctx context.Context, id, source string, headers map[string]string, merge bool) error
 }

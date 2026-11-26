@@ -250,6 +250,7 @@ type RootModel struct {
 
 	mirrorTargetID string
 	mirrorBusy     bool
+	mirrorError    string
 	// URL Refresh
 	urlUpdateInput textinput.Model // Text input for updating URL
 

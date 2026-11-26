@@ -1344,7 +1344,7 @@ func HasPendingPostDownloadWork() bool {
 
 // AttachMirror updates only the resume snapshot. The master record and partial
 // file retain their existing identity and progress.
-func AttachMirror(id, source string, size int64, headers map[string]string) error {
+func AttachMirror(id, source string, size int64, headers map[string]string, merge bool) error {
 	masterMu.Lock()
 	defer masterMu.Unlock()
 	if movingDownloads[id] {
@@ -1354,7 +1354,7 @@ func AttachMirror(id, source string, size int64, headers map[string]string) erro
 	if err != nil {
 		return err
 	}
-	for _, entry := range list.Downloads {
+	for i, entry := range list.Downloads {
 		if entry.ID != id {
 			continue
 		}
@@ -1364,7 +1364,8 @@ func AttachMirror(id, source string, size int64, headers map[string]string) erro
 		if entry.TotalSize <= 0 || entry.TotalSize != size {
 			return fmt.Errorf("mirror size does not match the existing download")
 		}
-		if source == entry.URL {
+		replacePrimary := merge && entry.Status == "error"
+		if source == entry.URL && !replacePrimary {
 			return fmt.Errorf("this is the primary URL; use Refresh URL to replace it")
 		}
 		path, err := getDetailPath(baseDir, id)
@@ -1373,7 +1374,32 @@ func AttachMirror(id, source string, size int64, headers map[string]string) erro
 		}
 		var detail DetailState
 		if err := loadGob(path, &detail); err != nil || detail.State == nil {
-			return fmt.Errorf("download has no saved resume state")
+			if !replacePrimary || entry.Downloaded != 0 || !os.IsNotExist(err) {
+				return fmt.Errorf("download has no saved resume state")
+			}
+			detail = DetailState{Version: 2, State: toPersistedDetail(&entry)}
+		}
+		if replacePrimary {
+			previous := *detail.State
+			detail.State.URL = source
+			detail.State.URLHash = URLHash(source)
+			detail.State.Headers = maps.Clone(headers)
+			detail.State.Mirrors = slices.DeleteFunc(slices.Clone(previous.Mirrors), func(candidate string) bool {
+				return candidate == entry.URL || candidate == source
+			})
+			detail.State.MirrorHeaders = maps.Clone(previous.MirrorHeaders)
+			delete(detail.State.MirrorHeaders, entry.URL)
+			delete(detail.State.MirrorHeaders, source)
+			if err := atomicWrite(path, detail); err != nil {
+				return err
+			}
+			list.Downloads[i].URL = source
+			list.Downloads[i].URLHash = URLHash(source)
+			if err := saveMasterListLocked(list); err != nil {
+				detail.State = &previous
+				return errors.Join(err, atomicWrite(path, detail))
+			}
+			return nil
 		}
 		if len(detail.State.Tasks) == 0 {
 			return fmt.Errorf("download has no saved byte ranges to resume")

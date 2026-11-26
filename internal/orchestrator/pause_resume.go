@@ -65,6 +65,13 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
 	if cfg.URL == "" || cfg.DestPath == "" {
 		return
 	}
+	if entry, err := store.GetDownload(cfg.ID); err == nil && entry != nil && cfg.URL != entry.URL {
+		cfg.URL = entry.URL
+		cfg.Headers = nil
+		if cfg.ProgressState != nil {
+			progress.CfgProgress(cfg).SetURL(entry.URL)
+		}
+	}
 	saved, err := store.LoadState(cfg.URL, cfg.DestPath)
 	if err != nil || saved == nil {
 		return
@@ -78,7 +85,7 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
 		cfg.ChunkBitmap = saved.ChunkBitmap
 		cfg.ActualChunkSize = saved.ActualChunkSize
 	}
-	if len(saved.Mirrors) > 0 {
+	if len(saved.Mirrors) > 0 || saved.MirrorHeaders != nil {
 		cfg.Mirrors = saved.Mirrors
 	}
 	cfg.MirrorHeaders = maps.Clone(saved.MirrorHeaders)

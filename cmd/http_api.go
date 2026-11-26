@@ -385,12 +385,13 @@ func registerHTTPRoutes(mux *http.ServeMux, port int, defaultOutputDir string, s
 		var req struct {
 			URL     string            `json:"url"`
 			Headers map[string]string `json:"headers"`
+			Merge   bool              `json:"merge"`
 		}
 		if err := decodeJSONBody(r, &req); err != nil {
 			http.Error(w, "Invalid request body", jsonDecodeErrorStatus(err))
 			return
 		}
-		if err := backend.AddMirror(r.Context(), id, strings.TrimSpace(req.URL), req.Headers); err != nil {
+		if err := backend.AddMirror(r.Context(), id, strings.TrimSpace(req.URL), req.Headers, req.Merge); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}

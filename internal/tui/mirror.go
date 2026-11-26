@@ -36,7 +36,7 @@ func (m RootModel) mergeTarget() string {
 	}
 	var target string
 	for _, d := range m.downloads {
-		if d.done || d.pausing || (!d.paused && d.err == nil) || d.URL == m.pendingURL ||
+		if d.done || d.pausing || (!d.paused && d.err == nil) || (d.err == nil && d.URL == m.pendingURL) ||
 			!matchesDownloadDestination(m.pendingURL, m.pendingFilename, m.pendingPath, d) {
 			continue
 		}
@@ -57,7 +57,8 @@ func (m RootModel) addMirror(id, source string, headers map[string]string) (tea.
 		return m, nil
 	}
 	m.mirrorBusy = true
+	m.mirrorError = ""
 	return m, func() tea.Msg {
-		return mirrorAddedMsg{backend.AddMirror(context.Background(), id, source, headers)}
+		return mirrorAddedMsg{backend.AddMirror(context.Background(), id, source, headers, m.state == DuplicateWarningState)}
 	}
 }

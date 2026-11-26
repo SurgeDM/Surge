@@ -186,6 +186,14 @@ func (m RootModel) View() tea.View {
 	}
 
 	if m.state == DuplicateWarningState {
+		duplicateDetail := m.duplicateInfo
+		if m.mirrorBusy {
+			duplicateDetail = "Checking the new source..."
+		} else if m.mirrorError != "" {
+			duplicateDetail = m.mirrorError
+		} else if m.mergeTarget() != "" {
+			duplicateDetail += "\nMerge only if both links serve the same file."
+		}
 		keys := m.keys.Duplicate
 		if m.mergeTarget() == "" {
 			keys.Merge.SetEnabled(false)
@@ -193,7 +201,7 @@ func (m RootModel) View() tea.View {
 		modal := components.ConfirmationModal{
 			Title:       "\u26a0 Duplicate Detected",
 			Message:     "A download with this URL or filename already exists",
-			Detail:      m.duplicateInfo,
+			Detail:      duplicateDetail,
 			Keys:        keys,
 			Help:        m.help,
 			BorderColor: colors.Pink(),

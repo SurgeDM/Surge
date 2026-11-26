@@ -590,8 +590,8 @@ func (s *RemoteDownloadService) AssignCategory(id, category string, move bool) e
 	return nil
 }
 
-func (s *RemoteDownloadService) AddMirror(_ context.Context, id, source string, headers map[string]string) error {
-	resp, err := s.doRequest("PUT", "/mirror?id="+url.QueryEscape(id), map[string]any{"url": source, "headers": headers})
+func (s *RemoteDownloadService) AddMirror(ctx context.Context, id, source string, headers map[string]string, merge bool) error {
+	resp, err := s.doRequestWithContext(ctx, "PUT", "/mirror?id="+url.QueryEscape(id), map[string]any{"url": source, "headers": headers, "merge": merge})
 	if err != nil {
 		return err
 	}

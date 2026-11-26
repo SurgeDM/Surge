@@ -175,6 +175,7 @@ func (m RootModel) updateDuplicateWarning(msg tea.KeyPressMsg) (tea.Model, tea.C
 		}
 	}
 	if key.Matches(msg, m.keys.Duplicate.Continue) {
+		m.mirrorError = ""
 		// Continue anyway - startDownload handles unique filename generation
 		m.state = DashboardState
 		updated, cmd := m.startDownload(m.pendingURL, m.pendingMirrors, m.pendingHeaders, m.pendingPath, m.pendingIsDefaultPath, m.pendingFilename, m.pendingDownloadID, m.pendingWorkers, m.pendingMinChunkSize)
@@ -182,11 +183,13 @@ func (m RootModel) updateDuplicateWarning(msg tea.KeyPressMsg) (tea.Model, tea.C
 		return nextModel, tea.Batch(cmd, nextCmd)
 	}
 	if key.Matches(msg, m.keys.Duplicate.Cancel) {
+		m.mirrorError = ""
 		// Cancel - don't add
 		m.state = DashboardState
 		return m.showNextPendingRequest()
 	}
 	if key.Matches(msg, m.keys.Duplicate.Focus) {
+		m.mirrorError = ""
 		// Focus existing download - find it and select in list
 		for i, d := range m.getFilteredDownloads() {
 			if d.URL == m.pendingURL {

@@ -1914,3 +1914,47 @@ func TestCategoryCopyDiscardsDestinationIfRecordChanged(t *testing.T) {
 		t.Fatal("reservation leaked after conflict")
 	}
 }
+
+func TestAttachMirrorPreservesResumeStateAndReplacesErroredPrimary(t *testing.T) {
+	dir := setupTestDB(t)
+	defer CloseDB()
+
+	const primary = "https://example.com/file.zip?expired"
+	const mirror = "https://mirror.example.com/file.zip"
+	const replacement = "https://example.com/file.zip?fresh"
+	entry := types.DownloadRecord{
+		ID: "source-test", URL: primary, Filename: "file.zip", DestPath: filepath.Join(dir, "file.zip"),
+		Status: "paused", TotalSize: 1000, Downloaded: 100,
+		Mirrors: []string{primary}, Tasks: []types.Task{{Offset: 100, Length: 900}},
+		Headers: map[string]string{"Authorization": "old"},
+	}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveState(entry.URL, entry.DestPath, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := AttachMirror(entry.ID, mirror, 999, nil, false); err == nil {
+		t.Fatal("accepted a mirror of a different size")
+	}
+	if err := AttachMirror(entry.ID, mirror, 1000, map[string]string{"Authorization": "mirror"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateStatus(entry.ID, "error"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AttachMirror(entry.ID, replacement, 1000, map[string]string{"Authorization": "fresh"}, true); err != nil {
+		t.Fatal(err)
+	}
+	state, err := LoadState(replacement, entry.DestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.URL != replacement || state.Downloaded != 100 || len(state.Tasks) != 1 || state.Tasks[0].Offset != 100 {
+		t.Fatal("merge lost the replacement URL or resume progress")
+	}
+	if len(state.Mirrors) != 1 || state.Mirrors[0] != mirror ||
+		state.MirrorHeaders[mirror]["Authorization"] != "mirror" || state.Headers["Authorization"] != "fresh" {
+		t.Fatal("merge did not preserve the other mirror and scope source credentials")
+	}
+}

@@ -83,10 +83,11 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if result, ok := msg.(mirrorAddedMsg); ok {
 		m.mirrorBusy = false
 		if result.err != nil {
-			m.addStyledLogEntry(logError, "Could not add mirror: "+result.err.Error())
+			m.mirrorError = result.err.Error()
+			m.addStyledLogEntry(logError, "Could not save source: "+m.mirrorError)
 			return m, nil
 		}
-		m.addStyledLogEntry(logComplete, "Mirror added. Resume to use it.")
+		m.addStyledLogEntry(logComplete, "Download source saved. Resume to use it.")
 		m.mirrorTargetID = ""
 		m.urlUpdateInput.SetValue("")
 		m.urlUpdateInput.Blur()

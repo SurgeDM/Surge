@@ -12,7 +12,7 @@ import (
 )
 
 // AddMirror attaches a range-capable source to a stopped download.
-func (mgr *LifecycleManager) AddMirror(ctx context.Context, id, source string, headers map[string]string) error {
+func (mgr *LifecycleManager) AddMirror(ctx context.Context, id, source string, headers map[string]string, merge bool) error {
 	u, err := url.Parse(source)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return errors.New("enter a valid HTTP or HTTPS mirror URL")
@@ -34,5 +34,5 @@ func (mgr *LifecycleManager) AddMirror(ctx context.Context, id, source string, h
 			return fmt.Errorf("pause the download before adding a mirror")
 		}
 	}
-	return store.AttachMirror(id, source, pr.FileSize, headers)
+	return store.AttachMirror(id, source, pr.FileSize, headers, merge)
 }
