@@ -1063,13 +1063,15 @@ body {
   border: none;
 }
 
+.modal-btn:disabled { opacity: 0.5; cursor: default; }
+
 .modal-btn-secondary {
   background: var(--bg-surface);
   color: var(--text-secondary);
   border: 1px solid var(--border-default);
 }
 
-.modal-btn-secondary:hover {
+.modal-btn-secondary:enabled:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
   border-color: var(--accent-primary);
@@ -1081,7 +1083,7 @@ body {
   box-shadow: 0 2px 8px rgba(255, 121, 198, 0.3);
 }
 
-.modal-btn-primary:hover {
+.modal-btn-primary:enabled:hover {
   transform: translateY(-1px);
   box-shadow: 0 4px 12px rgba(255, 121, 198, 0.4);
 }

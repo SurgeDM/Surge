@@ -76,10 +76,14 @@ export default function DuplicateModal() {
         <h2 class="modal-title">Duplicate Download</h2>
         <p class="modal-message">A download with this URL or filename already exists.</p>
         <p class="modal-filename" id="duplicateFilename">{filename()}</p>
-        {mergeId() && <p class="modal-message">Merge adds this link to a paused download or replaces the primary link on an errored download. Both links must serve the same file.</p>}
+        <p class="modal-message">
+          {mergeId()
+            ? 'Merge adds this link to a paused download or replaces the primary link on an errored download. Both links must serve the same file.'
+            : 'Merge needs one matching paused or errored download. For a paused download, use a different link to the same file.'}
+        </p>
         {error() && <p class="modal-message" role="alert">{error()}</p>}
         <div class="modal-actions">
-          {mergeId() && <button class="modal-btn modal-btn-secondary" disabled={busy()} onClick={handleMerge}>{busy() ? 'Checking…' : 'Merge'}</button>}
+          <button class="modal-btn modal-btn-secondary" disabled={busy() || !mergeId()} onClick={handleMerge}>{busy() ? 'Checking…' : 'Merge'}</button>
           <button class="modal-btn modal-btn-secondary" id="duplicateSkip" disabled={busy()} onClick={handleSkip}>Skip</button>
           <button class="modal-btn modal-btn-primary" id="duplicateConfirm" disabled={busy()} onClick={handleConfirm}>Download Anyway</button>
         </div>
