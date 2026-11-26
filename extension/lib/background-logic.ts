@@ -1,4 +1,5 @@
 export interface PendingDup {
+  mergeId?: string;
   url: string;
   filename: string;
   directory: string;
@@ -155,6 +156,7 @@ export async function openEventStream(
 }
 
 interface QueueDuplicateDownloadOptions {
+  mergeId?: string;
   pendingDuplicates: Map<string, PendingDup>;
   pendingId: string;
   url: string;
@@ -164,7 +166,7 @@ interface QueueDuplicateDownloadOptions {
   persistPendingDuplicates: () => Promise<unknown>;
   updateBadge: () => void;
   openPopup: () => Promise<void>;
-  sendPrompt: (message: { type: 'promptDuplicate'; id: string; filename: string }) => Promise<unknown>;
+  sendPrompt: (message: { type: 'promptDuplicate'; id: string; filename: string; mergeId?: string }) => Promise<unknown>;
   cleanupStaleDuplicates?: () => void;
   now?: () => number;
 }
@@ -173,6 +175,7 @@ export async function queueDuplicateDownload(opts: QueueDuplicateDownloadOptions
   const { pendingId } = opts;
   opts.pendingDuplicates.set(pendingId, {
     url: opts.url,
+    ...(opts.mergeId ? { mergeId: opts.mergeId } : {}),
     filename: opts.filename,
     directory: opts.directory,
     headers: { ...opts.headers },
@@ -189,5 +192,5 @@ export async function queueDuplicateDownload(opts: QueueDuplicateDownloadOptions
     // Ignore popup failures in background contexts where the browser forbids opening it.
   }
 
-  opts.sendPrompt({ type: 'promptDuplicate', id: pendingId, filename: opts.filename }).catch(() => {});
+  opts.sendPrompt({ type: 'promptDuplicate', id: pendingId, filename: opts.filename, ...(opts.mergeId ? { mergeId: opts.mergeId } : {}) }).catch(() => {});
 }

@@ -274,6 +274,32 @@ describe('download interception naming', () => {
       });
     });
 
+    it('merges into the selected download and keeps the request on failure', async () => {
+      let acceptMirror = false;
+      mockFetch.mockImplementation(async (requestUrl: string) => {
+        if (requestUrl.endsWith('/duplicate')) {
+          return { ok: true, json: async () => ({ exists: true, merge_id: 'existing' }) };
+        }
+        if (requestUrl.includes('/mirror?')) {
+          return { ok: acceptMirror, text: async () => 'Mirror size does not match' };
+        }
+        return { ok: true };
+      });
+      __test__.captureHeaders({ url, requestHeaders: [{ name: 'Cookie', value: 'session=original' }] });
+      await __test__.handleDownloadCreated({ id: 8001, url });
+
+      expect(await __test__.handleMessage({ type: 'mergeDuplicate', id: 'dup_1' }))
+        .toEqual({ success: false, error: 'Mirror size does not match' });
+      expect(await __test__.handleMessage({ type: 'getPendingDuplicates' }))
+        .toMatchObject({ duplicates: [{ id: 'dup_1', mergeId: 'existing' }] });
+
+      acceptMirror = true;
+      expect(await __test__.handleMessage({ type: 'mergeDuplicate', id: 'dup_1' })).toEqual({ success: true });
+      const call = mockFetch.mock.calls.find(([requestUrl]) => requestUrl.endsWith('/mirror?id=existing'));
+      expect(JSON.parse(call?.[1].body)).toEqual({ url, headers: { Cookie: 'session=original' }, merge: true });
+      expect(await __test__.handleMessage({ type: 'getPendingDuplicates' })).toEqual({ duplicates: [] });
+    });
+
     it('restores the original capture from session storage after a worker restart', async () => {
       __test__.captureHeaders({ url, requestHeaders: [{ name: 'Cookie', value: 'session=original' }] });
       await __test__.handleDownloadCreated({ id: 8000, url });

@@ -390,7 +390,7 @@ async function apiFetch(url: string, options?: RequestInit): Promise<Response | 
     const response = await fetch(`${base}${url}`, {
       ...options,
       headers: { 'Content-Type': 'application/json', ...(await authHeaders()), ...(options?.headers || {}) },
-      signal: AbortSignal.timeout(5000),
+      signal: options?.signal ?? AbortSignal.timeout(5000),
     });
     // Return response even if not .ok so callers can check status codes (like 401)
     return response;
@@ -726,22 +726,23 @@ async function tryOpenPopup(): Promise<void> {
   try { await browser.action.openPopup(); } catch { /* ignore - requires focused window */ }
 }
 
-async function isDuplicateDownload(url: string): Promise<boolean> {
+async function checkDuplicateDownload(url: string, filename: string, path: string): Promise<{ exists: boolean; mergeId?: string }> {
   const resp = await apiFetch('/download/duplicate', {
     method: 'POST',
-    body: JSON.stringify({ url }),
+    body: JSON.stringify({ url, filename: filename || undefined, path: path || undefined }),
   });
   if (resp?.ok) {
     try {
       const result: unknown = await resp.json();
       if (typeof result === 'object' && result !== null && typeof (result as { exists?: unknown }).exists === 'boolean') {
-        return (result as { exists: boolean }).exists;
+        const { exists, merge_id } = result as { exists: boolean; merge_id?: unknown };
+        return { exists, mergeId: typeof merge_id === 'string' ? merge_id : undefined };
       }
     } catch { /* Fall back to the list check for older servers. */ }
   }
   const { data: list } = await fetchDownloadsList();
   const normalized = url.replace(/\/$/, '');
-  return list.some(dl => (dl.url || '').replace(/\/$/, '') === normalized);
+  return { exists: list.some(dl => (dl.url || '').replace(/\/$/, '') === normalized) };
 }
 
 async function handleDownloadCreated(downloadItem: InterceptedDownload): Promise<void> {
@@ -815,12 +816,14 @@ async function handleDownloadCreated(downloadItem: InterceptedDownload): Promise
     // Check for duplicates in the extension BEFORE sending to server.
     // This way the TUI never sees a duplicate prompt.
     const warnOnDuplicate = (await storageGetBoolean(STORAGE_KEYS.WARN_ON_DUPLICATE)) !== false;
-    if (warnOnDuplicate && await isDuplicateDownload(url)) {
+    const duplicate = warnOnDuplicate ? await checkDuplicateDownload(url, filename, directory) : null;
+    if (duplicate?.exists) {
       logDownload('queued duplicate confirmation', { id: downloadItem.id, url });
       await ensurePendingDuplicatesLoaded();
       await queueDuplicateDownload({
         pendingDuplicates,
         pendingId: `dup_${++pendingDuplicateCounter}`,
+        mergeId: duplicate.mergeId,
         url,
         filename: duplicateDisplayName,
         directory,
@@ -1061,6 +1064,9 @@ function handleMessage(message: Record<string, any>): Promise<unknown> | unknown
     }
 
     // Duplicate confirmation
+    case 'mergeDuplicate':
+      return handleMergeDuplicate(message.id);
+
     case 'confirmDuplicate':
       return handleConfirmDuplicate(message.id);
 
@@ -1071,7 +1077,7 @@ function handleMessage(message: Record<string, any>): Promise<unknown> | unknown
       return ensurePendingDuplicatesLoaded().then(async () => {
         await prunePendingDuplicates();
         return {
-          duplicates: [...pendingDuplicates].map(([id, { filename, url }]) => ({ id, filename, url })),
+          duplicates: [...pendingDuplicates].map(([id, { filename, url, mergeId }]) => ({ id, filename, url, ...(mergeId ? { mergeId } : {}) })),
         };
       });
 
@@ -1110,7 +1116,28 @@ async function notifyNextPendingDuplicate(): Promise<void> {
   if (!nextDuplicate) return;
 
   const [id, data] = nextDuplicate;
-  if (id) browser.runtime.sendMessage({ type: 'promptDuplicate', id, filename: data.filename }).catch(() => { });
+  if (id) browser.runtime.sendMessage({ type: 'promptDuplicate', id, filename: data.filename, mergeId: data.mergeId }).catch(() => { });
+}
+
+async function handleMergeDuplicate(id: string): Promise<{ success: boolean; error?: string }> {
+  await ensurePendingDuplicatesLoaded();
+  await prunePendingDuplicates();
+  const pending = pendingDuplicates.get(id);
+  if (!pending?.mergeId) return { success: false, error: 'No eligible download to merge into' };
+
+  const current = await checkDuplicateDownload(pending.url, pending.filename, pending.directory);
+  if (current.mergeId !== pending.mergeId) {
+    return { success: false, error: 'The matching download is no longer available for merge' };
+  }
+  const response = await apiFetch(`/mirror?id=${encodeURIComponent(pending.mergeId)}`, {
+    method: 'PUT',
+    signal: AbortSignal.timeout(HANDOFF_TIMEOUT_MS),
+    body: JSON.stringify({ url: pending.url, headers: pending.headers, merge: true }),
+  });
+  if (!response?.ok) {
+    return { success: false, error: (await response?.text().catch(() => ''))?.trim() || 'Could not add the mirror' };
+  }
+  return handleSkipDuplicate(id);
 }
 
 async function handleConfirmDuplicate(id: string): Promise<{ success: boolean; error?: string }> {
@@ -1128,7 +1155,7 @@ async function handleConfirmDuplicate(id: string): Promise<{ success: boolean; e
     '', // Force empty - rely on backend prober
     pending.directory,
     pending.headers,
-    { skipApproval: true },
+    { skipApproval: true, skipDuplicateWarning: true },
   );
   await notifyHandoffResult(result, pending.filename);
   await notifyNextPendingDuplicate();
