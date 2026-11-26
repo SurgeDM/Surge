@@ -78,8 +78,8 @@ export default function DuplicateModal() {
         <p class="modal-filename" id="duplicateFilename">{filename()}</p>
         <p class="modal-message">
           {mergeId()
-            ? 'Merge adds this link to a paused download or replaces the primary link on an errored download. Both links must serve the same file.'
-            : 'Merge needs one matching paused or errored download. For a paused download, use a different link to the same file.'}
+            ? 'Merge adds this link as a mirror and redistributes running workers. For an errored download, it replaces the primary link.'
+            : 'Merge needs one matching download and a new link to the same file. Errored downloads also accept the same link.'}
         </p>
         {error() && <p class="modal-message" role="alert">{error()}</p>}
         <div class="modal-actions">

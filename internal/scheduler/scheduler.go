@@ -1349,3 +1349,11 @@ func (p *Scheduler) GracefulShutdown() {
 		p.wg.Wait() // Blocks until all workers call Done()
 	})
 }
+
+// CanRebalance reports whether a running transfer can checkpoint byte ranges.
+func (p *Scheduler) CanRebalance(id string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	ad := p.downloads[id]
+	return ad != nil && ad.running.Load() && ad.config.SupportsRange
+}

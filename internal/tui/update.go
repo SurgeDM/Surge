@@ -87,7 +87,7 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.addStyledLogEntry(logError, "Could not save source: "+m.mirrorError)
 			return m, nil
 		}
-		m.addStyledLogEntry(logComplete, "Download source saved. Resume to use it.")
+		m.addStyledLogEntry(logComplete, "Download source saved.")
 		m.mirrorTargetID = ""
 		m.urlUpdateInput.SetValue("")
 		m.urlUpdateInput.Blur()

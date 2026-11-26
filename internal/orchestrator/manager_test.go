@@ -15,6 +15,7 @@ import (
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/store"
+	"github.com/SurgeDM/Surge/internal/testutil"
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
@@ -364,4 +365,57 @@ func TestLifecycleManager_ResumeBatch_CorruptStateIgnored(t *testing.T) {
 	if pool.GetStatus("id-corrupt") == nil {
 		t.Errorf("expected id-corrupt to be in pool")
 	}
+}
+
+func TestAddMirrorRedistributesRunningWorkers(t *testing.T) {
+	testutil.SetupStateDB(t)
+	const size = 64 << 20
+	primary := testutil.NewStreamingMockServerT(t, size, testutil.WithByteLatency(20*time.Microsecond))
+	defer primary.Close()
+	mirror := testutil.NewStreamingMockServerT(t, size, testutil.WithByteLatency(20*time.Microsecond))
+	defer mirror.Close()
+
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, nil)
+	stream, unsubscribe := bus.Subscribe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.StartEventWorker(stream)
+	}()
+	defer func() {
+		mgr.Shutdown()
+		unsubscribe()
+		<-done
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	id, _, err := mgr.Enqueue(ctx, &DownloadRequest{
+		URL: primary.URL(), Path: t.TempDir(), Filename: "file.bin", Workers: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor := func(description string, ready func() bool) {
+		t.Helper()
+		for !ready() {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("waiting for %s: %v", description, ctx.Err())
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	waitFor("initial download progress", func() bool {
+		st := pool.GetStatus(id)
+		return st != nil && st.Status == "downloading" && st.Downloaded > 0
+	})
+	if err := mgr.AddMirror(ctx, id, mirror.URL(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("a worker to download from the mirror", func() bool {
+		return mirror.Stats().BytesServed > 1024
+	})
 }

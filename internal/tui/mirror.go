@@ -36,7 +36,7 @@ func (m RootModel) mergeTarget() string {
 	}
 	var target string
 	for _, d := range m.downloads {
-		if d.done || d.pausing || (!d.paused && d.err == nil) || (d.err == nil && d.URL == m.pendingURL) ||
+		if d.done || d.pausing || (d.err == nil && d.URL == m.pendingURL) ||
 			!matchesDownloadDestination(m.pendingURL, m.pendingFilename, m.pendingPath, d) {
 			continue
 		}

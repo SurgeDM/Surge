@@ -200,7 +200,7 @@ func handleDuplicateCheck(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			result.Exists = true
-			if d.Status != "error" && (d.Status != "paused" || d.URL == primaryURL) {
+			if d.Status != "error" && ((d.Status != "paused" && d.Status != "downloading") || d.URL == primaryURL) {
 				continue
 			}
 			if result.MergeID != "" {

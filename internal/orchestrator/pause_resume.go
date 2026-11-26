@@ -101,6 +101,10 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
 func (mgr *LifecycleManager) Resume(id string) error {
 	mgr.sourceMu.Lock()
 	defer mgr.sourceMu.Unlock()
+	return mgr.resume(id)
+}
+
+func (mgr *LifecycleManager) resume(id string) error {
 	if store.IsMoving(id) {
 		return types.ErrMoving
 	}

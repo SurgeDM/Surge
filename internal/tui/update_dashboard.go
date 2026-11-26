@@ -281,8 +281,8 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if key.Matches(msg, m.keys.Dashboard.AddMirror) {
 		if d := m.GetSelectedDownload(); d != nil {
-			if d.done || d.pausing || (!d.paused && d.err == nil) {
-				m.addStyledLogEntry(logError, "Pause the download before adding a mirror")
+			if d.done || d.pausing {
+				m.addStyledLogEntry(logError, "Download is not ready for a source change")
 				return m, nil
 			}
 			m.mirrorTargetID = d.ID
