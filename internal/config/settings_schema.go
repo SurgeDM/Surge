@@ -33,6 +33,8 @@ const (
 	UnitConnections        SettingUnit = "connections"
 	UnitRetries            SettingUnit = "retries"
 	UnitRatio              SettingUnit = "ratio"
+	UnitKilobitsPerSecond  SettingUnit = "kilobits_per_second"
+	UnitPercent            SettingUnit = "percent"
 )
 
 type Setting struct {

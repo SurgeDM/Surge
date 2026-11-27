@@ -129,3 +129,18 @@ func TestCompletedDownloadDescriptionShowsOnlyDownloadedSize(t *testing.T) {
 		t.Fatalf("completed description lacks actual size: %q", text)
 	}
 }
+
+func TestDownloadDisplayPercentReserves100ForCompletion(t *testing.T) {
+	d := &DownloadModel{Downloaded: 999, Total: 1000}
+	if got := downloadDisplayPercent(d); got != 99 {
+		t.Fatalf("near-complete progress = %v, want 99", got)
+	}
+	d.Downloaded = d.Total
+	if got := downloadDisplayPercent(d); got != 99 {
+		t.Fatalf("unfinalized progress = %v, want 99", got)
+	}
+	d.done = true
+	if got := downloadDisplayPercent(d); got != 100 {
+		t.Fatalf("completed progress = %v, want 100", got)
+	}
+}

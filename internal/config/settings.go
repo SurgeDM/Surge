@@ -125,6 +125,8 @@ type GeneralSettings struct {
 type NetworkSettings struct {
 	MaxConnectionsPerDownload *Setting `json:"max_connections_per_host"`
 	MaxConcurrentDownloads    *Setting `json:"max_concurrent_downloads"`
+	SlowDownloadSpeedKbps     *Setting `json:"slow_download_speed_kbps"`
+	SlowDownloadFinalPercent  *Setting `json:"slow_download_final_percent"`
 	MaxConcurrentProbes       *Setting `json:"max_concurrent_probes"`
 	UserAgent                 *Setting `json:"user_agent"`
 	ProxyURL                  *Setting `json:"proxy_url"`
@@ -344,6 +346,8 @@ func (s *Settings) initializeCategoriesList() {
 		{Name: "Network", Settings: []*Setting{
 			s.Network.MaxConnectionsPerDownload,
 			s.Network.MaxConcurrentDownloads,
+			s.Network.SlowDownloadSpeedKbps,
+			s.Network.SlowDownloadFinalPercent,
 			s.Network.MaxConcurrentProbes,
 			s.Network.UserAgent,
 			s.Network.ProxyURL,
@@ -380,7 +384,7 @@ func (s *Settings) initializeCategoriesList() {
 // settingsDisplayGroups is independent of the stable config and API sections.
 var settingsDisplayGroups = map[string][]string{
 	"General":    {"auto_start", "auto_resume", "auto_shutdown_after_downloads", "clipboard_monitor", "download_complete_notification", "skip_update_check"},
-	"Downloads":  {"default_download_dir", "warn_on_duplicate", "max_concurrent_downloads", "max_connections_per_host", "global_rate_limit", "default_download_rate_limit", "sequential_download"},
+	"Downloads":  {"default_download_dir", "warn_on_duplicate", "max_concurrent_downloads", "slow_download_speed_kbps", "slow_download_final_percent", "max_connections_per_host", "global_rate_limit", "default_download_rate_limit", "sequential_download"},
 	"Appearance": {"theme", "theme_path", "transparent_background", "show_speed_graph", "live_speed_graph"},
 	"Network":    {"proxy_url", "custom_dns", "user_agent", "allow_remote_open_actions", "bind_host"},
 	"Categories": {"category_enabled"},
@@ -772,7 +776,7 @@ func DefaultSettings() *Settings {
 			MaxConcurrentDownloads: &Setting{
 				Key:          "max_concurrent_downloads",
 				Label:        "Max concurrent downloads",
-				Description:  "Maximum number of downloads running at once (1-10).",
+				Description:  "Maximum concurrent transfers (1-10). Slow transfers and finalization free their slots.",
 				Type:         TypeInt,
 				NeedsRestart: true,
 				DefaultValue: 3,
@@ -784,6 +788,38 @@ func DefaultSettings() *Settings {
 					}
 					if v < 1 || v > 10 {
 						return fmt.Errorf("must be between 1 and 10")
+					}
+					return nil
+				},
+			},
+			SlowDownloadSpeedKbps: &Setting{
+				Key:          "slow_download_speed_kbps",
+				Label:        "Slow download speed",
+				Description:  "Transfers below this speed can free their queue slot near the end. Set 0 to disable.",
+				Type:         TypeInt,
+				Unit:         UnitKilobitsPerSecond,
+				DefaultValue: 200,
+				Value:        200,
+				ValidateFunc: func(val any) error {
+					v, err := parseAnyInt(val)
+					if err != nil || v < 0 {
+						return fmt.Errorf("must be a non-negative integer")
+					}
+					return nil
+				},
+			},
+			SlowDownloadFinalPercent: &Setting{
+				Key:          "slow_download_final_percent",
+				Label:        "Slow download final percentage",
+				Description:  "Apply the slow download speed cutoff during this final percentage of the transfer. Set 0 to disable.",
+				Type:         TypeInt,
+				Unit:         UnitPercent,
+				DefaultValue: 5,
+				Value:        5,
+				ValidateFunc: func(val any) error {
+					v, err := parseAnyInt(val)
+					if err != nil || v < 0 || v > 100 {
+						return fmt.Errorf("must be between 0 and 100")
 					}
 					return nil
 				},

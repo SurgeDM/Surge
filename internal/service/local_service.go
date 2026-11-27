@@ -520,9 +520,6 @@ func (s *LocalDownloadService) List() ([]types.DownloadStatus, error) {
 					if dp := cp.GetDestPath(); dp != "" {
 						status.DestPath = dp
 					}
-					if status.TotalSize > 0 {
-						status.Progress = float64(status.Downloaded) * 100 / float64(status.TotalSize)
-					}
 					status.Connections = int(connections)
 					if cp.IsPausing() {
 						status.Status = "pausing"
@@ -549,6 +546,7 @@ func (s *LocalDownloadService) List() ([]types.DownloadStatus, error) {
 					}
 				}
 			}
+			status.Progress = types.ProgressPercent(status.Downloaded, status.TotalSize, status.Status == "completed")
 			statuses = append(statuses, status)
 		}
 	}
@@ -568,12 +566,7 @@ func (s *LocalDownloadService) List() ([]types.DownloadStatus, error) {
 					d.Downloaded = info.Size()
 				}
 			}
-			var progress float64
-			if d.TotalSize > 0 {
-				progress = float64(d.Downloaded) * 100 / float64(d.TotalSize)
-			} else if d.Status == "completed" {
-				progress = 100.0
-			}
+			progress := types.ProgressPercent(d.Downloaded, d.TotalSize, d.Status == "completed")
 			statuses = append(statuses, types.DownloadStatus{
 				CategoryOverride: d.CategoryOverride,
 				ID:               d.ID,
@@ -617,6 +610,10 @@ func (s *LocalDownloadService) attachPostDownloadState(status *types.DownloadSta
 	if s.lifecycle != nil && s.lifecycle.GetScheduler() != nil &&
 		s.lifecycle.GetScheduler().IsFinalizing(status.ID) {
 		status.Phase = "finalizing"
+		if status.Status == "completed" {
+			status.Status = "downloading"
+			status.Progress = types.ProgressPercent(status.Downloaded, status.TotalSize, false)
+		}
 	}
 	status.Moving = store.IsMoving(status.ID)
 	hook := store.GetHookState(status.ID)
@@ -687,12 +684,7 @@ func completedFileMissing(status, path string) bool {
 }
 
 func statusFromDownloadRecord(entry types.DownloadRecord) types.DownloadStatus {
-	var progress float64
-	if entry.TotalSize > 0 {
-		progress = float64(entry.Downloaded) * 100 / float64(entry.TotalSize)
-	} else if entry.Status == "completed" {
-		progress = 100.0
-	}
+	progress := types.ProgressPercent(entry.Downloaded, entry.TotalSize, entry.Status == "completed")
 	hook := store.GetHookState(entry.ID)
 	return types.DownloadStatus{Artifact: entry.Artifact, ErrorCode: entry.ErrorCode,
 		Moving:           store.IsMoving(entry.ID),

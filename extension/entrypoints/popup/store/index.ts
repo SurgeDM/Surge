@@ -158,7 +158,7 @@ function createDownload(
 }
 
 function calculateProgress(downloaded: number, totalSize: number): number {
-  return totalSize > 0 ? (downloaded / totalSize) * 100 : 0;
+  return totalSize > 0 ? Math.min(99.9, (downloaded / totalSize) * 100) : 0;
 }
 
 export function handleSseEvent(event: string, data: unknown): void {

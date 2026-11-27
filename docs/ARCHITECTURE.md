@@ -167,11 +167,13 @@ The scheduler owns download-level concurrency, not byte-range concurrency. It ma
 
 - an ordered queue of `queuedTask` values;
 - active download cancellation and completion handles;
-- a fixed set of scheduler workers controlled by `MaxConcurrentDownloads`;
+- a dispatcher that admits transfers up to `MaxConcurrentDownloads`;
 - one shared timer for delayed retries;
 - a global byte limiter and one limiter per download.
 
-A failed transient download is requeued with `retryAt`. Waiting scheduler workers ignore it until the shared retry timer broadcasts that the earliest delayed task is runnable. Cancellation, permanent HTTP errors, disk-full errors, and context termination bypass retries.
+By default, known-size transfers in their final 5% release their slots when throughput averages below 200 kbps over a sample of at least three seconds. Both thresholds are configurable. Verification and finalization also release slots. A transfer that speeds up counts again, and the dispatcher waits for capacity before starting additional work.
+
+A failed transient download is requeued with `retryAt`. The dispatcher skips it until the shared retry timer broadcasts that the earliest delayed task is runnable. Cancellation, permanent HTTP errors, disk-full errors, and context termination bypass retries.
 
 ## Strategy selection
 

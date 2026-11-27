@@ -1066,6 +1066,10 @@ func settingUnitSuffix(unit config.SettingUnit) string {
 		return " (0.0-1.0)"
 	case config.UnitMegabytesPerSecond:
 		return " MiB/s"
+	case config.UnitKilobitsPerSecond:
+		return " kbps"
+	case config.UnitPercent:
+		return "%"
 	default:
 		return ""
 	}

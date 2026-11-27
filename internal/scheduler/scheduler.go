@@ -23,6 +23,12 @@ type activeDownload struct {
 	// done is closed by the worker when it stops (running becomes false).
 	// Callers waiting for the worker to exit should select on this channel.
 	done chan struct{}
+
+	// Slot and sample fields are guarded by the scheduler mutex.
+	countsTowardLimit bool
+	transferFinished  bool
+	sampledAt         time.Time
+	sampledBytes      int64
 }
 
 // queuedTask wraps a download config with SQS-style visibility and retry state
@@ -51,11 +57,16 @@ type Scheduler struct {
 	mu             sync.RWMutex
 	wg             sync.WaitGroup // We use this to wait for all active downloads to pause before exiting the program
 	maxDownloads   int
+	occupiedSlots  int
 	isShuttingDown bool
 
 	retryTimer           *time.Timer
 	retryWakeAt          time.Time
 	retryTimerGeneration uint64
+
+	transferSampleTimer *time.Timer
+	slowDownloadKbps    int
+	slowDownloadPercent int
 
 	globalLimiter               *transport.RateLimiter
 	downloadLimiters            map[string]*transport.RateLimiter
@@ -102,9 +113,7 @@ func New(progressCh chan<- types.DownloadEvent, maxDownloads int) *Scheduler {
 		downloadLimiters: make(map[string]*transport.RateLimiter),
 	}
 	pool.taskCond = sync.NewCond(&pool.mu)
-	for i := 0; i < maxDownloads; i++ {
-		go pool.worker()
-	}
+	go pool.dispatch()
 	return pool
 }
 
@@ -325,11 +334,13 @@ func (p *Scheduler) TrackFinalization() {
 func (p *Scheduler) beginFinalization(id string, owner *activeDownload) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.finalizing == nil {
-		return false, nil
-	}
 	if p.downloads[id] != owner {
 		return false, context.Canceled
+	}
+	owner.transferFinished = true
+	p.setTransferSlotLocked(owner, false)
+	if p.finalizing == nil {
+		return false, nil
 	}
 	p.finalizing[id] = struct{}{}
 	return true, nil
@@ -828,6 +839,10 @@ func (p *Scheduler) waitForTask() *queuedTask {
 		if p.isShuttingDown {
 			return nil
 		}
+		if p.maxDownloads > 0 && p.occupiedSlots >= p.maxDownloads {
+			p.taskCond.Wait()
+			continue
+		}
 		now := time.Now()
 		var earliestPending time.Time
 
@@ -848,7 +863,7 @@ func (p *Scheduler) waitForTask() *queuedTask {
 	}
 }
 
-func (p *Scheduler) worker() {
+func (p *Scheduler) dispatch() {
 	for {
 		qt := p.waitForTask()
 		if qt == nil {
@@ -862,10 +877,18 @@ func (p *Scheduler) worker() {
 		// qt.cfg is rewritten wholesale under p.mu elsewhere; read the ID in the lock.
 		id := qt.cfg.ID
 		// A same-ID entry is a replacement this claim must not adopt.
-		if qtNow, stillQueued := p.queued[id]; !stillQueued || qtNow != qt {
+		if qtNow, stillQueued := p.queued[id]; p.isShuttingDown || !stillQueued || qtNow != qt {
 			p.mu.Unlock()
 			cancel()
 			p.wg.Done()
+			continue
+		}
+
+		// An exempt transfer may have recovered while this claim was unlocked.
+		if p.occupiedSlots >= p.maxDownloads {
+			qt.inFlight = false
+			p.mu.Unlock()
+			cancel()
 			continue
 		}
 
@@ -888,212 +911,226 @@ func (p *Scheduler) worker() {
 
 		// Register active download
 		ad := &activeDownload{
-			config: qt.cfg,
-			cancel: cancel,
-			done:   make(chan struct{}),
+			config:    qt.cfg,
+			cancel:    cancel,
+			done:      make(chan struct{}),
+			sampledAt: time.Now(),
 		}
 		if ad.config.ProgressState != nil {
-			progress.CfgProgress(&ad.config).SetCancelFunc(cancel)
+			state := progress.CfgProgress(&ad.config)
+			state.SetCancelFunc(cancel)
+			ad.sampledBytes = state.Bytes.Downloaded.Load()
 		}
 		ad.running.Store(true)
 
-		ad.config = qt.cfg
+		p.setTransferSlotLocked(ad, true)
 		delete(p.queued, id)
 		p.removeQueueOrderLocked(id)
 		p.downloads[id] = ad
+		p.armTransferSampleLocked()
 
 		// Make a local copy for RunDownload to mutate safely
 		localCfg := ad.config
 		p.mu.Unlock()
 
-		err := runDownload(ctx, &localCfg, func(id string) (bool, error) {
-			return p.beginFinalization(id, ad)
-		})
-		if errors.Is(err, errCompletionUndelivered) {
-			// Ingress never accepted this event, so no lifecycle worker can clear it.
-			utils.Debug("Scheduler: %s: %v", localCfg.ID, err)
-			p.FinishFinalization(localCfg.ID)
-		}
-		ad.running.Store(false)
-		close(ad.done) // unblock any Cancel caller waiting for this worker to exit
+		go p.runTask(ctx, qt, ad, localCfg)
+	}
+}
 
-		if g := p.workerDoneGate.Load(); g != nil {
-			(*g)()
-		}
-
-		// Sync mutated fields back only into a slot this worker still owns.
+func (p *Scheduler) runTask(ctx context.Context, qt *queuedTask, ad *activeDownload, localCfg types.DownloadRecord) {
+	defer func() {
 		p.mu.Lock()
+		p.setTransferSlotLocked(ad, false)
+		p.mu.Unlock()
+	}()
+
+	err := runDownload(ctx, &localCfg, func(id string) (bool, error) {
+		return p.beginFinalization(id, ad)
+	})
+	if errors.Is(err, errCompletionUndelivered) {
+		// Ingress never accepted this event, so no lifecycle worker can clear it.
+		utils.Debug("Scheduler: %s: %v", localCfg.ID, err)
+		p.FinishFinalization(localCfg.ID)
+	}
+	ad.running.Store(false)
+	close(ad.done) // unblock any Cancel caller waiting for this worker to exit
+
+	if g := p.workerDoneGate.Load(); g != nil {
+		(*g)()
+	}
+
+	// Sync mutated fields back only into a slot this worker still owns.
+	p.mu.Lock()
+	if p.downloads[localCfg.ID] == ad {
+		ad.config.TotalSize = localCfg.TotalSize
+		ad.config.SupportsRange = localCfg.SupportsRange
+		ad.config.Runtime = localCfg.Runtime
+	}
+	p.mu.Unlock()
+
+	// Outcome priority:
+	// 1. If err == nil (successful download): Clear stale pause, mark Done, remove from downloads.
+	// 2. If paused (ErrPaused or pause requested with cancel): Keep in downloads for potential resume.
+	// 3. If other error: Retry or emit EventError.
+
+	isPaused := localCfg.ProgressState != nil && progress.CfgProgress(&localCfg).IsPaused()
+
+	// Clear "Pausing" transition state now that worker has exited
+	if localCfg.ProgressState != nil {
+		progress.CfgProgress(&localCfg).SetPausing(false)
+	}
+
+	// A clean pause outcome only occurs on typed ErrPaused or when a pause was requested
+	// and the download terminated due to context cancellation.
+	isPauseResult := errors.Is(err, types.ErrPaused) || (isPaused && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)))
+
+	if err == nil {
+		// Physical success takes precedence over late-arriving pause signals.
+		// Clear any stale paused flag, mark Done, and remove from tracking maps.
+		if localCfg.ProgressState != nil {
+			prog := progress.CfgProgress(&localCfg)
+			prog.Paused.Store(false)
+			prog.Done.Store(true)
+		}
+		p.mu.Lock()
+		// A same-ID replacement registered after our claim keeps its slot.
 		if p.downloads[localCfg.ID] == ad {
-			ad.config.TotalSize = localCfg.TotalSize
-			ad.config.SupportsRange = localCfg.SupportsRange
-			ad.config.Runtime = localCfg.Runtime
+			delete(p.downloads, localCfg.ID)
+			delete(p.downloadLimiters, localCfg.ID)
 		}
 		p.mu.Unlock()
-
-		// Outcome priority:
-		// 1. If err == nil (successful download): Clear stale pause, mark Done, remove from downloads.
-		// 2. If paused (ErrPaused or pause requested with cancel): Keep in downloads for potential resume.
-		// 3. If other error: Retry or emit EventError.
-
-		isPaused := localCfg.ProgressState != nil && progress.CfgProgress(&localCfg).IsPaused()
-
-		// Clear "Pausing" transition state now that worker has exited
-		if localCfg.ProgressState != nil {
-			progress.CfgProgress(&localCfg).SetPausing(false)
+	} else if isPauseResult {
+		utils.Debug("Scheduler: Download %s paused cleanly", localCfg.ID)
+		sendPausedFallback(localCfg.ProgressCh, &localCfg, err, p.progressDone)
+	} else {
+		p.mu.Lock()
+		// A same-ID replacement registered during the run owns the ID:
+		// our stale task must not requeue over it or emit events into it.
+		ownedSlot := p.downloads[localCfg.ID] == ad
+		if ownedSlot {
+			delete(p.downloads, localCfg.ID)
 		}
+		_, slotTaken := p.queued[localCfg.ID]
+		foreignActive := p.downloads[localCfg.ID] != nil
 
-		// A clean pause outcome only occurs on typed ErrPaused or when a pause was requested
-		// and the download terminated due to context cancellation.
-		isPauseResult := errors.Is(err, types.ErrPaused) || (isPaused && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)))
+		if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
+			qt.retries++
+			retryDelay := time.Second * time.Duration(qt.retries)
+			qt.retryAt = time.Now().Add(retryDelay)
+			qt.inFlight = true // Keep in-flight while sending progress outside lock
+			qt.cfg = localCfg
+			p.queued[localCfg.ID] = qt
 
-		if err == nil {
-			// Physical success takes precedence over late-arriving pause signals.
-			// Clear any stale paused flag, mark Done, and remove from tracking maps.
-			if localCfg.ProgressState != nil {
-				prog := progress.CfgProgress(&localCfg)
-				prog.Paused.Store(false)
-				prog.Done.Store(true)
-			}
-			p.mu.Lock()
-			// A same-ID replacement registered after our claim keeps its slot.
-			if p.downloads[localCfg.ID] == ad {
-				delete(p.downloads, localCfg.ID)
-				delete(p.downloadLimiters, localCfg.ID)
-			}
+			p.removeQueueOrderLocked(localCfg.ID)
+			p.queueOrder = append(p.queueOrder, localCfg.ID)
+
 			p.mu.Unlock()
-		} else if isPauseResult {
-			utils.Debug("Scheduler: Download %s paused cleanly", localCfg.ID)
-			sendPausedFallback(localCfg.ProgressCh, &localCfg, err, p.progressDone)
-		} else {
-			p.mu.Lock()
-			// A same-ID replacement registered during the run owns the ID:
-			// our stale task must not requeue over it or emit events into it.
-			ownedSlot := p.downloads[localCfg.ID] == ad
-			if ownedSlot {
-				delete(p.downloads, localCfg.ID)
+
+			if localCfg.ProgressCh != nil {
+				safeSendProgress(localCfg.ProgressCh, types.DownloadEvent{
+					Type:         types.EventQueued,
+					DownloadID:   localCfg.ID,
+					Filename:     localCfg.Filename,
+					URL:          localCfg.URL,
+					DestPath:     localCfg.DestPath,
+					Mirrors:      localCfg.Mirrors,
+					RateLimit:    localCfg.RateLimit,
+					RateLimitSet: localCfg.RateLimitSet,
+					Workers:      localCfg.Runtime.GetWorkers(),
+					MinChunkSize: localCfg.Runtime.GetMinChunkSize(),
+				}, p.progressDone)
 			}
-			_, slotTaken := p.queued[localCfg.ID]
-			foreignActive := p.downloads[localCfg.ID] != nil
 
-			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
-				qt.retries++
-				retryDelay := time.Second * time.Duration(qt.retries)
-				qt.retryAt = time.Now().Add(retryDelay)
-				qt.inFlight = true // Keep in-flight while sending progress outside lock
-				qt.cfg = localCfg
-				p.queued[localCfg.ID] = qt
+			p.mu.Lock()
+			// The entry must still be this task, not a same-ID replacement.
+			if current, ok := p.queued[localCfg.ID]; ok && current == qt {
+				qt.inFlight = false
 
-				p.removeQueueOrderLocked(localCfg.ID)
-				p.queueOrder = append(p.queueOrder, localCfg.ID)
-
-				p.mu.Unlock()
-
-				if localCfg.ProgressCh != nil {
-					safeSendProgress(localCfg.ProgressCh, types.DownloadEvent{
-						Type:         types.EventQueued,
-						DownloadID:   localCfg.ID,
-						Filename:     localCfg.Filename,
-						URL:          localCfg.URL,
-						DestPath:     localCfg.DestPath,
-						Mirrors:      localCfg.Mirrors,
-						RateLimit:    localCfg.RateLimit,
-						RateLimitSet: localCfg.RateLimitSet,
-						Workers:      localCfg.Runtime.GetWorkers(),
-						MinChunkSize: localCfg.Runtime.GetMinChunkSize(),
-					}, p.progressDone)
-				}
-
-				p.mu.Lock()
-				// The entry must still be this task, not a same-ID replacement.
-				if current, ok := p.queued[localCfg.ID]; ok && current == qt {
-					qt.inFlight = false
-
-					now := time.Now()
-					var earliestPending time.Time
-					for _, qid := range p.queueOrder {
-						if t, ok := p.queued[qid]; ok && !t.inFlight && !t.retryAt.IsZero() {
-							if t.retryAt.After(now) {
-								if earliestPending.IsZero() || t.retryAt.Before(earliestPending) {
-									earliestPending = t.retryAt
-								}
+				now := time.Now()
+				var earliestPending time.Time
+				for _, qid := range p.queueOrder {
+					if t, ok := p.queued[qid]; ok && !t.inFlight && !t.retryAt.IsZero() {
+						if t.retryAt.After(now) {
+							if earliestPending.IsZero() || t.retryAt.Before(earliestPending) {
+								earliestPending = t.retryAt
 							}
 						}
 					}
-					p.armRetryTimerLocked(earliestPending)
-				} else {
-					// GracefulShutdown or Cancel removed it while we were unlocked.
-					// Since we were in-flight, they didn't decrement wg, so we must.
-					p.wg.Done()
 				}
-				p.taskCond.Broadcast()
-				p.mu.Unlock()
-				continue
-			}
-
-			if slotTaken || foreignActive {
-				// The replacement owns the ID and its event stream; settle
-				// our wait-group count without touching its limiter entry.
+				p.armRetryTimerLocked(earliestPending)
+			} else {
+				// GracefulShutdown or Cancel removed it while we were unlocked.
+				// Since we were in-flight, they didn't decrement wg, so we must.
 				p.wg.Done()
-				p.taskCond.Broadcast()
-				p.mu.Unlock()
-				utils.Debug("Scheduler: worker for %s settles stale claim: ID taken by same-ID replacement", localCfg.ID)
-				continue
 			}
+			p.taskCond.Broadcast()
+			p.mu.Unlock()
+			return
+		}
 
-			// All retries exhausted (or error is permanent/canceled): collect event
-			// metadata under the lock, then send outside it so a full progress
-			// channel cannot block the scheduler mutex.
-			isCancel := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-			var errEvent *types.DownloadEvent
-			if !isCancel && localCfg.ProgressCh != nil {
-				var finalDestPath string
-				var finalFilename string
-				if localCfg.ProgressState != nil {
-					p := progress.CfgProgress(&localCfg)
-					finalDestPath = p.GetDestPath()
-					finalFilename = p.GetFilename()
-				}
-				if finalDestPath == "" {
-					finalDestPath = resolveDestPath(&localCfg)
-				}
-				if finalFilename == "" {
-					finalFilename = localCfg.Filename
-				}
-				errEvent = &types.DownloadEvent{Artifact: localCfg.Artifact,
-					Type:       types.EventError,
-					DownloadID: localCfg.ID,
-					Filename:   finalFilename,
-					DestPath:   finalDestPath,
-					Err:        err,
-				}
-				if localCfg.ProgressState != nil {
-					errEvent.Downloaded = progress.CfgProgress(&localCfg).Bytes.Downloaded.Load()
-					if pending := progress.CfgProgress(&localCfg).TakePendingResumeState(); pending != nil {
-						errEvent.State = pending
-						if pending.Downloaded > 0 {
-							errEvent.Downloaded = pending.Downloaded
-						}
+		if slotTaken || foreignActive {
+			// The replacement owns the ID and its event stream; settle
+			// our wait-group count without touching its limiter entry.
+			p.wg.Done()
+			p.taskCond.Broadcast()
+			p.mu.Unlock()
+			utils.Debug("Scheduler: worker for %s settles stale claim: ID taken by same-ID replacement", localCfg.ID)
+			return
+		}
+
+		// All retries exhausted (or error is permanent/canceled): collect event
+		// metadata under the lock, then send outside it so a full progress
+		// channel cannot block the scheduler mutex.
+		isCancel := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		var errEvent *types.DownloadEvent
+		if !isCancel && localCfg.ProgressCh != nil {
+			var finalDestPath string
+			var finalFilename string
+			if localCfg.ProgressState != nil {
+				p := progress.CfgProgress(&localCfg)
+				finalDestPath = p.GetDestPath()
+				finalFilename = p.GetFilename()
+			}
+			if finalDestPath == "" {
+				finalDestPath = resolveDestPath(&localCfg)
+			}
+			if finalFilename == "" {
+				finalFilename = localCfg.Filename
+			}
+			errEvent = &types.DownloadEvent{Artifact: localCfg.Artifact,
+				Type:       types.EventError,
+				DownloadID: localCfg.ID,
+				Filename:   finalFilename,
+				DestPath:   finalDestPath,
+				Err:        err,
+			}
+			if localCfg.ProgressState != nil {
+				errEvent.Downloaded = progress.CfgProgress(&localCfg).Bytes.Downloaded.Load()
+				if pending := progress.CfgProgress(&localCfg).TakePendingResumeState(); pending != nil {
+					errEvent.State = pending
+					if pending.Downloaded > 0 {
+						errEvent.Downloaded = pending.Downloaded
 					}
 				}
 			}
-
-			if !isCancel && localCfg.ProgressState != nil {
-				progress.CfgProgress(&localCfg).SetError(err)
-			}
-			if ownedSlot {
-				delete(p.downloadLimiters, localCfg.ID)
-			}
-			p.mu.Unlock()
-
-			// Send outside the lock: safeSendProgress may block on a full
-			// channel and must not hold p.mu while doing so.
-			if errEvent != nil {
-				safeSendProgress(localCfg.ProgressCh, *errEvent, p.progressDone)
-			}
 		}
-		// If paused, we keep it in downloads map for potential resume
-		p.wg.Done()
+
+		if !isCancel && localCfg.ProgressState != nil {
+			progress.CfgProgress(&localCfg).SetError(err)
+		}
+		if ownedSlot {
+			delete(p.downloadLimiters, localCfg.ID)
+		}
+		p.mu.Unlock()
+
+		// Send outside the lock: safeSendProgress may block on a full
+		// channel and must not hold p.mu while doing so.
+		if errEvent != nil {
+			safeSendProgress(localCfg.ProgressCh, *errEvent, p.progressDone)
+		}
 	}
+	// If paused, we keep it in downloads map for potential resume
+	p.wg.Done()
 }
 
 func sendPausedFallback(ch chan<- types.DownloadEvent, cfg *types.DownloadRecord, runErr error, doneCh <-chan struct{}) {
@@ -1176,6 +1213,7 @@ func (p *Scheduler) GetStatus(id string) *types.DownloadStatus {
 
 	p.mu.RLock()
 	ad, exists := p.downloads[id]
+	_, finalizing := p.finalizing[id]
 	qCfg, qExists := p.queued[id]
 	if qExists {
 		queuedCfg = qCfg.cfg
@@ -1253,8 +1291,11 @@ func (p *Scheduler) GetStatus(id string) *types.DownloadStatus {
 		status.Status = "pausing"
 	} else if state.IsPaused() {
 		status.Status = "paused"
-	} else if state.Done.Load() {
+	} else if state.Done.Load() && !finalizing {
 		status.Status = "completed"
+	}
+	if finalizing {
+		status.Phase = "finalizing"
 	}
 
 	if err := state.GetError(); err != nil {
@@ -1262,10 +1303,7 @@ func (p *Scheduler) GetStatus(id string) *types.DownloadStatus {
 		status.Error = err.Error()
 	}
 
-	// Calculate progress
-	if status.TotalSize > 0 {
-		status.Progress = float64(status.Downloaded) * 100 / float64(status.TotalSize)
-	}
+	status.Progress = types.ProgressPercent(downloaded, totalSize, status.Status == "completed")
 
 	// Calculate speed (bytes/s) only for active downloads.
 	if status.Status == "downloading" {
@@ -1282,12 +1320,7 @@ func (p *Scheduler) GetStatus(id string) *types.DownloadStatus {
 // GracefulShutdown pauses all downloads and waits for them to save state
 func (p *Scheduler) GracefulShutdown() {
 	p.shutdownOnce.Do(func() {
-		p.PauseAll()
-
-		// Discard all queued-but-not-yet-started downloads so that idle workers
-		// do not pick them up and begin downloading after shutdown is initiated.
-		// Workers already guard against this with the p.queued check at loop entry,
-		// so clearing the map here is sufficient; draining taskChan is belt-and-suspenders.
+		// Stop admission before taking the snapshot of downloads to pause.
 		p.mu.Lock()
 		p.armRetryTimerLocked(time.Time{})
 		for id, qt := range p.queued {
@@ -1298,8 +1331,14 @@ func (p *Scheduler) GracefulShutdown() {
 		}
 		p.queueOrder = nil
 		p.isShuttingDown = true
+		if p.transferSampleTimer != nil {
+			p.transferSampleTimer.Stop()
+			p.transferSampleTimer = nil
+		}
 		p.taskCond.Broadcast()
 		p.mu.Unlock()
+
+		p.PauseAll()
 
 		// Wait for any downloads in "Pausing" state to finish transitioning
 		// This ensures we don't exit while a database write is pending/active

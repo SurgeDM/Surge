@@ -897,7 +897,6 @@ func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadM
 	case "completed":
 		dm.done = true
 		dm.started = true
-		dm.progress.SetPercent(1.0)
 	case "error":
 		dm.done = true
 		dm.started = true
@@ -926,9 +925,7 @@ func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadM
 		dm.started = true
 	}
 
-	if s.TotalSize > 0 {
-		dm.progress.SetPercent(s.Progress / 100.0)
-	}
+	dm.progress.SetPercent(downloadDisplayPercent(dm) / 100)
 	if s.Status == "completed" && s.AvgSpeed > 0 {
 		dm.Speed = s.AvgSpeed
 	} else if s.Status == "downloading" && transferui.FiniteRate(s.Speed) {

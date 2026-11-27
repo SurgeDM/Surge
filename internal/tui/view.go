@@ -648,10 +648,7 @@ func downloadDirectory(destination string) string {
 
 // Helper to render the detailed info pane.
 func renderFocusedDetails(d *DownloadModel, w int, spinnerView string) string {
-	pct := 0.0
-	if d.Total > 0 {
-		pct = float64(d.Downloaded) / float64(d.Total)
-	}
+	pct := downloadDisplayPercent(d) / 100
 
 	// Consistent content width for centering
 	contentWidth := w - (components.BorderFrameWidth * 2)

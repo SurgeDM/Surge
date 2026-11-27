@@ -189,7 +189,7 @@ func (m *LifecycleManager) ApplySettings(s *config.Settings) {
 	m.settingsMu.Unlock()
 }
 
-// publishSettingsLocked updates the live snapshot and its global speed limit.
+// publishSettingsLocked updates the live snapshot and the scheduler.
 // Callers hold settingsMu, except during construction before the manager is shared.
 func (m *LifecycleManager) publishSettingsLocked(next *config.Settings) {
 	var nextRate int64
@@ -208,6 +208,12 @@ func (m *LifecycleManager) publishSettingsLocked(next *config.Settings) {
 	m.settingsRefreshedAt = time.Now()
 	if rateChanged {
 		m.pool.SetGlobalRateLimit(nextRate)
+	}
+	if m.pool != nil {
+		m.pool.SetSlowDownloadExemption(
+			config.Resolve[int](next.Network.SlowDownloadSpeedKbps),
+			config.Resolve[int](next.Network.SlowDownloadFinalPercent),
+		)
 	}
 }
 

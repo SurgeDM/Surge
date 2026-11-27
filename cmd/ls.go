@@ -215,12 +215,7 @@ func downloadInfoFromStatus(status types.DownloadStatus) downloadInfo {
 }
 
 func statusFromRecord(record types.DownloadRecord) types.DownloadStatus {
-	progress := 0.0
-	if record.TotalSize > 0 {
-		progress = float64(record.Downloaded) * 100 / float64(record.TotalSize)
-	} else if record.Status == "completed" {
-		progress = 100
-	}
+	progress := types.ProgressPercent(record.Downloaded, record.TotalSize, record.Status == "completed")
 
 	return types.DownloadStatus{
 		ID:           record.ID,

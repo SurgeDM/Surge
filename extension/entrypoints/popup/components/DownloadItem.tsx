@@ -67,6 +67,7 @@ export default function DownloadItem(props: Props) {
   const [expanded, setExpanded] = createSignal(false);
   const dl = props.download;
   const status = createMemo(() => dl().status);
+  const progress = createMemo(() => status() === 'completed' ? 100 : Math.min(dl().progress, 99.9));
   const isCompleted = createMemo(() => status() === 'completed');
   const historyMeta = createMemo(() => {
     if (!isCompleted()) return '';
@@ -154,7 +155,7 @@ export default function DownloadItem(props: Props) {
           <div class="download-quick-stats">
             <span class="speed-compact">{formatSpeed(dl().speed)}</span>
             <span class="eta-compact">{formatETA(dl().eta)}</span>
-            <span class="progress-compact">{dl().progress.toFixed(0)}%</span>
+            <span class="progress-compact">{Math.min(progress(), 99).toFixed(0)}%</span>
           </div>
         </div>
         <div class="download-header-right">
@@ -166,11 +167,11 @@ export default function DownloadItem(props: Props) {
       <div class="download-details">
         <div class="progress-container">
           <div class="progress-bar">
-            <div class="progress-fill" style={{ width: `${dl().progress}%` }} />
+            <div class="progress-fill" style={{ width: `${progress()}%` }} />
           </div>
           <div class="progress-text">
             <span class="size">{formatBytes(dl().downloaded)} / {formatBytes(dl().total_size)}</span>
-            <span class="progress-percent">{dl().progress.toFixed(1)}%</span>
+            <span class="progress-percent">{progress().toFixed(1)}%</span>
           </div>
         </div>
         <div class="download-actions" onClick={handleActionClick}>

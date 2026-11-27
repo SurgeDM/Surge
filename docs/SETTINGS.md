@@ -137,7 +137,9 @@ These options are stored in the `[general]` section of the configuration file.
 | Key                        | Type   | Description                                                                                           | Default |
 | :------------------------- | :----- | :---------------------------------------------------------------------------------------------------- | :------ |
 | `max_connections_per_host` | int    | Maximum concurrent connections per download (1-64). High values may trigger server rate limits. | `16`    |
-| `max_concurrent_downloads` | int    | Maximum number of downloads running simultaneously (requires restart).                                | `3`     |
+| `max_concurrent_downloads` | int    | Maximum concurrent transfers (requires restart). Slow transfers near the end and downloads finishing up can free their slots. | `3` |
+| `slow_download_speed_kbps` | int    | Transfers averaging below this speed in kilobits per second can free their slot near the end. Set to 0 to disable. | `200` |
+| `slow_download_final_percent` | int | Apply the speed cutoff during this final percentage of a transfer (0–100). Set to 0 to disable. | `5` |
 | `global_rate_limit`        | string | Global speed limit across all downloads (e.g. `10 MB/s`, `0` or `∞` for unlimited).                   | `0`     |
 | `default_download_rate_limit` | string | Default speed limit applied to new downloads (e.g. `5 MB/s`, `0` or `∞` for unlimited).            | `0`     |
 | `max_concurrent_probes`    | int    | Maximum number of simultaneous server probes when many downloads are added at once (1-10). Requires restart. | `3`     |

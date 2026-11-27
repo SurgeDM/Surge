@@ -8,6 +8,7 @@ import (
 
 	"github.com/SurgeDM/Surge/internal/tui/colors"
 	"github.com/SurgeDM/Surge/internal/tui/components"
+	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 
 	"charm.land/bubbles/v2/key"
@@ -36,11 +37,7 @@ func (i DownloadItem) Description() string {
 
 	styledStatus := getDownloadStatus(d, i.spinnerView)
 
-	// Build progress info
-	pct := 0.0
-	if d.Total > 0 {
-		pct = float64(d.Downloaded) / float64(d.Total) * 100
-	}
+	pct := downloadDisplayPercent(d)
 
 	// Format: "⬇ Downloading • 45% • 2.5 MB/s • 50 MB / 100 MB"
 	sizeInfo := fmt.Sprintf("%s / %s",
@@ -355,4 +352,12 @@ func (m *RootModel) GetSelectedDownload() *DownloadModel {
 		}
 	}
 	return nil
+}
+
+// The TUI renders whole percentages.
+func downloadDisplayPercent(d *DownloadModel) float64 {
+	if d.done && d.err == nil {
+		return 100
+	}
+	return min(99, types.ProgressPercent(d.Downloaded, d.Total, false))
 }

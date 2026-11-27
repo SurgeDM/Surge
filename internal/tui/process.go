@@ -60,7 +60,7 @@ func (m *RootModel) processProgressMsg(msg types.DownloadEvent) tea.Cmd {
 
 	var cmd tea.Cmd
 	if d.Total > 0 {
-		percentage := float64(d.Downloaded) / float64(d.Total)
+		percentage := downloadDisplayPercent(d) / 100
 		cmd = d.progress.SetPercent(percentage)
 	}
 
