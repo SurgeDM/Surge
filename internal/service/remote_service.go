@@ -595,7 +595,7 @@ func (s *RemoteDownloadService) AddMirror(ctx context.Context, id, source string
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, err = io.Copy(io.Discard, resp.Body)
 	return err
 }
