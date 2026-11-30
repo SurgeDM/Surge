@@ -146,7 +146,14 @@ export default function DownloadItem(props: Props) {
 
   return (
     <div class={`download-item${expanded() ? ' expanded' : ''}`} data-id={dl().id}>
-      <div class="download-header" data-toggle onClick={() => setExpanded(!expanded())}>
+      <button
+        type="button"
+        class="download-header"
+        data-toggle
+        aria-expanded={expanded()}
+        aria-label={`Toggle details for ${dl().filename || extractFilename(dl().url)}`}
+        onClick={() => setExpanded(!expanded())}
+      >
         <div class="download-main">
           <span class="filename" title={dl().filename || dl().url}>
             {truncate(dl().filename || extractFilename(dl().url), 28)}
@@ -159,9 +166,9 @@ export default function DownloadItem(props: Props) {
         </div>
         <div class="download-header-right">
           <span class={`status-tag ${status()}`}>{STATUS_LABELS[status()]}</span>
-          <span class="expand-icon">{expanded() ? '\u25BC' : '\u25B6'}</span>
+          <span class="expand-icon" aria-hidden="true">{expanded() ? '\u25BC' : '\u25B6'}</span>
         </div>
-      </div>
+      </button>
 
       <div class="download-details">
         <div class="progress-container">
