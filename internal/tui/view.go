@@ -684,7 +684,12 @@ func renderFocusedDetails(d *DownloadModel, w int, spinnerView string) string {
 	if innerWidth < 0 {
 		innerWidth = 0
 	}
-	const labelWidth = 6
+	const processingLabel = "Processing:"
+	showProcessing := d.processing || d.processed
+	labelWidth := 6
+	if showProcessing {
+		labelWidth = len(processingLabel) + 1
+	}
 	valueWidth := innerWidth - labelWidth
 	if valueWidth < 5 {
 		valueWidth = 5
@@ -702,7 +707,7 @@ func renderFocusedDetails(d *DownloadModel, w int, spinnerView string) string {
 		field("URL:", d.URL, detailValueStyle.Hyperlink(d.URL)),
 	)
 
-	if d.processing || d.processed {
+	if showProcessing {
 		result := "Done"
 		resultStyle := detailValueStyle
 		if d.processing {
@@ -712,7 +717,7 @@ func renderFocusedDetails(d *DownloadModel, w int, spinnerView string) string {
 			result = "Failed (" + reason + ")"
 			resultStyle = resultStyle.Foreground(colors.StateError())
 		}
-		fileInfoContent = lipgloss.JoinVertical(lipgloss.Left, fileInfoContent, detailValueStyle.Render("Processing: ")+resultStyle.Render(result))
+		fileInfoContent = lipgloss.JoinVertical(lipgloss.Left, fileInfoContent, field(processingLabel, result, resultStyle))
 	}
 	fileSection := sectionStyle.Render(fileInfoContent)
 

@@ -9,7 +9,7 @@ import (
 
 func TestPostDownloadStatusAndDetails(t *testing.T) {
 	components.InitializeStatusCache()
-	d := &DownloadModel{done: true, Filename: "show.zip", processing: true}
+	d := &DownloadModel{done: true, Filename: "show.zip", ID: "download-id", URL: "https://example.com/show.zip", processing: true}
 	if got := ansi.Strip(getDownloadStatus(d, "*")); !strings.Contains(got, "Running post-download hooks") {
 		t.Fatal(got)
 	}
@@ -27,7 +27,9 @@ func TestPostDownloadStatusAndDetails(t *testing.T) {
 		if errorText != "" {
 			expected = "Failed (exit status 2)"
 		}
-		if !strings.Contains(details, "Processing:") || !strings.Contains(details, expected) {
+		if !strings.Contains(details, "Processing: "+expected) ||
+			!strings.Contains(details, "ID:         download-id") ||
+			!strings.Contains(details, "URL:        https://example.com/show.zip") {
 			t.Fatal(details)
 		}
 	}
