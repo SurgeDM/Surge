@@ -1958,3 +1958,29 @@ func TestAttachMirrorPreservesResumeStateAndReplacesErroredPrimary(t *testing.T)
 		t.Fatal("merge did not preserve the other mirror and scope source credentials")
 	}
 }
+
+func TestHookResultsSurviveStoreReopen(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "surge.db")
+	Configure(dbPath)
+	defer CloseDB()
+
+	results := map[string]string{"done": "", "failed": "Post-download command failed: exit status 2"}
+	for id, message := range results {
+		if err := AddToMasterList(types.DownloadRecord{ID: id, Status: "completed"}); err != nil {
+			t.Fatal(err)
+		}
+		StartHook(id)
+		if err := FinishHook(id, message); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	CloseDB()
+	Configure(dbPath)
+	for id, message := range results {
+		entry, err := GetDownload(id)
+		if err != nil || entry == nil || !entry.Processed || entry.HookError != message || IsHookRunning(id) {
+			t.Fatalf("reopened download %s: %+v, error: %v", id, entry, err)
+		}
+	}
+}

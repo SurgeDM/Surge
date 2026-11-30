@@ -36,6 +36,8 @@ func (t *Task) GobDecode(data []byte) error {
 type DownloadRecord struct {
 	Artifact            ArtifactPolicy `json:"artifact,omitzero"`
 	ErrorCode           string         `json:"error_code,omitempty"`
+	Processed           bool           `json:"processed,omitempty"`
+	HookError           string         `json:"hook_error,omitempty"`
 	CategoryMoveError   string         `json:"category_move_error,omitempty"`
 	PendingCategoryMove string         `json:"pending_category_move,omitempty"`
 	CategoryAssigned    bool           `json:"category_assigned,omitempty"`

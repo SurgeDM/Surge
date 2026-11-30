@@ -100,8 +100,8 @@ func TestPostDownloadHookSkipsFailedCategoryMove(t *testing.T) {
 	if err != nil || saved == nil || saved.Status != "completed" || saved.DestPath != source || saved.CategoryMoveError == "" {
 		t.Fatalf("expected completed download with failed move, got %+v, %v", saved, err)
 	}
-	if state := store.GetHookState(id); state.Running || state.Processed {
-		t.Fatalf("hook started after failed move: %+v", state)
+	if store.IsHookRunning(id) || saved.Processed {
+		t.Fatal("hook started after failed move")
 	}
 	if runtime.GOOS == "windows" {
 		return // The retry fixture below uses a POSIX shell.
@@ -126,6 +126,10 @@ waitForHook:
 		case <-deadline:
 			t.Fatal("hook did not finish after the move retry")
 		}
+	}
+	saved, err = store.GetDownload(id)
+	if err != nil || saved == nil || !saved.Processed || saved.HookError != "" {
+		t.Fatalf("expected successful hook result in saved record, got %+v, %v", saved, err)
 	}
 	other := t.TempDir()
 	if err := manager.MoveCompletedCategory(id, "Files", other); err != nil {

@@ -1295,8 +1295,12 @@ func copyCategoryOutsideLock(snapshot types.DownloadRecord, target string, notif
 	list, err := loadMasterListUnlocked()
 	if err == nil {
 		for i, entry := range list.Downloads {
-			if entry.ID == snapshot.ID && reflect.DeepEqual(entry, snapshot) {
-				return list, i, copyErr
+			if entry.ID == snapshot.ID {
+				// A hook can finish while the file is being copied.
+				snapshot.Processed, snapshot.HookError = entry.Processed, entry.HookError
+				if reflect.DeepEqual(entry, snapshot) {
+					return list, i, copyErr
+				}
 			}
 		}
 		err = fmt.Errorf("download changed while moving; file kept at original location")
@@ -1307,39 +1311,46 @@ func copyCategoryOutsideLock(snapshot types.DownloadRecord, target string, notif
 	return nil, 0, err
 }
 
-// HookState is transient so a stopped process never leaves a stale running status.
-type HookState struct {
-	Running   bool
-	Processed bool
-	Error     string
-}
+// Only live hooks count as running. Their final results belong to the download record.
+var runningHooks = make(map[string]bool)
 
-var hookStates = make(map[string]HookState)
-
-func SetHookState(id string, state HookState) {
+func StartHook(id string) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
-	hookStates[id] = state
+	runningHooks[id] = true
 }
-func GetHookState(id string) HookState {
+
+func FinishHook(id, message string) error {
+	masterMu.Lock()
+	defer masterMu.Unlock()
+	defer delete(runningHooks, id)
+
+	list, err := loadMasterListUnlocked()
+	if err != nil {
+		return err
+	}
+	for i := range list.Downloads {
+		entry := &list.Downloads[i]
+		if entry.ID == id && entry.Status == "completed" {
+			entry.Processed = true
+			entry.HookError = message
+			return saveMasterListLocked(list)
+		}
+	}
+	return nil
+}
+
+func IsHookRunning(id string) bool {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
-	return hookStates[id]
+	return runningHooks[id]
 }
 
 // HasPendingPostDownloadWork reports moves and hooks running in this process.
 func HasPendingPostDownloadWork() bool {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
-	if len(movingDownloads) > 0 {
-		return true
-	}
-	for _, hook := range hookStates {
-		if hook.Running {
-			return true
-		}
-	}
-	return false
+	return len(movingDownloads) > 0 || len(runningHooks) > 0
 }
 
 // AttachMirror updates only the resume snapshot. The master record and partial

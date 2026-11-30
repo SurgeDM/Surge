@@ -67,11 +67,11 @@ func (mgr *LifecycleManager) startPostDownload(command, path, id string) {
 		return
 	}
 	update := func(running bool, message string) {
-		store.SetHookState(id, store.HookState{Running: running, Processed: !running, Error: message})
 		if mgr.eventBus != nil {
 			mgr.eventBus.publishLifecycleResult(types.DownloadEvent{Type: types.EventSystem, DownloadID: id, Processing: &running, HookError: message, Message: message})
 		}
 	}
+	store.StartHook(id)
 	update(true, "")
 	cmd, err := postDownloadProcess(command, path)
 	if err == nil {
@@ -82,6 +82,9 @@ func (mgr *LifecycleManager) startPostDownload(command, path, id string) {
 		if err != nil {
 			message = fmt.Sprintf("Post-download command failed: %v", err)
 			utils.Debug("%s: %s", id, message)
+		}
+		if saveErr := store.FinishHook(id, message); saveErr != nil {
+			utils.Debug("Could not save post-download result for %s: %v", id, saveErr)
 		}
 		update(false, message)
 	}

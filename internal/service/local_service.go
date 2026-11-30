@@ -369,6 +369,8 @@ func (s *LocalDownloadService) GetStatus(id string) (*types.DownloadStatus, erro
 				status.CategoryOverride = entry.CategoryOverride
 				if entry.Status == "completed" {
 					status.DestPath = entry.DestPath
+					status.Processed = entry.Processed
+					status.HookError = entry.HookError
 				}
 			}
 			s.attachPostDownloadState(status)
@@ -596,6 +598,8 @@ func (s *LocalDownloadService) List() ([]types.DownloadStatus, error) {
 			statuses[i].CategoryOverride = entry.CategoryOverride
 			if entry.Status == "completed" {
 				statuses[i].DestPath = entry.DestPath
+				statuses[i].Processed = entry.Processed
+				statuses[i].HookError = entry.HookError
 			}
 		}
 	}
@@ -616,8 +620,7 @@ func (s *LocalDownloadService) attachPostDownloadState(status *types.DownloadSta
 		}
 	}
 	status.Moving = store.IsMoving(status.ID)
-	hook := store.GetHookState(status.ID)
-	status.Processing, status.Processed, status.HookError = hook.Running, hook.Processed, hook.Error
+	status.Processing = store.IsHookRunning(status.ID)
 	status.FileMissing = completedFileMissing(status.Status, status.DestPath)
 }
 
@@ -685,12 +688,11 @@ func completedFileMissing(status, path string) bool {
 
 func statusFromDownloadRecord(entry types.DownloadRecord) types.DownloadStatus {
 	progress := types.ProgressPercent(entry.Downloaded, entry.TotalSize, entry.Status == "completed")
-	hook := store.GetHookState(entry.ID)
 	return types.DownloadStatus{Artifact: entry.Artifact, ErrorCode: entry.ErrorCode,
 		Moving:           store.IsMoving(entry.ID),
-		Processing:       hook.Running,
-		HookError:        hook.Error,
-		Processed:        hook.Processed,
+		Processing:       store.IsHookRunning(entry.ID),
+		HookError:        entry.HookError,
+		Processed:        entry.Processed,
 		CategoryOverride: entry.CategoryOverride,
 		FileMissing:      completedFileMissing(entry.Status, entry.DestPath),
 		ID:               entry.ID,
