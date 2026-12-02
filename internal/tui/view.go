@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"path"
+	"runtime"
 	"strings"
 	"time"
 
@@ -361,11 +362,20 @@ func (m RootModel) View() tea.View {
 	}
 
 	if m.state == UpdateAvailableState && m.UpdateInfo != nil {
+		keys := m.keys.Update
+		detail := fmt.Sprintf("Current: %s", m.UpdateInfo.CurrentVersion)
+		if runtime.GOOS == "windows" {
+			keys.Install.SetHelp(keys.Install.Help().Key, "open release")
+			if keys.Install.Enabled() {
+				keys.OpenGitHub.SetEnabled(false)
+			}
+			detail += "\nRun the new Setup, or update through your package manager."
+		}
 		modal := components.ConfirmationModal{
 			Title:       "\u2b06 Update Available",
 			Message:     fmt.Sprintf("A new version of Surge is available: %s", m.UpdateInfo.LatestVersion),
-			Detail:      fmt.Sprintf("Current: %s", m.UpdateInfo.CurrentVersion),
-			Keys:        m.keys.Update,
+			Detail:      detail,
+			Keys:        keys,
 			Help:        m.help,
 			BorderColor: colors.Cyan(),
 		}
