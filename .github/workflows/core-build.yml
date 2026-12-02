@@ -250,7 +250,17 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.26.0"
-      - name: Prepare Windows and Chocolatey artifacts
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nsisDir = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+          if (!(Test-Path (Join-Path $nsisDir 'makensis.exe'))) {
+            throw 'NSIS compiler was not found.'
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+      - name: Prepare Windows, setup, and Chocolatey artifacts
         uses: goreleaser/goreleaser-action@v6
         with:
           distribution: goreleaser-pro
@@ -260,6 +270,28 @@ jobs:
           GGOOS: windows
           GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Smoke-test x64 setup
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          foreach ($arch in 'x86', 'x64', 'arm64') {
+            $name = "Surge_${version}_windows_${arch}_setup.exe"
+            $setup = @(Get-ChildItem dist/windows -Recurse -File -Filter $name)
+            if ($setup.Count -ne 1) { throw "Expected one $name." }
+            if ($arch -eq 'x64') { $x64Setup = $setup[0].FullName }
+          }
+
+          $installDir = Join-Path $env:RUNNER_TEMP 'surge-setup-smoke'
+          $install = Start-Process -FilePath $x64Setup -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Setup exited with $($install.ExitCode)." }
+
+          & (Join-Path $installDir 'surge.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Installed surge.exe failed to report its version.' }
+
+          $uninstall = Start-Process -FilePath (Join-Path $installDir 'uninstall.exe') -ArgumentList "/S _?=$installDir" -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path (Join-Path $installDir 'surge.exe'))) {
+            throw 'Uninstall failed to remove surge.exe.'
+          }
       - name: Save Windows release artifacts
         shell: bash
         run: mv dist/windows "$RUNNER_TEMP/goreleaser-windows"

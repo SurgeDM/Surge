@@ -61,6 +61,14 @@ archives:
       - LICENSE
       - README.md
 
+nsis:
+  - id: surge-setup
+    name: "{{ .ProjectName }}_{{ .Version }}_windows_{{ .Arch }}_setup"
+    script: ./scripts/windows-installer.nsi
+    extra_files:
+      - glob: LICENSE
+    replace: false
+
 chocolateys:
   - name: surge
     ids:
