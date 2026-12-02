@@ -74,7 +74,7 @@ Surge is available on multiple platforms. Choose the method that works best for 
 
 ---
 
-To upgrade a Windows Setup installation, close Surge and run the newer Setup. To uninstall, use **Settings → Apps → Installed apps**. Your settings and history stay in `%APPDATA%\surge`, and your downloads stay in their chosen folders. Windows ZIP archives are also available on the release page.
+To upgrade a Windows Setup installation, choose **Install update** in Surge. Surge downloads and verifies the newer Setup, then closes so Setup can run. To uninstall, use **Settings → Apps → Installed apps**. Your settings and history stay in `%APPDATA%\surge`, and your downloads stay in their chosen folders. Windows ZIP archives are also available on the release page.
 
 ## Usage
 

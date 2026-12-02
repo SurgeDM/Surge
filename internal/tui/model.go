@@ -290,7 +290,8 @@ type RootModel struct {
 	enqueueCtx       context.Context
 	cancelEnqueue    context.CancelFunc
 	shuttingDown     bool
-	RestartRequested bool // Flag to signal process re-exec after TUI shutdown
+	RestartRequested bool   // Flag to signal process re-exec after TUI shutdown
+	WindowsSetupPath string // Verified installer to launch after TUI shutdown
 
 	autoShutdownArmed     bool
 	autoShutdownTriggered bool

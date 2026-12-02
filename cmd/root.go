@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -604,11 +605,23 @@ func startTUI(port int, exitWhenDone bool, noResume bool, releaseLock func()) er
 		_ = executeGlobalShutdown("tui: p.Run failed")
 		return fmt.Errorf("error running program: %w", err)
 	}
-	_ = executeGlobalShutdown("tui: program exited")
+	shutdownErr := executeGlobalShutdown("tui: program exited")
 
-	// Check if restart was requested (e.g. from settings changed)
-	if m, ok := finalModel.(tui.RootModel); ok && m.RestartRequested {
-		return performRestart(releaseLock)
+	if m, ok := finalModel.(tui.RootModel); ok {
+		if m.WindowsSetupPath != "" {
+			if shutdownErr != nil {
+				return shutdownErr
+			}
+			// Setup waits for this process to exit before it shows the wizard.
+			setup := exec.Command(m.WindowsSetupPath, fmt.Sprintf("/SURGEUPDATEPID=%d", os.Getpid()))
+			setup.Dir = filepath.Dir(m.WindowsSetupPath)
+			if err := setup.Start(); err != nil {
+				return fmt.Errorf("could not start Windows Setup: %w", err)
+			}
+			_ = setup.Process.Release()
+		} else if m.RestartRequested {
+			return performRestart(releaseLock)
+		}
 	}
 
 	return nil

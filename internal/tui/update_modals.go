@@ -3,7 +3,6 @@ package tui
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -340,14 +339,13 @@ func (m RootModel) updateURLUpdate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m RootModel) updateUpdateAvailable(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	install := key.Matches(msg, m.keys.Update.Install)
-	if install && runtime.GOOS != "windows" {
+	if key.Matches(msg, m.keys.Update.Install) {
 		m.addStyledLogEntry(logStarted, "\u2b06 Installing Surge update...")
 		m.state = DashboardState
 		m.UpdateInfo = nil
 		return m, selfUpdateCmd(m.CurrentVersion)
 	}
-	if install || key.Matches(msg, m.keys.Update.OpenGitHub) {
+	if key.Matches(msg, m.keys.Update.OpenGitHub) {
 		if m.UpdateInfo == nil || m.UpdateInfo.ReleaseURL == "" {
 			m.addStyledLogEntry(logError, "Could not open the release page: release URL is unavailable")
 		} else if err := openWithSystem(m.UpdateInfo.ReleaseURL); err != nil {

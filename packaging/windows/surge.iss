@@ -27,6 +27,52 @@ Name: "{userprograms}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdoc
 const
   EnvironmentKey = 'Environment';
   InstallerKey = 'Software\SurgeDM\Surge\Setup';
+  UpdatePIDPrefix = '/SURGEUPDATEPID=';
+  SynchronizeAccess = $00100000;
+  ErrorInvalidParameter = 87;
+  WaitObjectSignaled = 0;
+
+// Inno Setup 6 runs the installer as a 32-bit process on all architectures.
+function OpenProcess(Access: Cardinal; InheritHandle: BOOL; ProcessID: Cardinal): Cardinal;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: Cardinal; Timeout: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: Cardinal): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function InitializeSetup: Boolean;
+var
+  Index: Integer;
+  Argument: String;
+  ProcessID: Int64;
+  ProcessHandle: Cardinal;
+begin
+  Result := True;
+  for Index := 1 to ParamCount do
+  begin
+    Argument := ParamStr(Index);
+    if not SameText(Copy(Argument, 1, Length(UpdatePIDPrefix)), UpdatePIDPrefix) then
+      continue;
+    ProcessID := StrToInt64Def(Copy(Argument, Length(UpdatePIDPrefix) + 1, Length(Argument)), 0);
+    if (ProcessID <= 0) or (ProcessID > $FFFFFFFF) then
+      RaiseException('Invalid Surge update process ID.');
+    ProcessHandle := OpenProcess(SynchronizeAccess, False, ProcessID);
+    if ProcessHandle = 0 then
+    begin
+      if DLLGetLastError <> ErrorInvalidParameter then
+        RaiseException('Could not wait for Surge to close.');
+      Exit;
+    end;
+    try
+      Log('Waiting for Surge to exit before starting Setup.');
+      if WaitForSingleObject(ProcessHandle, 30000) <> WaitObjectSignaled then
+        RaiseException('Surge did not close. Close Surge and run Setup again.');
+    finally
+      CloseHandle(ProcessHandle);
+    end;
+    Exit;
+  end;
+end;
 
 procedure AddToPath;
 var

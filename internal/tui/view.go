@@ -362,20 +362,15 @@ func (m RootModel) View() tea.View {
 	}
 
 	if m.state == UpdateAvailableState && m.UpdateInfo != nil {
-		keys := m.keys.Update
 		detail := fmt.Sprintf("Current: %s", m.UpdateInfo.CurrentVersion)
 		if runtime.GOOS == "windows" {
-			keys.Install.SetHelp(keys.Install.Help().Key, "open release")
-			if keys.Install.Enabled() {
-				keys.OpenGitHub.SetEnabled(false)
-			}
-			detail += "\nRun the new Setup, or update through your package manager."
+			detail += "\nInstall update downloads and runs Windows Setup."
 		}
 		modal := components.ConfirmationModal{
 			Title:       "\u2b06 Update Available",
 			Message:     fmt.Sprintf("A new version of Surge is available: %s", m.UpdateInfo.LatestVersion),
 			Detail:      detail,
-			Keys:        keys,
+			Keys:        m.keys.Update,
 			Help:        m.help,
 			BorderColor: colors.Cyan(),
 		}

@@ -220,6 +220,12 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.addStyledLogEntry(logError, fmt.Sprintf("\u2716 Update failed: %s", msg.err.Error()))
 			return m, nil
 		}
+		if msg.setupPath != "" {
+			m.WindowsSetupPath = msg.setupPath
+			m.addStyledLogEntry(logComplete, "Verified Windows Setup. Closing Surge...")
+			m.shuttingDown = true
+			return m, shutdownCmd(m.Service)
+		}
 		versionLabel := "latest version"
 		if msg.Info != nil && msg.Info.LatestVersion != "" {
 			versionLabel = msg.Info.LatestVersion

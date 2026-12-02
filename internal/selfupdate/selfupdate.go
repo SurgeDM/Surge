@@ -46,27 +46,12 @@ func Update(ctx context.Context, opts Options) (*version.UpdateInfo, error) {
 		opts.GOARCH = runtime.GOARCH
 	}
 	if opts.GOOS == "windows" {
-		return nil, fmt.Errorf("%w: Windows cannot replace a running executable yet", ErrUnsupportedPlatform)
+		return nil, fmt.Errorf("%w: use Windows Setup to update", ErrUnsupportedPlatform)
 	}
 
-	updater := opts.VersionUpdater
-	if updater == nil {
-		updater = version.New()
-	}
-
-	release, err := updater.LatestRelease()
+	release, info, err := latestUpdate(opts)
 	if err != nil {
-		return nil, err
-	}
-
-	info := &version.UpdateInfo{
-		CurrentVersion:  opts.CurrentVersion,
-		LatestVersion:   release.TagName,
-		ReleaseURL:      release.HTMLURL,
-		UpdateAvailable: isUpdateAvailable(release.TagName, opts.CurrentVersion),
-	}
-	if !info.UpdateAvailable {
-		return info, ErrNoUpdate
+		return info, err
 	}
 
 	asset, ok := selectReleaseAsset(release.Assets, opts.GOOS, opts.GOARCH)
@@ -121,6 +106,27 @@ func Update(ctx context.Context, opts Options) (*version.UpdateInfo, error) {
 	}
 
 	return info, nil
+}
+
+func latestUpdate(opts Options) (*version.GitHubRelease, *version.UpdateInfo, error) {
+	updater := opts.VersionUpdater
+	if updater == nil {
+		updater = version.New()
+	}
+	release, err := updater.LatestRelease()
+	if err != nil {
+		return nil, nil, err
+	}
+	info := &version.UpdateInfo{
+		CurrentVersion:  opts.CurrentVersion,
+		LatestVersion:   release.TagName,
+		ReleaseURL:      release.HTMLURL,
+		UpdateAvailable: isUpdateAvailable(release.TagName, opts.CurrentVersion),
+	}
+	if !info.UpdateAvailable {
+		return release, info, ErrNoUpdate
+	}
+	return release, info, nil
 }
 
 func isUpdateAvailable(latest, current string) bool {

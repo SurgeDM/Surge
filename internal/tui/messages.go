@@ -11,8 +11,9 @@ type UpdateCheckResultMsg struct {
 }
 
 type selfUpdateResultMsg struct {
-	Info *version.UpdateInfo
-	err  error
+	Info      *version.UpdateInfo
+	setupPath string
+	err       error
 }
 
 type shutdownCompleteMsg struct {
