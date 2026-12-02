@@ -276,6 +276,16 @@ jobs:
       - name: Combine Windows release artifacts
         shell: bash
         run: mv "$RUNNER_TEMP/goreleaser-windows" dist/windows
+      - name: Build and verify Windows Setup
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', ''
+          $output = Join-Path $env:RUNNER_TEMP 'surge-setup'
+          ./packaging/windows/build-setup.ps1 -Version $version -Archives dist/windows -OutputDir $output
+          $setup = Join-Path $output "Surge_${version}_windows_setup.exe"
+          ./packaging/windows/test-setup.ps1 -Setup $setup -Version $version
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $setup)" | Set-Content -Encoding ascii -LiteralPath "$setup.sha256"
       - name: Merge and publish GoReleaser release
         uses: goreleaser/goreleaser-action@v6
         with:
@@ -287,6 +297,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+      - name: Upload Windows Setup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', ''
+          $setup = Join-Path $env:RUNNER_TEMP "surge-setup/Surge_${version}_windows_setup.exe"
+          gh release upload $env:GITHUB_REF_NAME $setup "$setup.sha256" --clobber
 
   appimage:
     name: Package AppImage

@@ -1,0 +1,80 @@
+[Setup]
+AppId=SurgeDM.Surge
+AppName=Surge
+AppVersion={#SurgeVersion}
+AppPublisher=SurgeDM
+AppPublisherURL=https://github.com/SurgeDM/Surge
+DefaultDirName={localappdata}\Programs\Surge
+DisableDirPage=yes
+PrivilegesRequired=lowest
+ChangesEnvironment=yes
+CloseApplications=yes
+CloseApplicationsFilter=surge.exe
+RestartApplications=no
+UninstallDisplayIcon={app}\surge.exe
+OutputBaseFilename=Surge_{#SurgeVersion}_windows_setup
+
+[Files]
+Source: "{#PayloadDir}\amd64\surge.exe"; DestDir: "{app}"; Check: IsX64Compatible and not IsArm64; Flags: ignoreversion
+Source: "{#PayloadDir}\arm64\surge.exe"; DestDir: "{app}"; Check: IsArm64; Flags: ignoreversion
+Source: "{#PayloadDir}\386\surge.exe"; DestDir: "{app}"; Check: not IsX64Compatible and not IsArm64; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{userprograms}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdocs}"
+
+[Code]
+const
+  EnvironmentKey = 'Environment';
+  InstallerKey = 'Software\SurgeDM\Surge\Setup';
+
+procedure AddToPath;
+var
+  CurrentPath, Directory: String;
+begin
+  Directory := ExpandConstant('{app}');
+  RegQueryStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath);
+  if Pos(';' + Uppercase(Directory) + ';', ';' + Uppercase(CurrentPath) + ';') > 0 then
+    exit;
+  if CurrentPath <> '' then
+    CurrentPath := CurrentPath + ';';
+  if RegWriteStringValue(HKCU, InstallerKey, 'PathEntry', Directory) then
+  begin
+    if not RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath + Directory) then
+      RaiseException('Could not add Surge to your user PATH.');
+  end
+  else
+    RaiseException('Could not save the Surge Setup registry settings.');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    AddToPath;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  CurrentPath, Directory, Entry: String;
+  Index: Integer;
+begin
+  if CurUninstallStep <> usPostUninstall then
+    exit;
+  if not RegQueryStringValue(HKCU, InstallerKey, 'PathEntry', Directory) then
+    exit;
+  if RegQueryStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) then
+  begin
+    CurrentPath := ';' + CurrentPath + ';';
+    Entry := ';' + Directory + ';';
+    Index := Pos(Uppercase(Entry), Uppercase(CurrentPath));
+    if Index > 0 then
+    begin
+      Delete(CurrentPath, Index, Length(Entry) - 1);
+      CurrentPath := Copy(CurrentPath, 2, Length(CurrentPath) - 2);
+      if not RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) then
+        RaiseException('Could not remove Surge from your user PATH.');
+    end;
+  end;
+  RegDeleteValue(HKCU, InstallerKey, 'PathEntry');
+  RegDeleteKeyIfEmpty(HKCU, InstallerKey);
+end;
