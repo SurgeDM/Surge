@@ -67,7 +67,8 @@ Surge is available on multiple platforms. Choose the method that works best for 
 | **Arch Linux (AUR)**         | `yay -S surge`                                                                 | Managed via AUR.                             |
 | **macOS / Linux (Homebrew)** | `brew install SurgeDM/tap/surge`                                      | Recommended for Mac/Linux users.             |
 | **Nix / NixOS**              | `nix profile install --refresh github:SurgeDM/Surge`                   | Installs the official release and adds `surge` to your Nix profile. [Nix instructions](docs/getting-started.md#nix-installation-and-updates). |
-| **Windows**         | `winget install surge-downloader.surge`<br />or<br />`scoop install surge`<br />or<br />`choco install surge` | Recommended for Windows users.               |
+| **Windows (Setup or portable ZIP)** | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Run the matching `_setup.exe` or extract the ZIP. [Windows installation and updates](docs/getting-started.md#windows-installation-and-updates). |
+| **Windows (Package Manager)** | `winget install surge-downloader.surge`<br />or<br />`scoop install surge`<br />or<br />`choco install surge` | Recommended for Windows users.               |
 | **Dockerfile**               | [See instructions](#4-server-mode-with-docker-compose)                              | Run Surge in server mode with Docker Compose |
 | **Go Install**               | `go install github.com/SurgeDM/Surge@latest`                          | Requires Go 1.25+                           |
 

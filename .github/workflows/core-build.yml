@@ -285,7 +285,13 @@ jobs:
           $install = Start-Process -FilePath $x64Setup -ArgumentList "/S /D=$installDir" -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Setup exited with $($install.ExitCode)." }
 
-          & (Join-Path $installDir 'surge.exe') --version
+          # Simulate upgrading a previous binary in the registered install directory.
+          $binary = Join-Path $installDir 'surge.exe'
+          Set-Content -LiteralPath $binary -Value 'old Surge executable'
+          $upgrade = Start-Process -FilePath $x64Setup -ArgumentList '/S' -Wait -PassThru
+          if ($upgrade.ExitCode -ne 0) { throw "Upgrade exited with $($upgrade.ExitCode)." }
+
+          & $binary --version
           if ($LASTEXITCODE -ne 0) { throw 'Installed surge.exe failed to report its version.' }
 
           $uninstall = Start-Process -FilePath (Join-Path $installDir 'uninstall.exe') -ArgumentList "/S _?=$installDir" -Wait -PassThru

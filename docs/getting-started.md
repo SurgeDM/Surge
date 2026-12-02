@@ -26,6 +26,24 @@ installed and target versions before replacing the binary.
 Run `surge --version` after installing to confirm that your shell can find the
 binary.
 
+### Windows installation and updates
+
+Download the setup executable or portable ZIP for your architecture from
+[GitHub Releases](https://github.com/SurgeDM/Surge/releases/latest).
+
+- **Setup** installs for your Windows account in `%LOCALAPPDATA%\Programs\Surge` by
+  default and adds a Start menu shortcut. To upgrade, quit Surge and any running
+  Surge server or user service, then run the newer setup. It reuses the previous
+  install directory. Restart the server or service if you stopped it.
+- **Portable ZIP** runs from any folder you extract it to. To upgrade, quit any
+  running copy of Surge and replace `surge.exe` with the one from the new ZIP.
+- **Package managers** can update their own installations. Use the same package
+  manager you installed Surge with.
+
+Both direct downloads use `%APPDATA%\surge` for settings and download history
+and `%TEMP%\surge` for runtime files. Downloads follow your configured
+destination. Setup upgrades and uninstall leave your Surge data in place.
+
 ### Nix installation and updates
 
 On Linux or macOS, install Surge into your Nix profile:

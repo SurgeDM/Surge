@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"path"
+	"runtime"
 	"strings"
 	"time"
 
@@ -368,6 +369,9 @@ func (m RootModel) View() tea.View {
 			Keys:        m.keys.Update,
 			Help:        m.help,
 			BorderColor: colors.Cyan(),
+		}
+		if runtime.GOOS == "windows" {
+			modal.Detail += "\nDownload the update from GitHub, then close Surge before installing."
 		}
 		// Resolve dynamic dimensions
 		w, _ := GetDynamicModalDimensions(m.width, m.height, 50, 8, 60, 0)
