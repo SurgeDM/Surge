@@ -27,11 +27,11 @@ func prepareWindowsSetup(ctx context.Context, opts Options, cache string) (strin
 	name := "Surge_" + tag + "_windows_setup.exe"
 	setup, ok := findAsset(release.Assets, name)
 	if !ok {
-		return "", fmt.Errorf("Surge %s has no Windows Setup asset", release.TagName)
+		return "", fmt.Errorf("release %s has no Windows Setup asset", release.TagName)
 	}
 	checksum, ok := findAsset(release.Assets, name+".sha256")
 	if !ok {
-		return "", fmt.Errorf("Surge %s has no Windows Setup checksum", release.TagName)
+		return "", fmt.Errorf("release %s has no Windows Setup checksum", release.TagName)
 	}
 
 	if err := os.MkdirAll(cache, 0o700); err != nil {
