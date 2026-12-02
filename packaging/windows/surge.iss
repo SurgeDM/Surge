@@ -33,17 +33,16 @@ var
   CurrentPath, Directory: String;
 begin
   Directory := ExpandConstant('{app}');
-  RegQueryStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath);
+  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) and
+     RegValueExists(HKCU, EnvironmentKey, 'Path') then
+    RaiseException('Could not read your user PATH.');
   if Pos(';' + Uppercase(Directory) + ';', ';' + Uppercase(CurrentPath) + ';') > 0 then
     exit;
   if CurrentPath <> '' then
     CurrentPath := CurrentPath + ';';
-  if RegWriteStringValue(HKCU, InstallerKey, 'PathEntry', Directory) then
-  begin
-    if not RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath + Directory) then
-      RaiseException('Could not add Surge to your user PATH.');
-  end
-  else
+  if not RegWriteStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath + Directory) then
+    RaiseException('Could not add Surge to your user PATH.');
+  if not RegWriteStringValue(HKCU, InstallerKey, 'PathEntry', Directory) then
     RaiseException('Could not save the Surge Setup registry settings.');
 end;
 
@@ -71,7 +70,7 @@ begin
     begin
       Delete(CurrentPath, Index, Length(Entry) - 1);
       CurrentPath := Copy(CurrentPath, 2, Length(CurrentPath) - 2);
-      if not RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) then
+      if not RegWriteStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) then
         RaiseException('Could not remove Surge from your user PATH.');
     end;
   end;
