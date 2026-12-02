@@ -22,7 +22,27 @@ import (
 	"github.com/SurgeDM/Surge/internal/service"
 	"github.com/SurgeDM/Surge/internal/tui/components"
 	"github.com/SurgeDM/Surge/internal/types"
+	"github.com/SurgeDM/Surge/internal/version"
 )
+
+func TestUpdateReleasePageLogsMissingURL(t *testing.T) {
+	for name, info := range map[string]*version.UpdateInfo{
+		"missing update info": nil,
+		"empty release URL":   {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := RootModel{state: UpdateAvailableState, keys: config.DefaultKeyMap(), UpdateInfo: info}
+			updated, cmd := m.updateUpdateAvailable(tea.KeyPressMsg{Code: 'o', Text: "o"})
+			got := updated.(RootModel)
+			if got.state != DashboardState || got.UpdateInfo != nil || cmd != nil {
+				t.Fatal("expected the update prompt to close")
+			}
+			if !strings.Contains(strings.Join(got.logEntries, "\n"), "release URL is unavailable") {
+				t.Fatalf("expected an error log for the missing release URL, got %v", got.logEntries)
+			}
+		})
+	}
+}
 
 type updateMockService struct {
 	service.DownloadService

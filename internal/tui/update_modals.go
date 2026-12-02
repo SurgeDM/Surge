@@ -348,11 +348,10 @@ func (m RootModel) updateUpdateAvailable(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 		return m, selfUpdateCmd(m.CurrentVersion)
 	}
 	if install || key.Matches(msg, m.keys.Update.OpenGitHub) {
-		// Open the release page in browser
-		if m.UpdateInfo != nil && m.UpdateInfo.ReleaseURL != "" {
-			if err := openWithSystem(m.UpdateInfo.ReleaseURL); err != nil {
-				m.addStyledLogEntry(logError, fmt.Sprintf("Could not open the release page: %s", err))
-			}
+		if m.UpdateInfo == nil || m.UpdateInfo.ReleaseURL == "" {
+			m.addStyledLogEntry(logError, "Could not open the release page: release URL is unavailable")
+		} else if err := openWithSystem(m.UpdateInfo.ReleaseURL); err != nil {
+			m.addStyledLogEntry(logError, fmt.Sprintf("Could not open the release page: %s", err))
 		}
 		m.state = DashboardState
 		m.UpdateInfo = nil
