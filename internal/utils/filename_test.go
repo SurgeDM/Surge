@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeFilename(t *testing.T) {
@@ -254,5 +255,65 @@ func TestDetermineFilename_LoggingIntegration(t *testing.T) {
 	}
 	if filename != "test.pdf" {
 		t.Errorf("got %q, want test.pdf", filename)
+	}
+}
+
+func TestDetermineFilename_ContentDispositionRejectedByStrictParser(t *testing.T) {
+	// Servers send these forms and browsers, curl and wget accept them, but
+	// mime.ParseMediaType rejects the whole header.
+	tests := []struct {
+		name        string
+		disposition string
+		expected    string
+	}{
+		{"unquoted value with spaces", `attachment; filename=my report.pdf`, "my report.pdf"},
+		{"unquoted value with spaces and a later param", `attachment; filename=my report.pdf; size=12345`, "my report.pdf"},
+		{"missing closing quote", `attachment; filename="broken.pdf`, "broken.pdf"},
+		{"missing disposition type", `filename="untyped.pdf"`, "untyped.pdf"},
+		{"quoted value containing a semicolon", `attachment; filename="a;b.pdf"; x=y z`, "a;b.pdf"},
+		{"escaped quote in quoted value", `attachment; filename="say \"hi\".pdf"; x=y z`, "say _hi_.pdf"},
+		{"filename* preferred over unquoted filename", `attachment; filename=plain name.pdf; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf`, "résumé.pdf"},
+		{"filename* with a language tag", `attachment; filename=plain name.pdf; filename*=utf-8'en'annual%20report.pdf`, "annual report.pdf"},
+		{"quoted filename* is unquoted before decoding", `attachment; filename=plain.pdf; filename*="UTF-8''r%C3%A9sum%C3%A9.pdf"; x=y z`, "résumé.pdf"},
+		{"Windows path in an unterminated quoted value", `attachment; filename="C:\docs\my report.pdf`, "my report.pdf"},
+		{"Windows path in a quoted value", `attachment; filename="C:\docs\my report.pdf"; x=y z`, "my report.pdf"},
+		{"escaped backslash in a quoted value", `attachment; filename="C:\\docs\\my report.pdf"; x=y z`, "my report.pdf"},
+		{"bare quote inside an unquoted value does not hide filename*", `attachment; filename=my"report.pdf; filename*=UTF-8''better.pdf`, "better.pdf"},
+		{"bare quote inside an unquoted value", `attachment; filename=my"report 1.pdf; size=3`, "my_report 1.pdf"},
+		{"non-breaking space before a quoted value", "attachment; filename=\u00a0\"report;Q1.pdf\"; x=y z", "report;Q1.pdf"},
+		{"line break before a quoted value", "attachment; filename=\r\n \"report;Q1.pdf\"; x=y z", "report;Q1.pdf"},
+		{"undecodable filename* falls back to filename", `attachment; filename=plain name.pdf; filename*=UTF-8''bad%ZZ.pdf`, "plain name.pdf"},
+		{"path in unquoted value is stripped", `attachment; filename=../../etc/my passwd.pdf`, "my passwd.pdf"},
+		{"no filename at all falls back to the URL", `attachment; size=1 2`, "fallback.pdf"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := &http.Response{
+				Header: http.Header{"Content-Disposition": []string{tt.disposition}},
+				Body:   io.NopCloser(bytes.NewReader([]byte("%PDF-1.4\n"))),
+			}
+
+			filename, _, err := DetermineFilename("https://example.com/fallback.pdf", resp)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			if filename != tt.expected {
+				t.Errorf("got %q, want %q", filename, tt.expected)
+			}
+		})
+	}
+}
+
+func TestSplitDispositionParamsIsLinear(t *testing.T) {
+	// Each bare quote used to rescan the parameter from its start.
+	cd := "attachment; x=y z; filename==" + strings.Repeat(`a="`, 1_000_000)
+	start := time.Now()
+	if got := lenientDispositionFilename(cd); !strings.HasPrefix(got, `=a="a="`) {
+		t.Errorf("got a filename starting %q", got[:min(len(got), 12)])
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("parsing a %d byte header took %v", len(cd), elapsed)
 	}
 }

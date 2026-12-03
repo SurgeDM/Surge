@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/h2non/filetype"
@@ -32,11 +33,15 @@ func DetermineFilename(rawurl string, resp *http.Response) (string, io.Reader, e
 
 	// 1. Content-Disposition
 	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
+		var name string
 		if _, params, err := mime.ParseMediaType(cd); err == nil {
-			if name := params["filename"]; name != "" {
-				candidate = name
-				Debug("Filename from Content-Disposition: %s", candidate)
-			}
+			name = params["filename"]
+		} else {
+			name = lenientDispositionFilename(cd)
+		}
+		if name != "" {
+			candidate = name
+			Debug("Filename from Content-Disposition: %s", candidate)
 		}
 	}
 
@@ -120,6 +125,99 @@ func DetermineFilename(rawurl string, resp *http.Response) (string, io.Reader, e
 	Debug("Final resolved filename: %s", filename)
 
 	return filename, body, nil
+}
+
+// lenientDispositionFilename recovers the filename from a Content-Disposition
+// header that mime.ParseMediaType rejects outright, such as an unquoted value
+// with spaces (filename=my report.pdf), which browsers, curl and wget accept.
+// A decodable UTF-8 filename* wins over filename, as it does in the strict path.
+func lenientDispositionFilename(cd string) string {
+	var plain string
+	for _, part := range splitDispositionParams(cd) {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "filename*":
+			fields := strings.SplitN(unquoteDispositionValue(value), "'", 3)
+			if len(fields) != 3 || !strings.EqualFold(fields[0], "utf-8") {
+				continue
+			}
+			if name, err := url.PathUnescape(fields[2]); err == nil && name != "" && utf8.ValidString(name) {
+				return name
+			}
+		case "filename":
+			if plain == "" {
+				plain = unquoteDispositionValue(value)
+			}
+		}
+	}
+	return plain
+}
+
+// splitDispositionParams splits on semicolons that are outside quoted strings.
+// A quote opens a quoted string only as the first character of a value, so a
+// bare quote inside an unquoted value cannot swallow the parameters after it.
+// Whitespace before the value is whatever strings.TrimSpace removes, because
+// that is how the caller trims the value.
+func splitDispositionParams(cd string) []string {
+	var parts []string
+	start, quoted, sawEquals, valueStart := 0, false, false, false
+	for i := 0; i < len(cd); i++ {
+		c := cd[i]
+		if quoted {
+			switch c {
+			case '\\':
+				if i+1 < len(cd) && (cd[i+1] == '"' || cd[i+1] == '\\') {
+					i++
+				}
+			case '"':
+				quoted = false
+			}
+			continue
+		}
+		switch c {
+		case ';':
+			parts = append(parts, cd[start:i])
+			start, sawEquals, valueStart = i+1, false, false
+		case '=':
+			valueStart = !sawEquals
+			sawEquals = true
+		case '"':
+			quoted, valueStart = valueStart, false
+		default:
+			r, size := utf8.DecodeRuneInString(cd[i:])
+			i += size - 1
+			if !unicode.IsSpace(r) {
+				valueStart = false
+			}
+		}
+	}
+	return append(parts, cd[start:])
+}
+
+func unquoteDispositionValue(value string) string {
+	if !strings.HasPrefix(value, `"`) {
+		return value
+	}
+	var b strings.Builder
+	for i := 1; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			// Only \" and \\ are escapes; a lone backslash is a Windows path separator.
+			if i+1 < len(value) && (value[i+1] == '"' || value[i+1] == '\\') {
+				i++
+			}
+			b.WriteByte(value[i])
+		case '"':
+			return b.String()
+		default:
+			b.WriteByte(value[i])
+		}
+	}
+	return b.String()
 }
 
 // queryParam returns the first value for key, matching the parameter name
