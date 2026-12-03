@@ -20,8 +20,13 @@ Source: "{#PayloadDir}\arm64\surge.exe"; DestDir: "{app}"; Check: IsArm64; Flags
 Source: "{#PayloadDir}\386\surge.exe"; DestDir: "{app}"; Check: not IsX64Compatible and not IsArm64; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
+[Tasks]
+Name: addtopath; Description: "Add Surge to my PATH"
+Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
+
 [Icons]
 Name: "{userprograms}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdocs}"
+Name: "{userdesktop}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdocs}"; Tasks: desktopicon
 
 [Code]
 const
@@ -102,19 +107,11 @@ begin
   end;
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
-    AddToPath;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+procedure RemoveFromPath;
 var
   CurrentPath, Directory, Entry: String;
   Index: Integer;
 begin
-  if CurUninstallStep <> usPostUninstall then
-    exit;
   if not RegQueryStringValue(HKCU, InstallerKey, 'PathEntry', Directory) then
     exit;
   if RegQueryStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) then
@@ -132,4 +129,20 @@ begin
   end;
   RegDeleteValue(HKCU, InstallerKey, 'PathEntry');
   RegDeleteKeyIfEmpty(HKCU, InstallerKey);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+  if WizardIsTaskSelected('addtopath') then
+    AddToPath
+  else
+    RemoveFromPath;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RemoveFromPath;
 end;
