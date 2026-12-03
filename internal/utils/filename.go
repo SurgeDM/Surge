@@ -167,7 +167,11 @@ func splitDispositionParams(cd string) []string {
 				i++
 			}
 		case '"':
-			quoted = !quoted
+			// A quote opens a quoted string only as the first character of a value.
+			before := strings.TrimRight(cd[start:i], " \t")
+			if quoted || (strings.HasSuffix(before, "=") && strings.Count(before, "=") == 1) {
+				quoted = !quoted
+			}
 		case ';':
 			if !quoted {
 				parts = append(parts, cd[start:i])
