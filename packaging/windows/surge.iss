@@ -79,10 +79,36 @@ begin
   end;
 end;
 
+function RemovePathEntry(Directory: String; DeleteEmptyValue: Boolean): Boolean;
+var
+  CurrentPath, Entry: String;
+  Index: Integer;
+begin
+  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) then
+  begin
+    Result := not RegValueExists(HKCU, EnvironmentKey, 'Path');
+    Exit;
+  end;
+  CurrentPath := ';' + CurrentPath + ';';
+  Entry := ';' + Directory + ';';
+  Index := Pos(Uppercase(Entry), Uppercase(CurrentPath));
+  if Index = 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  Delete(CurrentPath, Index, Length(Entry) - 1);
+  CurrentPath := Copy(CurrentPath, 2, Length(CurrentPath) - 2);
+  if DeleteEmptyValue and (CurrentPath = '') then
+    Result := RegDeleteValue(HKCU, EnvironmentKey, 'Path')
+  else
+    Result := RegWriteStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath);
+end;
+
 procedure AddToPath;
 var
   OriginalPath, UpdatedPath, Directory: String;
-  HadPath, Restored: Boolean;
+  HadPath: Boolean;
 begin
   Directory := ExpandConstant('{app}');
   HadPath := RegQueryStringValue(HKCU, EnvironmentKey, 'Path', OriginalPath);
@@ -97,36 +123,20 @@ begin
     RaiseException('Could not add Surge to your user PATH.');
   if not RegWriteStringValue(HKCU, InstallerKey, 'PathEntry', Directory) then
   begin
-    if HadPath then
-      Restored := RegWriteStringValue(HKCU, EnvironmentKey, 'Path', OriginalPath)
-    else
-      Restored := RegDeleteValue(HKCU, EnvironmentKey, 'Path');
-    if not Restored then
-      RaiseException('Could not save the Surge Setup registry settings or restore your original user PATH.');
+    if not RemovePathEntry(Directory, not HadPath) then
+      RaiseException('Could not save the Surge Setup registry settings or remove Surge from your user PATH.');
     RaiseException('Could not save the Surge Setup registry settings.');
   end;
 end;
 
 procedure RemoveFromPath;
 var
-  CurrentPath, Directory, Entry: String;
-  Index: Integer;
+  Directory: String;
 begin
   if not RegQueryStringValue(HKCU, InstallerKey, 'PathEntry', Directory) then
     exit;
-  if RegQueryStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) then
-  begin
-    CurrentPath := ';' + CurrentPath + ';';
-    Entry := ';' + Directory + ';';
-    Index := Pos(Uppercase(Entry), Uppercase(CurrentPath));
-    if Index > 0 then
-    begin
-      Delete(CurrentPath, Index, Length(Entry) - 1);
-      CurrentPath := Copy(CurrentPath, 2, Length(CurrentPath) - 2);
-      if not RegWriteStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) then
-        RaiseException('Could not remove Surge from your user PATH.');
-    end;
-  end;
+  if not RemovePathEntry(Directory, False) then
+    RaiseException('Could not remove Surge from your user PATH.');
   RegDeleteValue(HKCU, InstallerKey, 'PathEntry');
   RegDeleteKeyIfEmpty(HKCU, InstallerKey);
 end;
