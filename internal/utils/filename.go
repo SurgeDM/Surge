@@ -32,11 +32,15 @@ func DetermineFilename(rawurl string, resp *http.Response) (string, io.Reader, e
 
 	// 1. Content-Disposition
 	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
+		var name string
 		if _, params, err := mime.ParseMediaType(cd); err == nil {
-			if name := params["filename"]; name != "" {
-				candidate = name
-				Debug("Filename from Content-Disposition: %s", candidate)
-			}
+			name = params["filename"]
+		} else {
+			name = lenientDispositionFilename(cd)
+		}
+		if name != "" {
+			candidate = name
+			Debug("Filename from Content-Disposition: %s", candidate)
 		}
 	}
 
@@ -120,6 +124,79 @@ func DetermineFilename(rawurl string, resp *http.Response) (string, io.Reader, e
 	Debug("Final resolved filename: %s", filename)
 
 	return filename, body, nil
+}
+
+// lenientDispositionFilename recovers the filename from a Content-Disposition
+// header that mime.ParseMediaType rejects outright, such as an unquoted value
+// with spaces (filename=my report.pdf), which browsers, curl and wget accept.
+// A decodable UTF-8 filename* wins over filename, as it does in the strict path.
+func lenientDispositionFilename(cd string) string {
+	var plain string
+	for _, part := range splitDispositionParams(cd) {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "filename*":
+			fields := strings.SplitN(value, "'", 3)
+			if len(fields) != 3 || !strings.EqualFold(fields[0], "utf-8") {
+				continue
+			}
+			if name, err := url.PathUnescape(fields[2]); err == nil && name != "" && utf8.ValidString(name) {
+				return name
+			}
+		case "filename":
+			if plain == "" {
+				plain = unquoteDispositionValue(value)
+			}
+		}
+	}
+	return plain
+}
+
+// splitDispositionParams splits on semicolons that are outside quoted strings.
+func splitDispositionParams(cd string) []string {
+	var parts []string
+	start, quoted := 0, false
+	for i := 0; i < len(cd); i++ {
+		switch cd[i] {
+		case '\\':
+			if quoted {
+				i++
+			}
+		case '"':
+			quoted = !quoted
+		case ';':
+			if !quoted {
+				parts = append(parts, cd[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, cd[start:])
+}
+
+func unquoteDispositionValue(value string) string {
+	if !strings.HasPrefix(value, `"`) {
+		return value
+	}
+	var b strings.Builder
+	for i := 1; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			if i+1 < len(value) {
+				i++
+				b.WriteByte(value[i])
+			}
+		case '"':
+			return b.String()
+		default:
+			b.WriteByte(value[i])
+		}
+	}
+	return b.String()
 }
 
 // queryParam returns the first value for key, matching the parameter name
