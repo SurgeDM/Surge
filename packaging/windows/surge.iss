@@ -39,7 +39,7 @@ Source: "{tmp}\terminal-profile.json"; DestDir: "{localappdata}\Microsoft\Window
 [Tasks]
 Name: addtopath; Description: "Add Surge to my PATH"
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
-Name: recommendedfont; Description: "Install the recommended font and set it up for Surge in Windows Terminal"; Flags: unchecked; Check: SupportsUserFonts
+Name: recommendedfont; Description: "Set up the recommended font for Surge (restart Windows Terminal after Setup)"; Flags: unchecked; Check: SupportsUserFonts
 
 [Icons]
 Name: "{userprograms}\Surge"; Filename: "{code:GetShortcutTarget}"; Parameters: "{code:GetShortcutArguments}"; WorkingDir: "{userdocs}"; IconFilename: "{app}\surge.exe"; IconIndex: 0
@@ -84,7 +84,7 @@ function GetShortcutArguments(Param: String): String;
 begin
   Result := '';
   if UseTerminalProfile then
-    Result := 'new-tab -p "' + TerminalProfileGUID + '" "' + ExpandConstant('{app}\surge.exe') + '"';
+    Result := 'new-tab -p "' + TerminalProfileGUID + '"';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
