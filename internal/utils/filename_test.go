@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeFilename(t *testing.T) {
@@ -300,5 +301,17 @@ func TestDetermineFilename_ContentDispositionRejectedByStrictParser(t *testing.T
 				t.Errorf("got %q, want %q", filename, tt.expected)
 			}
 		})
+	}
+}
+
+func TestSplitDispositionParamsIsLinear(t *testing.T) {
+	// Each bare quote used to rescan the parameter from its start.
+	cd := "attachment; x=y z; filename==" + strings.Repeat(`a="`, 1_000_000)
+	start := time.Now()
+	if got := lenientDispositionFilename(cd); !strings.HasPrefix(got, `=a="a="`) {
+		t.Errorf("got a filename starting %q", got[:min(len(got), 12)])
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("parsing a %d byte header took %v", len(cd), elapsed)
 	}
 }

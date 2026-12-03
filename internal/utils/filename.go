@@ -157,26 +157,36 @@ func lenientDispositionFilename(cd string) string {
 }
 
 // splitDispositionParams splits on semicolons that are outside quoted strings.
+// A quote opens a quoted string only as the first character of a value, so a
+// bare quote inside an unquoted value cannot swallow the parameters after it.
 func splitDispositionParams(cd string) []string {
 	var parts []string
-	start, quoted := 0, false
+	start, quoted, sawEquals, valueStart := 0, false, false, false
 	for i := 0; i < len(cd); i++ {
-		switch cd[i] {
-		case '\\':
-			if quoted && i+1 < len(cd) && (cd[i+1] == '"' || cd[i+1] == '\\') {
-				i++
+		c := cd[i]
+		if quoted {
+			switch c {
+			case '\\':
+				if i+1 < len(cd) && (cd[i+1] == '"' || cd[i+1] == '\\') {
+					i++
+				}
+			case '"':
+				quoted = false
 			}
-		case '"':
-			// A quote opens a quoted string only as the first character of a value.
-			before := strings.TrimRight(cd[start:i], " \t")
-			if quoted || (strings.HasSuffix(before, "=") && strings.Count(before, "=") == 1) {
-				quoted = !quoted
-			}
+			continue
+		}
+		switch c {
 		case ';':
-			if !quoted {
-				parts = append(parts, cd[start:i])
-				start = i + 1
-			}
+			parts = append(parts, cd[start:i])
+			start, sawEquals, valueStart = i+1, false, false
+		case '=':
+			valueStart = !sawEquals
+			sawEquals = true
+		case ' ', '\t':
+		case '"':
+			quoted, valueStart = valueStart, false
+		default:
+			valueStart = false
 		}
 	}
 	return append(parts, cd[start:])
