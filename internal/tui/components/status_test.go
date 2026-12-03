@@ -42,13 +42,14 @@ func TestStatusRenderWithSpinner(t *testing.T) {
 
 func TestDetermineStatus(t *testing.T) {
 	tests := []struct {
-		name     string
-		done     bool
-		paused   bool
-		hasError bool
-		started  bool
-		resuming bool
-		expected DownloadStatus
+		name          string
+		done          bool
+		paused        bool
+		hasError      bool
+		started       bool
+		resuming      bool
+		receivedBytes bool
+		expected      DownloadStatus
 	}{
 		{
 			name:     "Error takes highest precedence",
@@ -96,13 +97,19 @@ func TestDetermineStatus(t *testing.T) {
 			expected: StatusQueued,
 		},
 		{
-			name:     "Started and not paused is downloading",
-			done:     false,
-			paused:   false,
-			hasError: false,
+			name:     "Started without bytes is connecting",
 			started:  true,
-			resuming: false,
-			expected: StatusDownloading,
+			expected: StatusConnecting,
+		},
+		{
+			name:          "Started with bytes is downloading",
+			receivedBytes: true,
+			done:          false,
+			paused:        false,
+			hasError:      false,
+			started:       true,
+			resuming:      false,
+			expected:      StatusDownloading,
 		},
 		{
 			name:     "Started but resuming is queued",
@@ -117,7 +124,7 @@ func TestDetermineStatus(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := DetermineStatus(tt.done, tt.paused, tt.hasError, tt.started, tt.resuming)
+			got := DetermineStatus(tt.done, tt.paused, tt.hasError, tt.started, tt.resuming, tt.receivedBytes)
 			if got != tt.expected {
 				t.Errorf("DetermineStatus() = %v, want %v", got, tt.expected)
 			}
