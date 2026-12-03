@@ -281,7 +281,7 @@ jobs:
         run: |
           $version = $env:GITHUB_REF_NAME -creplace '^v', ''
           $output = Join-Path $env:RUNNER_TEMP 'surge-setup'
-          ./packaging/windows/build-setup.ps1 -Version $version -Archives dist/windows -OutputDir $output
+          ./packaging/windows/build-setup.ps1 -Version $version -Archives dist/windows -FontsArchive .goreleaser-extra/fonts.zip -OutputDir $output
           $setup = Join-Path $output "Surge_${version}_windows_setup.exe"
           ./packaging/windows/test-setup.ps1 -Setup $setup -Version $version
           $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()

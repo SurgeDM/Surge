@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)] [string] $Version,
     [Parameter(Mandatory)] [string] $Archives,
+    [Parameter(Mandatory)] [string] $FontsArchive,
     [Parameter(Mandatory)] [string] $OutputDir,
     [string] $Compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 )
@@ -13,6 +14,7 @@ $tempRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).Path
 $payload = New-Item -ItemType Directory -Path (Join-Path $tempRoot ("surge-setup-" + [guid]::NewGuid()))
 
 try {
+    Expand-Archive -LiteralPath $FontsArchive -DestinationPath $payload.FullName
     foreach ($arch in '386', 'amd64', 'arm64') {
         $archive = @(Get-ChildItem -LiteralPath $Archives -Recurse -File -Filter "Surge_${Version}_windows_${arch}.zip")
         if ($archive.Count -ne 1) {

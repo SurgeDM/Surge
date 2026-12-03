@@ -27,14 +27,25 @@ Source: "{#PayloadDir}\amd64\surge.exe"; DestDir: "{app}"; Check: IsX64Compatibl
 Source: "{#PayloadDir}\arm64\surge.exe"; DestDir: "{app}"; Check: IsArm64; Flags: ignoreversion
 Source: "{#PayloadDir}\386\surge.exe"; DestDir: "{app}"; Check: not IsX64Compatible and not IsArm64; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PayloadDir}\JetBrainsMonoNerdFont\JetBrainsMonoNerdFontMono-Regular.ttf"; DestDir: "{autofonts}"; FontInstall: "JetBrainsMono Nerd Font Mono"; Tasks: recommendedfont; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#PayloadDir}\JetBrainsMonoNerdFont\JetBrainsMonoNerdFontMono-Bold.ttf"; DestDir: "{autofonts}"; FontInstall: "JetBrainsMono Nerd Font Mono Bold"; Tasks: recommendedfont; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#PayloadDir}\JetBrainsMonoNerdFont\JetBrainsMonoNerdFontMono-Italic.ttf"; DestDir: "{autofonts}"; FontInstall: "JetBrainsMono Nerd Font Mono Italic"; Tasks: recommendedfont; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#PayloadDir}\JetBrainsMonoNerdFont\JetBrainsMonoNerdFontMono-BoldItalic.ttf"; DestDir: "{autofonts}"; FontInstall: "JetBrainsMono Nerd Font Mono Bold Italic"; Tasks: recommendedfont; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#PayloadDir}\JetBrainsMonoNerdFont\OFL.txt"; DestDir: "{app}\fonts"; Tasks: recommendedfont
+Source: "{#PayloadDir}\JetBrainsMonoNerdFont\NOTICE.md"; DestDir: "{app}\fonts"; Tasks: recommendedfont
+Source: "terminal-profile.json"; DestDir: "{localappdata}\Microsoft\Windows Terminal\Fragments\Surge"; Tasks: recommendedfont; Flags: ignoreversion; AfterInstall: ConfigureTerminalProfile
 
 [Tasks]
 Name: addtopath; Description: "Add Surge to my PATH"
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: recommendedfont; Description: "Install the recommended font and set it up for Surge in Windows Terminal"; Flags: unchecked; Check: SupportsUserFonts
 
 [Icons]
-Name: "{userprograms}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdocs}"; IconFilename: "{app}\surge.exe"; IconIndex: 0
-Name: "{userdesktop}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdocs}"; IconFilename: "{app}\surge.exe"; IconIndex: 0; Tasks: desktopicon
+Name: "{userprograms}\Surge"; Filename: "{code:GetShortcutTarget}"; Parameters: "{code:GetShortcutArguments}"; WorkingDir: "{userdocs}"; IconFilename: "{app}\surge.exe"; IconIndex: 0
+Name: "{userdesktop}\Surge"; Filename: "{code:GetShortcutTarget}"; Parameters: "{code:GetShortcutArguments}"; WorkingDir: "{userdocs}"; IconFilename: "{app}\surge.exe"; IconIndex: 0; Tasks: desktopicon
+
+[InstallDelete]
+Type: files; Name: "{localappdata}\Microsoft\Windows Terminal\Fragments\Surge\terminal-profile.json"; Tasks: not recommendedfont
 
 [Code]
 const
@@ -44,6 +55,53 @@ const
   SynchronizeAccess = $00100000;
   ErrorInvalidParameter = 87;
   WaitObjectSignaled = 0;
+  TerminalAlias = '{localappdata}\Microsoft\WindowsApps\wt.exe';
+  TerminalProfileGUID = '{64df35a8-b0ac-4f68-89e7-6d30af4961f5}';
+
+function SupportsUserFonts: Boolean;
+var
+  Windows: TWindowsVersion;
+begin
+  GetWindowsVersionEx(Windows);
+  Result := (Windows.Major > 10) or ((Windows.Major = 10) and (Windows.Build >= 17134));
+end;
+
+function UseTerminalProfile: Boolean;
+begin
+  Result := WizardIsTaskSelected('recommendedfont') and FileExists(ExpandConstant(TerminalAlias));
+end;
+
+function GetShortcutTarget(Param: String): String;
+begin
+  if UseTerminalProfile then
+    Result := ExpandConstant(TerminalAlias)
+  else
+    Result := ExpandConstant('{app}\surge.exe');
+end;
+
+function GetShortcutArguments(Param: String): String;
+begin
+  Result := '';
+  if UseTerminalProfile then
+    Result := 'new-tab -p "' + TerminalProfileGUID + '" "' + ExpandConstant('{app}\surge.exe') + '"';
+end;
+
+procedure ConfigureTerminalProfile;
+var
+  ProfilePath, CommandLine: String;
+  Data: AnsiString;
+  Profile: String;
+begin
+  ProfilePath := CurrentFilename;
+  if not LoadStringFromFile(ProfilePath, Data) then
+    RaiseException('Could not read the Surge Windows Terminal profile.');
+  Profile := String(Data);
+  CommandLine := ExpandConstant('{app}\surge.exe');
+  StringChangeEx(CommandLine, '\', '\\', True);
+  StringChangeEx(Profile, '@SURGE_COMMAND@', '\"' + CommandLine + '\"', True);
+  if not SaveStringToFile(ProfilePath, UTF8Encode(Profile), False) then
+    RaiseException('Could not save the Surge Windows Terminal profile.');
+end;
 
 // Inno Setup 6 runs the installer as a 32-bit process on all architectures.
 function OpenProcess(Access: Cardinal; InheritHandle: BOOL; ProcessID: Cardinal): Cardinal;
