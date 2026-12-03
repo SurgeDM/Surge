@@ -76,20 +76,30 @@ end;
 
 procedure AddToPath;
 var
-  CurrentPath, Directory: String;
+  OriginalPath, UpdatedPath, Directory: String;
+  HadPath, Restored: Boolean;
 begin
   Directory := ExpandConstant('{app}');
-  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath) and
-     RegValueExists(HKCU, EnvironmentKey, 'Path') then
+  HadPath := RegQueryStringValue(HKCU, EnvironmentKey, 'Path', OriginalPath);
+  if not HadPath and RegValueExists(HKCU, EnvironmentKey, 'Path') then
     RaiseException('Could not read your user PATH.');
-  if Pos(';' + Uppercase(Directory) + ';', ';' + Uppercase(CurrentPath) + ';') > 0 then
+  if Pos(';' + Uppercase(Directory) + ';', ';' + Uppercase(OriginalPath) + ';') > 0 then
     exit;
-  if CurrentPath <> '' then
-    CurrentPath := CurrentPath + ';';
-  if not RegWriteStringValue(HKCU, EnvironmentKey, 'Path', CurrentPath + Directory) then
+  UpdatedPath := Directory;
+  if OriginalPath <> '' then
+    UpdatedPath := OriginalPath + ';' + Directory;
+  if not RegWriteStringValue(HKCU, EnvironmentKey, 'Path', UpdatedPath) then
     RaiseException('Could not add Surge to your user PATH.');
   if not RegWriteStringValue(HKCU, InstallerKey, 'PathEntry', Directory) then
+  begin
+    if HadPath then
+      Restored := RegWriteStringValue(HKCU, EnvironmentKey, 'Path', OriginalPath)
+    else
+      Restored := RegDeleteValue(HKCU, EnvironmentKey, 'Path');
+    if not Restored then
+      RaiseException('Could not save the Surge Setup registry settings or restore your original user PATH.');
     RaiseException('Could not save the Surge Setup registry settings.');
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
