@@ -213,11 +213,11 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case selfUpdateResultMsg:
 		if errors.Is(msg.err, selfupdate.ErrNoUpdate) {
-			m.addStyledLogEntry(logComplete, "\u2714 Surge is already up to date")
+			m.addStyledLogEntry(logComplete, "\u2713 Surge is already up to date")
 			return m, nil
 		}
 		if msg.err != nil {
-			m.addStyledLogEntry(logError, fmt.Sprintf("\u2716 Update failed: %s", msg.err.Error()))
+			m.addStyledLogEntry(logError, fmt.Sprintf("\u2717 Update failed: %s", msg.err.Error()))
 			return m, nil
 		}
 		if msg.setupPath != "" {
@@ -230,7 +230,7 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Info != nil && msg.Info.LatestVersion != "" {
 			versionLabel = msg.Info.LatestVersion
 		}
-		m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2714 Installed Surge %s. Restarting...", versionLabel))
+		m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2713 Installed Surge %s. Restarting...", versionLabel))
 		m.RestartRequested = true
 		m.shuttingDown = true
 		return m, shutdownCmd(m.Service)

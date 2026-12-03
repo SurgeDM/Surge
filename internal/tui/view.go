@@ -367,7 +367,7 @@ func (m RootModel) View() tea.View {
 			detail += "\nInstall update downloads and runs Windows Setup."
 		}
 		modal := components.ConfirmationModal{
-			Title:       "\u2b06 Update Available",
+			Title:       "\u2191 Update Available",
 			Message:     fmt.Sprintf("A new version of Surge is available: %s", m.UpdateInfo.LatestVersion),
 			Detail:      detail,
 			Keys:        m.keys.Update,
@@ -432,7 +432,7 @@ func (m RootModel) View() tea.View {
 
 	// Global speed indicator
 	speedBps := m.cachedTotalSpeed
-	speedGlyph := lipgloss.NewStyle().Foreground(colors.Cyan()).Render("\u2B07")
+	speedGlyph := lipgloss.NewStyle().Foreground(colors.Cyan()).Render("\u2193")
 	var speedVal string
 	if speedBps <= 0 {
 		speedVal = lipgloss.NewStyle().Foreground(colors.Gray()).Render("0 B/s")

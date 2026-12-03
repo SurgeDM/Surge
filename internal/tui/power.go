@@ -125,7 +125,7 @@ func (m RootModel) handleAutoShutdownResult(err error) (RootModel, tea.Cmd) {
 		m.autoShutdownTriggered = false
 		m.autoShutdownRetrying = true
 		m.acquirePowerInhibitor()
-		m.addStyledLogEntry(logError, fmt.Sprintf("\u2716 Auto-shutdown failed: %v", err))
+		m.addStyledLogEntry(logError, fmt.Sprintf("\u2717 Auto-shutdown failed: %v", err))
 		return m, tea.Tick(autoShutdownRetryDelay, func(time.Time) tea.Msg {
 			return autoShutdownRetryMsg{}
 		})

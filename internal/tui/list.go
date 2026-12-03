@@ -42,7 +42,7 @@ func (i DownloadItem) Description() string {
 		pct = float64(d.Downloaded) / float64(d.Total) * 100
 	}
 
-	// Format: "⬇ Downloading • 45% • 2.5 MB/s • 50 MB / 100 MB"
+	// Format: "↓ Downloading • 45% • 2.5 MB/s • 50 MB / 100 MB"
 	sizeInfo := fmt.Sprintf("%s / %s",
 		utils.FormatBytes(d.Downloaded),
 		utils.FormatBytes(d.Total))

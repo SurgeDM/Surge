@@ -507,7 +507,8 @@ func initialRootModel(serverPort int, currentVersion string, service downloadser
 	// avoiding the CPU and redraw overhead of independent per-item spinners on
 	// large download lists.
 	s := spinner.New()
-	s.Spinner = spinner.MiniDot
+	// Use frames present in the recommended font without Braille fallback.
+	s.Spinner = spinner.Line
 
 	m := RootModel{
 		downloads:             downloads,
