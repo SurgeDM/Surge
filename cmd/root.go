@@ -38,6 +38,8 @@ var (
 )
 
 func init() {
+	// Surge can open its TUI directly when launched from Explorer.
+	cobra.MousetrapHelpText = ""
 	if info, ok := debug.ReadBuildInfo(); ok {
 		// Override with build info if ldflags didn't inject a version.
 		if (Version == "dev" || Version == "") && info.Main.Version != "" && info.Main.Version != "(devel)" {

@@ -10,6 +10,7 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 WizardImageFile=wizard-logo.png
 WizardSmallImageFile=..\..\assets\logo.png
+SetupIconFile=surge.ico
 PrivilegesRequired=lowest
 ChangesEnvironment=yes
 CloseApplications=yes
@@ -32,8 +33,8 @@ Name: addtopath; Description: "Add Surge to my PATH"
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Icons]
-Name: "{userprograms}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdocs}"
-Name: "{userdesktop}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdocs}"; Tasks: desktopicon
+Name: "{userprograms}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdocs}"; IconFilename: "{app}\surge.exe"; IconIndex: 0
+Name: "{userdesktop}\Surge"; Filename: "{app}\surge.exe"; WorkingDir: "{userdocs}"; IconFilename: "{app}\surge.exe"; IconIndex: 0; Tasks: desktopicon
 
 [Code]
 const
