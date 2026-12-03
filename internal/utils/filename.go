@@ -140,7 +140,7 @@ func lenientDispositionFilename(cd string) string {
 		value = strings.TrimSpace(value)
 		switch strings.ToLower(strings.TrimSpace(key)) {
 		case "filename*":
-			fields := strings.SplitN(value, "'", 3)
+			fields := strings.SplitN(unquoteDispositionValue(value), "'", 3)
 			if len(fields) != 3 || !strings.EqualFold(fields[0], "utf-8") {
 				continue
 			}
@@ -163,7 +163,7 @@ func splitDispositionParams(cd string) []string {
 	for i := 0; i < len(cd); i++ {
 		switch cd[i] {
 		case '\\':
-			if quoted {
+			if quoted && i+1 < len(cd) && (cd[i+1] == '"' || cd[i+1] == '\\') {
 				i++
 			}
 		case '"':
@@ -186,10 +186,11 @@ func unquoteDispositionValue(value string) string {
 	for i := 1; i < len(value); i++ {
 		switch value[i] {
 		case '\\':
-			if i+1 < len(value) {
+			// Only \" and \\ are escapes; a lone backslash is a Windows path separator.
+			if i+1 < len(value) && (value[i+1] == '"' || value[i+1] == '\\') {
 				i++
-				b.WriteByte(value[i])
 			}
+			b.WriteByte(value[i])
 		case '"':
 			return b.String()
 		default:
