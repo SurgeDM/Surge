@@ -280,6 +280,8 @@ func TestDetermineFilename_ContentDispositionRejectedByStrictParser(t *testing.T
 		{"escaped backslash in a quoted value", `attachment; filename="C:\\docs\\my report.pdf"; x=y z`, "my report.pdf"},
 		{"bare quote inside an unquoted value does not hide filename*", `attachment; filename=my"report.pdf; filename*=UTF-8''better.pdf`, "better.pdf"},
 		{"bare quote inside an unquoted value", `attachment; filename=my"report 1.pdf; size=3`, "my_report 1.pdf"},
+		{"non-breaking space before a quoted value", "attachment; filename=\u00a0\"report;Q1.pdf\"; x=y z", "report;Q1.pdf"},
+		{"line break before a quoted value", "attachment; filename=\r\n \"report;Q1.pdf\"; x=y z", "report;Q1.pdf"},
 		{"undecodable filename* falls back to filename", `attachment; filename=plain name.pdf; filename*=UTF-8''bad%ZZ.pdf`, "plain name.pdf"},
 		{"path in unquoted value is stripped", `attachment; filename=../../etc/my passwd.pdf`, "my passwd.pdf"},
 		{"no filename at all falls back to the URL", `attachment; size=1 2`, "fallback.pdf"},

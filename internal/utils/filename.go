@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/h2non/filetype"
@@ -159,6 +160,8 @@ func lenientDispositionFilename(cd string) string {
 // splitDispositionParams splits on semicolons that are outside quoted strings.
 // A quote opens a quoted string only as the first character of a value, so a
 // bare quote inside an unquoted value cannot swallow the parameters after it.
+// Whitespace before the value is whatever strings.TrimSpace removes, because
+// that is how the caller trims the value.
 func splitDispositionParams(cd string) []string {
 	var parts []string
 	start, quoted, sawEquals, valueStart := 0, false, false, false
@@ -182,11 +185,14 @@ func splitDispositionParams(cd string) []string {
 		case '=':
 			valueStart = !sawEquals
 			sawEquals = true
-		case ' ', '\t':
 		case '"':
 			quoted, valueStart = valueStart, false
 		default:
-			valueStart = false
+			r, size := utf8.DecodeRuneInString(cd[i:])
+			i += size - 1
+			if !unicode.IsSpace(r) {
+				valueStart = false
+			}
 		}
 	}
 	return append(parts, cd[start:])
