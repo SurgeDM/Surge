@@ -5,7 +5,9 @@ AppVersion={#SurgeVersion}
 AppPublisher=SurgeDM
 AppPublisherURL=https://github.com/SurgeDM/Surge
 DefaultDirName={localappdata}\Programs\Surge
+DisableWelcomePage=no
 DisableDirPage=yes
+DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ChangesEnvironment=yes
 CloseApplications=yes
@@ -13,6 +15,9 @@ CloseApplicationsFilter=surge.exe
 RestartApplications=no
 UninstallDisplayIcon={app}\surge.exe
 OutputBaseFilename=Surge_{#SurgeVersion}_windows_setup
+
+[Messages]
+WelcomeLabel2=Surge is a terminal-based download manager. Queue downloads, pause and resume transfers, and track progress from your terminal.%n%nSetup will install Surge for your Windows account.
 
 [Files]
 Source: "{#PayloadDir}\amd64\surge.exe"; DestDir: "{app}"; Check: IsX64Compatible and not IsArm64; Flags: ignoreversion
