@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +23,19 @@ import (
 func initTestState(t *testing.T) (string, func()) {
 	tmpDir := testutil.SetupStateDB(t)
 	return tmpDir, func() {}
+}
+
+func TestSizeProbeConnectionClosed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	defer server.Close()
+
+	d := NewConcurrentDownloader("test-id", nil, nil, types.DefaultRuntimeConfig())
+	_, err := d.bootstrapMetadata(t.Context(), server.Client(), server.URL)
+	if !errors.Is(err, types.ErrSizeProbeClosed) || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected size probe error wrapping EOF, got %v", err)
+	}
 }
 
 func TestConcurrentDownloader_Download(t *testing.T) {

@@ -406,6 +406,9 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 		return m, m.spinner.Tick
 
 	case types.EventQueued:
+		if msg.Message != "" {
+			m.addStyledLogEntry(logPlain, msg.Message)
+		}
 		found := false
 		if d := m.FindDownloadByID(msg.DownloadID); d != nil {
 			d.started = false

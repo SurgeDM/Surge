@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -27,10 +28,11 @@ type activeDownload struct {
 
 // queuedTask wraps a download config with SQS-style visibility and retry state
 type queuedTask struct {
-	cfg      types.DownloadRecord
-	retries  int
-	inFlight bool
-	retryAt  time.Time
+	sizeProbeClosed bool
+	cfg             types.DownloadRecord
+	retries         int
+	inFlight        bool
+	retryAt         time.Time
 }
 
 // Scheduler manages the download workers and tasks.
@@ -906,7 +908,7 @@ func (p *Scheduler) worker() {
 		localCfg := ad.config
 		p.mu.Unlock()
 
-		err := runDownload(ctx, &localCfg, func(id string) (bool, error) {
+		err := runDownload(ctx, &localCfg, qt.sizeProbeClosed, func(id string) (bool, error) {
 			return p.beginFinalization(id, ad)
 		})
 		if errors.Is(err, errCompletionUndelivered) {
@@ -977,6 +979,7 @@ func (p *Scheduler) worker() {
 
 			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
 				qt.retries++
+				qt.sizeProbeClosed = errors.Is(err, types.ErrSizeProbeClosed)
 				retryDelay := time.Second * time.Duration(qt.retries)
 				qt.retryAt = time.Now().Add(retryDelay)
 				qt.inFlight = true // Keep in-flight while sending progress outside lock
@@ -991,6 +994,7 @@ func (p *Scheduler) worker() {
 				if localCfg.ProgressCh != nil {
 					safeSendProgress(localCfg.ProgressCh, types.DownloadEvent{
 						Type:         types.EventQueued,
+						Message:      fmt.Sprintf("Retrying %s in %s", localCfg.Filename, retryDelay),
 						DownloadID:   localCfg.ID,
 						Filename:     localCfg.Filename,
 						URL:          localCfg.URL,
@@ -1143,7 +1147,7 @@ func sendPausedFallback(ch chan<- types.DownloadEvent, cfg *types.DownloadRecord
 // requeued for another attempt. Cancel, deadline, permanent HTTP, and
 // disk-full errors are excluded — retrying them is pointless.
 func shouldRetryFailedDownload(isShuttingDown bool, err error, retries int) bool {
-	if isShuttingDown || errors.Is(err, errCompletionUndelivered) {
+	if isShuttingDown || errors.Is(err, errCompletionUndelivered) || errors.Is(err, errPlainGETFailed) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1160,6 +1164,10 @@ func shouldRetryFailedDownload(isShuttingDown bool, err error, retries int) bool
 	}
 	if types.IsInsufficientDiskSpace(err) {
 		return false
+	}
+	// Allow one reconnect when the size probe closes before any response.
+	if errors.Is(err, types.ErrSizeProbeClosed) {
+		return retries < 1
 	}
 	return retries < 10
 }

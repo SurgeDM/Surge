@@ -18,6 +18,13 @@ import (
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
+func TestSizeProbeClosedRetryLimit(t *testing.T) {
+	err := fmt.Errorf("download setup: %w", types.ErrSizeProbeClosed)
+	if !shouldRetryFailedDownload(false, err, 0) || shouldRetryFailedDownload(false, err, 1) {
+		t.Fatal("a closed size probe should get one reconnect")
+	}
+}
+
 func TestNew(t *testing.T) {
 	ch := make(chan types.DownloadEvent, 10)
 	pool := New(ch, 3)

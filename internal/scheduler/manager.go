@@ -103,10 +103,12 @@ func uniqueFilePath(path string) string {
 
 // RunDownload is the main entry point for downloads executed by the Engine pool
 func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
-	return runDownload(ctx, cfg, nil)
+	return runDownload(ctx, cfg, false, nil)
 }
 
-func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete func(string) (bool, error)) error {
+var errPlainGETFailed = errors.New("connection closed during size checks and the ordinary GET failed")
+
+func runDownload(ctx context.Context, cfg *types.DownloadRecord, previousSizeProbeClosed bool, beforeComplete func(string) (bool, error)) error {
 	start := time.Now()
 	if cfg.Runtime == nil {
 		cfg.Runtime = types.DefaultRuntimeConfig()
@@ -211,6 +213,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	// the range pipeline even with one worker so fresh downloads remain resumable.
 	var downloadErr error
 	useConcurrent := cfg.SupportsRange
+	plainGET := false
 
 	if useConcurrent {
 		utils.Debug("Using concurrent downloader")
@@ -260,6 +263,16 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 			downloaded = progState.Bytes.Downloaded.Load()
 		}
 
+		if previousSizeProbeClosed && errors.Is(downloadErr, types.ErrSizeProbeClosed) &&
+			!cfg.IsResume && downloaded == 0 && cfg.Downloaded == 0 && len(cfg.Tasks) == 0 && len(cfg.ChunkBitmap) == 0 {
+			info, statErr := os.Lstat(finalDestPath + types.IncompleteSuffix)
+			if statErr == nil && info.Mode().IsRegular() && info.Size() == 0 {
+				plainGET = true
+				useConcurrent = false
+				cfg.SupportsRange = false
+			}
+		}
+
 		// Only confirmed lack of range support warrants restarting from byte zero.
 		if shouldFallbackToSingle(downloadErr, downloaded) {
 			utils.Debug("Concurrent download failed: %v - falling back to single-threaded", downloadErr)
@@ -304,6 +317,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		// Fallback to single-threaded downloader
 		utils.Debug("Using single-threaded downloader")
 		d := single.NewSingleDownloader(cfg.ID, cfg.ProgressCh, progState, cfg.Runtime)
+		d.SingleAttempt = plainGET
 		d.ImportThrottleState(cfg)
 		defer d.ExportThrottleState(cfg)
 		d.Headers = cfg.Headers // Forward custom headers from browser extension
@@ -314,6 +328,9 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 			effectiveTotalSize = d.TotalSize
 		}
 		if downloadErr != nil {
+			if plainGET {
+				downloadErr = fmt.Errorf("%w: %w", errPlainGETFailed, downloadErr)
+			}
 			utils.Debug("Single-threaded download failed: %v", downloadErr)
 		} else {
 			utils.Debug("Single-threaded download completed: %d bytes", effectiveTotalSize)

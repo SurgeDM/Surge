@@ -38,6 +38,8 @@ var (
 
 	// ErrRetryBudgetExceeded ends automatic retries while retaining resumable data.
 	ErrRetryBudgetExceeded = errors.New("automatic retry budget exhausted")
+
+	ErrSizeProbeClosed = errors.New("connection closed before the download size could be determined")
 )
 
 // IsInsufficientDiskSpace reports whether err is (or wraps) a disk-full
