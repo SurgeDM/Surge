@@ -23,6 +23,7 @@ OutputBaseFilename=Surge_{#SurgeVersion}_windows_setup
 WelcomeLabel2=Surge is a terminal-based download manager. Queue downloads, pause and resume transfers, and track progress from your terminal.%n%nSetup will install Surge for your Windows account.
 
 [Files]
+Source: "terminal-profile.json"; Flags: dontcopy noencryption
 Source: "{#PayloadDir}\amd64\surge.exe"; DestDir: "{app}"; Check: IsX64Compatible and not IsArm64; Flags: ignoreversion
 Source: "{#PayloadDir}\arm64\surge.exe"; DestDir: "{app}"; Check: IsArm64; Flags: ignoreversion
 Source: "{#PayloadDir}\386\surge.exe"; DestDir: "{app}"; Check: not IsX64Compatible and not IsArm64; Flags: ignoreversion
@@ -33,7 +34,7 @@ Source: "{#PayloadDir}\JetBrainsMonoNerdFont\JetBrainsMonoNerdFontMono-Italic.tt
 Source: "{#PayloadDir}\JetBrainsMonoNerdFont\JetBrainsMonoNerdFontMono-BoldItalic.ttf"; DestDir: "{autofonts}"; FontInstall: "JetBrainsMono Nerd Font Mono Bold Italic"; Tasks: recommendedfont; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "{#PayloadDir}\JetBrainsMonoNerdFont\OFL.txt"; DestDir: "{app}\fonts"; Tasks: recommendedfont
 Source: "{#PayloadDir}\JetBrainsMonoNerdFont\NOTICE.md"; DestDir: "{app}\fonts"; Tasks: recommendedfont
-Source: "terminal-profile.json"; DestDir: "{localappdata}\Microsoft\Windows Terminal\Fragments\Surge"; Tasks: recommendedfont; Flags: ignoreversion; AfterInstall: ConfigureTerminalProfile
+Source: "{tmp}\terminal-profile.json"; DestDir: "{localappdata}\Microsoft\Windows Terminal\Fragments\Surge"; Tasks: recommendedfont; Flags: external ignoreversion; ExternalSize: 512
 
 [Tasks]
 Name: addtopath; Description: "Add Surge to my PATH"
@@ -86,21 +87,28 @@ begin
     Result := 'new-tab -p "' + TerminalProfileGUID + '" "' + ExpandConstant('{app}\surge.exe') + '"';
 end;
 
-procedure ConfigureTerminalProfile;
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ProfilePath, CommandLine: String;
   Data: AnsiString;
   Profile: String;
 begin
-  ProfilePath := CurrentFilename;
+  Result := '';
+  if not WizardIsTaskSelected('recommendedfont') then
+    Exit;
+  ExtractTemporaryFile('terminal-profile.json');
+  ProfilePath := ExpandConstant('{tmp}\terminal-profile.json');
   if not LoadStringFromFile(ProfilePath, Data) then
-    RaiseException('Could not read the Surge Windows Terminal profile.');
+  begin
+    Result := 'Could not read the bundled Surge Windows Terminal profile.';
+    Exit;
+  end;
   Profile := String(Data);
   CommandLine := ExpandConstant('{app}\surge.exe');
   StringChangeEx(CommandLine, '\', '\\', True);
   StringChangeEx(Profile, '@SURGE_COMMAND@', '\"' + CommandLine + '\"', True);
   if not SaveStringToFile(ProfilePath, UTF8Encode(Profile), False) then
-    RaiseException('Could not save the Surge Windows Terminal profile.');
+    Result := 'Could not prepare the Surge Windows Terminal profile.';
 end;
 
 // Inno Setup 6 runs the installer as a 32-bit process on all architectures.
