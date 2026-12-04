@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"path"
+	"runtime"
 	"strings"
 	"time"
 
@@ -361,10 +362,14 @@ func (m RootModel) View() tea.View {
 	}
 
 	if m.state == UpdateAvailableState && m.UpdateInfo != nil {
+		detail := fmt.Sprintf("Current: %s", m.UpdateInfo.CurrentVersion)
+		if runtime.GOOS == "windows" {
+			detail += "\nInstall update downloads and runs Windows Setup."
+		}
 		modal := components.ConfirmationModal{
-			Title:       "\u2b06 Update Available",
+			Title:       "\u2191 Update Available",
 			Message:     fmt.Sprintf("A new version of Surge is available: %s", m.UpdateInfo.LatestVersion),
-			Detail:      fmt.Sprintf("Current: %s", m.UpdateInfo.CurrentVersion),
+			Detail:      detail,
 			Keys:        m.keys.Update,
 			Help:        m.help,
 			BorderColor: colors.Cyan(),
@@ -427,7 +432,7 @@ func (m RootModel) View() tea.View {
 
 	// Global speed indicator
 	speedBps := m.cachedTotalSpeed
-	speedGlyph := lipgloss.NewStyle().Foreground(colors.Cyan()).Render("\u2B07")
+	speedGlyph := lipgloss.NewStyle().Foreground(colors.Cyan()).Render("\u2193")
 	var speedVal string
 	if speedBps <= 0 {
 		speedVal = lipgloss.NewStyle().Foreground(colors.Gray()).Render("0 B/s")

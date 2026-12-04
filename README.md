@@ -67,11 +67,14 @@ Surge is available on multiple platforms. Choose the method that works best for 
 | **Arch Linux (AUR)**         | `yay -S surge`                                                                 | Managed via AUR.                             |
 | **macOS / Linux (Homebrew)** | `brew install SurgeDM/tap/surge`                                      | Recommended for Mac/Linux users.             |
 | **Nix / NixOS**              | `nix profile install --refresh github:SurgeDM/Surge`                   | Installs the official release and adds `surge` to your Nix profile. [Nix instructions](docs/getting-started.md#nix-installation-and-updates). |
-| **Windows**         | `winget install surge-downloader.surge`<br />or<br />`scoop install surge`<br />or<br />`choco install surge` | Recommended for Windows users.               |
+| **Windows Setup**           | [Download Setup from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Run `Surge_<version>_windows_setup.exe`. Launch Surge from Start or choose a desktop shortcut during Setup. Adding `surge` to your user PATH is selected by default. |
+| **Windows package managers** | `winget install surge-downloader.surge`<br />or<br />`scoop install surge`<br />or<br />`choco install surge` | Use the same package manager for updates. |
 | **Dockerfile**               | [See instructions](#4-server-mode-with-docker-compose)                              | Run Surge in server mode with Docker Compose |
 | **Go Install**               | `go install github.com/SurgeDM/Surge@latest`                          | Requires Go 1.25+                           |
 
 ---
+
+To upgrade a Windows Setup installation, choose **Install update** in Surge. Surge downloads and verifies the newer Setup, then closes so Setup can run. To uninstall, use **Settings → Apps → Installed apps**. Your settings and history stay in `%APPDATA%\surge`, and your downloads stay in their chosen folders. Windows ZIP archives are also available on the release page.
 
 ## Usage
 

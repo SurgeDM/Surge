@@ -18,7 +18,7 @@ func (m RootModel) handleDownloadRequestMsg(msg types.DownloadEvent, queueIfBusy
 			duplicateID = duplicateID || strings.TrimSpace(queued.DownloadID) == msg.DownloadID
 		}
 		if duplicateID {
-			m.addStyledLogEntry(logError, "\u2716 Download ID already exists")
+			m.addStyledLogEntry(logError, "\u2717 Download ID already exists")
 			if !queueIfBusy {
 				return m.showNextPendingRequest()
 			}

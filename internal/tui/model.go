@@ -290,7 +290,8 @@ type RootModel struct {
 	enqueueCtx       context.Context
 	cancelEnqueue    context.CancelFunc
 	shuttingDown     bool
-	RestartRequested bool // Flag to signal process re-exec after TUI shutdown
+	RestartRequested bool   // Flag to signal process re-exec after TUI shutdown
+	WindowsSetupPath string // Verified installer to launch after TUI shutdown
 
 	autoShutdownArmed     bool
 	autoShutdownTriggered bool
@@ -506,7 +507,8 @@ func initialRootModel(serverPort int, currentVersion string, service downloadser
 	// avoiding the CPU and redraw overhead of independent per-item spinners on
 	// large download lists.
 	s := spinner.New()
-	s.Spinner = spinner.MiniDot
+	// Use frames present in the recommended font without Braille fallback.
+	s.Spinner = spinner.Line
 
 	m := RootModel{
 		downloads:             downloads,

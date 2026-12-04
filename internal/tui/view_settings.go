@@ -85,7 +85,7 @@ func (m RootModel) viewSettings() string {
 			Bold(true).
 			Padding(0, 2).
 			MaxWidth(width - 6).
-			Render("\u2716 " + m.settingsError)
+			Render("\u2717 " + m.settingsError)
 		errorHeight = lipgloss.Height(errorLine)
 	}
 

@@ -107,7 +107,7 @@ func (m RootModel) updateEvents(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case resumeResultMsg:
 		if msg.err != nil {
-			m.addStyledLogEntry(logError, fmt.Sprintf("\u2716 Auto-resume failed for %s: %v", msg.id, msg.err))
+			m.addStyledLogEntry(logError, fmt.Sprintf("\u2717 Auto-resume failed for %s: %v", msg.id, msg.err))
 			return m, nil
 		}
 		if d := m.FindDownloadByID(msg.id); d != nil && (d.paused || !d.started) {
@@ -176,7 +176,7 @@ func (m RootModel) updateEvents(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.UpdateListItems()
 		}
-		m.addStyledLogEntry(logError, "\u2716 Failed to enqueue download: "+msg.err.Error())
+		m.addStyledLogEntry(logError, "\u2717 Failed to enqueue download: "+msg.err.Error())
 		m, autoCmd := m.refreshAutoShutdown()
 		return m, autoCmd
 
@@ -269,7 +269,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			d.started = true
 			m.SelectedDownloadID = msg.DownloadID
 			m.UpdateListItems()
-			m.addStyledLogEntry(logStarted, "\u2b07 Started: "+msg.Filename)
+			m.addStyledLogEntry(logStarted, "\u2193 Started: "+msg.Filename)
 			return m, tea.Batch(progressCmd, m.spinner.Tick)
 		}
 
@@ -288,7 +288,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			m.downloads = append(m.downloads, newDownload)
 			m.SelectedDownloadID = msg.DownloadID
 			m.UpdateListItems()
-			m.addStyledLogEntry(logStarted, "\u2b07 Started: "+msg.Filename)
+			m.addStyledLogEntry(logStarted, "\u2193 Started: "+msg.Filename)
 			return m, m.spinner.Tick
 		}
 
@@ -342,7 +342,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 				} else if msg.Elapsed.Seconds() > 0 {
 					speed = float64(d.Total) / msg.Elapsed.Seconds()
 				}
-				m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2714 Done: %s (%.2f MiB/s)", d.Filename, speed/float64(utils.MiB)))
+				m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2713 Done: %s (%.2f MiB/s)", d.Filename, speed/float64(utils.MiB)))
 			}
 		}
 		m.cachedTotalSpeed = m.calcTotalSpeedBps()
@@ -357,7 +357,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			d.paused, d.pausing, d.resuming = false, false, false
 			d.err = msg.Err
 			d.done = true
-			m.addStyledLogEntry(logError, "\u2716 Error: "+d.Filename)
+			m.addStyledLogEntry(logError, "\u2717 Error: "+d.Filename)
 			found = true
 		}
 		if !found {
@@ -366,7 +366,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			newDownload.done = true
 			newDownload.started = true
 			m.downloads = append(m.downloads, newDownload)
-			m.addStyledLogEntry(logError, "\u2716 Error: "+msg.Filename)
+			m.addStyledLogEntry(logError, "\u2717 Error: "+msg.Filename)
 		}
 		m.cachedTotalSpeed = m.calcTotalSpeedBps()
 		m.UpdateListItems()
@@ -381,7 +381,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			d.RateLimit = msg.RateLimit
 			d.RateLimitSet = msg.RateLimitSet
 			d.Speed = 0
-			m.addStyledLogEntry(logPaused, "\u23f8 Paused: "+d.Filename)
+			m.addStyledLogEntry(logPaused, "\u2016 Paused: "+d.Filename)
 		}
 		m.cachedTotalSpeed = m.calcTotalSpeedBps()
 		m.UpdateListItems()
@@ -435,7 +435,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 	case types.EventRemoved:
 		if m.removeDownloadByID(msg.DownloadID) {
 			if msg.Filename != "" {
-				m.addStyledLogEntry(logError, "\u2716 Removed: "+msg.Filename)
+				m.addStyledLogEntry(logError, "\u2717 Removed: "+msg.Filename)
 			}
 			m.cachedTotalSpeed = m.calcTotalSpeedBps()
 			m.UpdateListItems()
