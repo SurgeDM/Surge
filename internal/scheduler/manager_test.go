@@ -220,7 +220,9 @@ func TestPlainGETAfterRepeatedSizeProbeEOF(t *testing.T) {
 				}
 				ordinary.Add(1)
 				w.WriteHeader(status)
-				fmt.Fprint(w, "payload")
+				if _, err := fmt.Fprint(w, "payload"); err != nil {
+					t.Errorf("write response: %v", err)
+				}
 			}))
 			defer server.Close()
 			dir := t.TempDir()

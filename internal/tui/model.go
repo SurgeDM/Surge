@@ -882,6 +882,8 @@ func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadM
 	dm.phase = s.Phase
 	if s.Status == "verifying" || s.Status == "finalizing" {
 		dm.phase = s.Status
+	}
+	if dm.phase == "verifying" || dm.phase == "finalizing" {
 		dm.started = true
 	}
 	dm.Downloaded = s.Downloaded
@@ -922,8 +924,9 @@ func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadM
 		dm.started = false
 	case "downloading":
 		dm.started = true
-		dm.receivedBytes = s.Speed > 0
+		dm.receivedBytes = s.ReceivedBytes
 	}
+	dm.receivedBytes = dm.receivedBytes || dm.phase == "verifying" || dm.phase == "finalizing"
 
 	if s.TotalSize > 0 {
 		dm.progress.SetPercent(s.Progress / 100.0)

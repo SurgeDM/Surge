@@ -247,6 +247,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			d.Filename = msg.Filename
 			d.FilenameLower = strings.ToLower(msg.Filename)
 			d.Total = msg.Total
+			d.Downloaded = msg.Downloaded
 			d.Destination = msg.DestPath
 			d.RateLimit = msg.RateLimit
 			d.RateLimitSet = msg.RateLimitSet
@@ -287,6 +288,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 				}
 			}
 			newDownload.started = true
+			newDownload.Downloaded = msg.Downloaded
 			m.downloads = append(m.downloads, newDownload)
 			m.SelectedDownloadID = msg.DownloadID
 			m.UpdateListItems()

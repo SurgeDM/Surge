@@ -977,9 +977,15 @@ func (p *Scheduler) worker() {
 			_, slotTaken := p.queued[localCfg.ID]
 			foreignActive := p.downloads[localCfg.ID] != nil
 
-			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
+			canRetry := shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries)
+			sizeProbeClosed := errors.Is(err, types.ErrSizeProbeClosed)
+			if sizeProbeClosed {
+				// The reconnect allowance applies to consecutive size-probe EOFs.
+				canRetry = !p.isShuttingDown && !qt.sizeProbeClosed
+			}
+			if canRetry && !slotTaken && !foreignActive {
 				qt.retries++
-				qt.sizeProbeClosed = errors.Is(err, types.ErrSizeProbeClosed)
+				qt.sizeProbeClosed = sizeProbeClosed
 				retryDelay := time.Second * time.Duration(qt.retries)
 				qt.retryAt = time.Now().Add(retryDelay)
 				qt.inFlight = true // Keep in-flight while sending progress outside lock
@@ -1165,10 +1171,6 @@ func shouldRetryFailedDownload(isShuttingDown bool, err error, retries int) bool
 	if types.IsInsufficientDiskSpace(err) {
 		return false
 	}
-	// Allow one reconnect when the size probe closes before any response.
-	if errors.Is(err, types.ErrSizeProbeClosed) {
-		return retries < 1
-	}
 	return retries < 10
 }
 
@@ -1239,14 +1241,15 @@ func (p *Scheduler) GetStatus(id string) *types.DownloadStatus {
 	downloaded, totalSize, _, sessionElapsed, connections, sessionStart := state.GetProgress()
 
 	status := &types.DownloadStatus{MaxConnections: capacity, Connections: int(connections),
-		ID:           id,
-		URL:          adURL,
-		Filename:     filename,
-		TotalSize:    totalSize,
-		Downloaded:   downloaded,
-		Status:       "downloading",
-		RateLimit:    adRateLimitBps,
-		RateLimitSet: adRateLimitSet,
+		ID:            id,
+		URL:           adURL,
+		Filename:      filename,
+		TotalSize:     totalSize,
+		Downloaded:    downloaded,
+		ReceivedBytes: downloaded > sessionStart,
+		Status:        "downloading",
+		RateLimit:     adRateLimitBps,
+		RateLimitSet:  adRateLimitSet,
 	}
 	if dp := state.GetDestPath(); dp != "" {
 		status.DestPath = dp

@@ -181,12 +181,17 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, previousSizePro
 	// Send download started message
 	if cfg.ProgressCh != nil {
 		rateLimit, rateLimitSet := currentRateLimit()
+		downloaded := cfg.Downloaded
+		if progState != nil {
+			downloaded = max(downloaded, progState.Bytes.VerifiedProgress.Load())
+		}
 		safeSendProgress(cfg.ProgressCh, types.DownloadEvent{
 			Type: types.EventStarted, Artifact: cfg.Artifact,
 			DownloadID:   cfg.ID,
 			URL:          cfg.URL,
 			Filename:     finalFilename,
 			Total:        cfg.TotalSize, // Relies on TotalSize from Config
+			Downloaded:   downloaded,
 			DestPath:     finalDestPath,
 			State:        cfg,
 			RateLimit:    rateLimit,
