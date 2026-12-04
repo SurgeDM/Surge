@@ -981,7 +981,7 @@ func (p *Scheduler) worker() {
 			sizeProbeClosed := errors.Is(err, types.ErrSizeProbeClosed)
 			if sizeProbeClosed {
 				// The reconnect allowance applies to consecutive size-probe EOFs.
-				canRetry = !p.isShuttingDown && !qt.sizeProbeClosed
+				canRetry = canRetry && !qt.sizeProbeClosed
 			}
 			if canRetry && !slotTaken && !foreignActive {
 				qt.retries++
