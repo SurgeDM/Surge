@@ -60,15 +60,15 @@ Surge is available on multiple platforms. Choose the method that works best for 
 
 | Platform / Method                  | Command / Instructions                                                           | Notes                                        |
 | :--------------------------------- | :------------------------------------------------------------------------------- | :------------------------------------------- |
-| **Prebuilt Binary**          | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Easiest method. Just download and run.       |
-| **FreeBSD**                  | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Extract the `freebsd` archive for your architecture and run `surge`. User service management and power actions are unavailable. |
+| **Windows Setup** | [Download Setup from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Recommended for Windows. Run `Surge_<version>_windows_setup.exe` to get the right build for your PC, add Surge to your user `PATH`, and set up the bundled Nerd Font. |
+| **macOS / Linux (Homebrew)** | `brew install SurgeDM/tap/surge`                                      | Recommended for Mac/Linux users.             |
 | **macOS / Linux (Install Script)** | `curl -fsSL https://surgedm.github.io/install \| sh` | Verifies the release checksum and installs to `~/.local/bin`. Run again to update. [Script options](docs/getting-started.md#install-surge). |
+| **Windows package managers** | `winget install surge-downloader.surge`<br />or<br />`scoop install surge`<br />or<br />`choco install surge` | Use the same package manager for updates. |
+| **Prebuilt Binary**          | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Extract the archive for your platform and run Surge.       |
 | **Linux AppImage**           | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Run `chmod +x Surge_..._linux_x86_64.AppImage`, then `./Surge_..._linux_x86_64.AppImage`. Supports delta updates. |
 | **Arch Linux (AUR)**         | `yay -S surge`                                                                 | Managed via AUR.                             |
-| **macOS / Linux (Homebrew)** | `brew install SurgeDM/tap/surge`                                      | Recommended for Mac/Linux users.             |
 | **Nix / NixOS**              | `nix profile install --refresh github:SurgeDM/Surge`                   | Installs the official release and adds `surge` to your Nix profile. [Nix instructions](docs/getting-started.md#nix-installation-and-updates). |
-| **Windows Setup**           | [Download Setup from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Run `Surge_<version>_windows_setup.exe`. Launch Surge from Start or choose a desktop shortcut during Setup. Adding `surge` to your user PATH is selected by default. |
-| **Windows package managers** | `winget install surge-downloader.surge`<br />or<br />`scoop install surge`<br />or<br />`choco install surge` | Use the same package manager for updates. |
+| **FreeBSD**                  | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Extract the `freebsd` archive for your architecture and run `surge`. User service management and power actions are unavailable. |
 | **Dockerfile**               | [See instructions](#4-server-mode-with-docker-compose)                              | Run Surge in server mode with Docker Compose |
 | **Go Install**               | `go install github.com/SurgeDM/Surge@latest`                          | Requires Go 1.25+                           |
 
