@@ -24,6 +24,7 @@ WelcomeLabel2=Surge is a terminal-based download manager. Queue downloads, pause
 
 [Files]
 Source: "terminal-profile.json"; Flags: dontcopy noencryption
+Source: "set-terminal-font.ps1"; Flags: dontcopy noencryption
 Source: "{#PayloadDir}\amd64\surge.exe"; DestDir: "{app}"; Check: IsX64Compatible and not IsArm64; Flags: ignoreversion
 Source: "{#PayloadDir}\arm64\surge.exe"; DestDir: "{app}"; Check: IsArm64; Flags: ignoreversion
 Source: "{#PayloadDir}\386\surge.exe"; DestDir: "{app}"; Check: not IsX64Compatible and not IsArm64; Flags: ignoreversion
@@ -109,6 +110,23 @@ begin
   StringChangeEx(Profile, '@SURGE_COMMAND@', '\"' + CommandLine + '\"', True);
   if not SaveStringToFile(ProfilePath, UTF8Encode(Profile), False) then
     Result := 'Could not prepare the Surge Windows Terminal profile.';
+end;
+
+procedure ApplyTerminalFont;
+var
+  Arguments: String;
+  ExitCode: Integer;
+begin
+  ExtractTemporaryFile('set-terminal-font.ps1');
+  Arguments := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
+    AddQuotes(ExpandConstant('{tmp}\set-terminal-font.ps1')) + ' -LocalAppData ' +
+    AddQuotes(ExpandConstant('{localappdata}'));
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    Arguments, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+  begin
+    Log('Could not update the existing Surge Windows Terminal profile. Exit code: ' + IntToStr(ExitCode));
+    SuppressibleMsgBox('Restart Windows Terminal to load the Surge font profile.', mbInformation, MB_OK, IDOK);
+  end;
 end;
 
 // Inno Setup 6 runs the installer as a 32-bit process on all architectures.
@@ -223,6 +241,8 @@ begin
     AddToPath
   else
     RemoveFromPath;
+  if WizardIsTaskSelected('recommendedfont') then
+    ApplyTerminalFont;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
