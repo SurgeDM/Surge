@@ -898,7 +898,10 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("failed to bootstrap concurrent download: %w", err)
+		if errors.Is(err, io.EOF) {
+			return 0, fmt.Errorf("%w: %w", types.ErrSizeProbeClosed, err)
+		}
+		return 0, fmt.Errorf("could not determine download size: %w", err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32*utils.KiB))

@@ -94,7 +94,8 @@ func (m RootModel) updateEvents(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		needsSpinner := false
 		for _, d := range m.downloads {
-			if d.processing || d.moving || d.pausing || d.resuming || components.DetermineStatus(d.done, d.paused, d.err != nil, d.started, d.resuming) == components.StatusQueued {
+			status := components.DetermineStatus(d.done, d.paused, d.err != nil, d.started, d.resuming, d.receivedBytes)
+			if d.processing || d.moving || d.pausing || d.resuming || status == components.StatusQueued || status == components.StatusConnecting {
 				needsSpinner = true
 				break
 			}
@@ -246,6 +247,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			d.Filename = msg.Filename
 			d.FilenameLower = strings.ToLower(msg.Filename)
 			d.Total = msg.Total
+			d.Downloaded = msg.Downloaded
 			d.Destination = msg.DestPath
 			d.RateLimit = msg.RateLimit
 			d.RateLimitSet = msg.RateLimitSet
@@ -267,9 +269,10 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 				d.state.SetTotalSize(msg.Total)
 			}
 			d.started = true
+			d.receivedBytes = false
 			m.SelectedDownloadID = msg.DownloadID
 			m.UpdateListItems()
-			m.addStyledLogEntry(logStarted, "\u2b07 Started: "+msg.Filename)
+			m.addStyledLogEntry(logPlain, "Connecting: "+msg.Filename)
 			return m, tea.Batch(progressCmd, m.spinner.Tick)
 		}
 
@@ -285,10 +288,11 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 				}
 			}
 			newDownload.started = true
+			newDownload.Downloaded = msg.Downloaded
 			m.downloads = append(m.downloads, newDownload)
 			m.SelectedDownloadID = msg.DownloadID
 			m.UpdateListItems()
-			m.addStyledLogEntry(logStarted, "\u2b07 Started: "+msg.Filename)
+			m.addStyledLogEntry(logPlain, "Connecting: "+msg.Filename)
 			return m, m.spinner.Tick
 		}
 
@@ -397,6 +401,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			d.paused = false
 			d.pausing = false
 			d.resuming = true
+			d.receivedBytes = false
 			d.hasEtaSpeed = false
 			d.etaSpeed = 0
 			d.lastETA = 0
@@ -406,6 +411,9 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 		return m, m.spinner.Tick
 
 	case types.EventQueued:
+		if msg.Message != "" {
+			m.addStyledLogEntry(logPlain, msg.Message)
+		}
 		found := false
 		if d := m.FindDownloadByID(msg.DownloadID); d != nil {
 			d.started = false

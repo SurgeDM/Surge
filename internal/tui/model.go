@@ -127,14 +127,15 @@ type DownloadModel struct {
 	// No direct state access or polling reporter
 	state *engineprogress.DownloadProgress // Keep for now if needed for details view, but mostly passive
 
-	phase       string
-	done        bool
-	started     bool // Engine has confirmed start
-	err         error
-	paused      bool
-	pausing     bool // UI state: transitioning to pause
-	resuming    bool // UI state: waiting for async resume
-	rateLimited bool
+	phase         string
+	receivedBytes bool
+	done          bool
+	started       bool // Engine has confirmed start
+	err           error
+	paused        bool
+	pausing       bool // UI state: transitioning to pause
+	resuming      bool // UI state: waiting for async resume
+	rateLimited   bool
 }
 
 type RootModel struct {
@@ -881,6 +882,8 @@ func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadM
 	dm.phase = s.Phase
 	if s.Status == "verifying" || s.Status == "finalizing" {
 		dm.phase = s.Status
+	}
+	if dm.phase == "verifying" || dm.phase == "finalizing" {
 		dm.started = true
 	}
 	dm.Downloaded = s.Downloaded
@@ -921,7 +924,9 @@ func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadM
 		dm.started = false
 	case "downloading":
 		dm.started = true
+		dm.receivedBytes = s.ReceivedBytes
 	}
+	dm.receivedBytes = dm.receivedBytes || dm.phase == "verifying" || dm.phase == "finalizing"
 
 	if s.TotalSize > 0 {
 		dm.progress.SetPercent(s.Progress / 100.0)

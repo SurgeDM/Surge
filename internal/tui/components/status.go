@@ -15,6 +15,7 @@ type DownloadStatus int
 
 const (
 	StatusQueued DownloadStatus = iota
+	StatusConnecting
 	StatusDownloading
 	StatusPaused
 	StatusComplete
@@ -30,6 +31,7 @@ type statusInfo struct {
 
 var statusMap = map[DownloadStatus]statusInfo{
 	StatusQueued:      {icon: "\u22ef", label: "Queued"},
+	StatusConnecting:  {icon: "\u22ef", label: "Connecting"},
 	StatusDownloading: {icon: "\u2b07", label: "Downloading"},
 	StatusPaused:      {icon: "\u23f8", label: "Paused"},
 	StatusComplete:    {icon: "\u2714", label: "Completed"},
@@ -83,7 +85,7 @@ func (s DownloadStatus) Label() string {
 // Color returns the status color
 func (s DownloadStatus) Color() color.Color {
 	switch s {
-	case StatusQueued, StatusPaused:
+	case StatusQueued, StatusConnecting, StatusPaused:
 		return colors.StatePaused()
 	case StatusDownloading:
 		return colors.StateDownloading()
@@ -108,7 +110,7 @@ func (s DownloadStatus) Render() string {
 
 // RenderWithSpinner returns the styled icon + label combination, conditionally substituting a dynamic spinner for the Queued state
 func (s DownloadStatus) RenderWithSpinner(spinnerView string) string {
-	if s == StatusQueued {
+	if s == StatusQueued || s == StatusConnecting {
 		cacheMu.RLock()
 		style := queuedSpinnerStyle
 		cacheMu.RUnlock()
@@ -129,7 +131,7 @@ func (s DownloadStatus) RenderIcon() string {
 
 // DetermineStatus determines the DownloadStatus based on download state
 // This centralizes the status determination logic that was duplicated in view.go and list.go
-func DetermineStatus(done bool, paused bool, hasError bool, started bool, resuming bool) DownloadStatus {
+func DetermineStatus(done bool, paused bool, hasError bool, started bool, resuming bool, receivedBytes bool) DownloadStatus {
 	switch {
 	case hasError:
 		return StatusError
@@ -139,6 +141,8 @@ func DetermineStatus(done bool, paused bool, hasError bool, started bool, resumi
 		return StatusPaused
 	case !started || resuming:
 		return StatusQueued
+	case !receivedBytes:
+		return StatusConnecting
 	default:
 		return StatusDownloading
 	}

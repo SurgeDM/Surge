@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -27,10 +28,11 @@ type activeDownload struct {
 
 // queuedTask wraps a download config with SQS-style visibility and retry state
 type queuedTask struct {
-	cfg      types.DownloadRecord
-	retries  int
-	inFlight bool
-	retryAt  time.Time
+	sizeProbeClosed bool
+	cfg             types.DownloadRecord
+	retries         int
+	inFlight        bool
+	retryAt         time.Time
 }
 
 // Scheduler manages the download workers and tasks.
@@ -906,7 +908,7 @@ func (p *Scheduler) worker() {
 		localCfg := ad.config
 		p.mu.Unlock()
 
-		err := runDownload(ctx, &localCfg, func(id string) (bool, error) {
+		err := runDownload(ctx, &localCfg, qt.sizeProbeClosed, func(id string) (bool, error) {
 			return p.beginFinalization(id, ad)
 		})
 		if errors.Is(err, errCompletionUndelivered) {
@@ -975,8 +977,15 @@ func (p *Scheduler) worker() {
 			_, slotTaken := p.queued[localCfg.ID]
 			foreignActive := p.downloads[localCfg.ID] != nil
 
-			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
+			canRetry := shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries)
+			sizeProbeClosed := errors.Is(err, types.ErrSizeProbeClosed)
+			if sizeProbeClosed {
+				// The reconnect allowance applies to consecutive size-probe EOFs.
+				canRetry = !p.isShuttingDown && !qt.sizeProbeClosed
+			}
+			if canRetry && !slotTaken && !foreignActive {
 				qt.retries++
+				qt.sizeProbeClosed = sizeProbeClosed
 				retryDelay := time.Second * time.Duration(qt.retries)
 				qt.retryAt = time.Now().Add(retryDelay)
 				qt.inFlight = true // Keep in-flight while sending progress outside lock
@@ -991,6 +1000,7 @@ func (p *Scheduler) worker() {
 				if localCfg.ProgressCh != nil {
 					safeSendProgress(localCfg.ProgressCh, types.DownloadEvent{
 						Type:         types.EventQueued,
+						Message:      fmt.Sprintf("Retrying %s in %s", localCfg.Filename, retryDelay),
 						DownloadID:   localCfg.ID,
 						Filename:     localCfg.Filename,
 						URL:          localCfg.URL,
@@ -1143,7 +1153,7 @@ func sendPausedFallback(ch chan<- types.DownloadEvent, cfg *types.DownloadRecord
 // requeued for another attempt. Cancel, deadline, permanent HTTP, and
 // disk-full errors are excluded — retrying them is pointless.
 func shouldRetryFailedDownload(isShuttingDown bool, err error, retries int) bool {
-	if isShuttingDown || errors.Is(err, errCompletionUndelivered) {
+	if isShuttingDown || errors.Is(err, errCompletionUndelivered) || errors.Is(err, errPlainGETFailed) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1231,14 +1241,15 @@ func (p *Scheduler) GetStatus(id string) *types.DownloadStatus {
 	downloaded, totalSize, _, sessionElapsed, connections, sessionStart := state.GetProgress()
 
 	status := &types.DownloadStatus{MaxConnections: capacity, Connections: int(connections),
-		ID:           id,
-		URL:          adURL,
-		Filename:     filename,
-		TotalSize:    totalSize,
-		Downloaded:   downloaded,
-		Status:       "downloading",
-		RateLimit:    adRateLimitBps,
-		RateLimitSet: adRateLimitSet,
+		ID:            id,
+		URL:           adURL,
+		Filename:      filename,
+		TotalSize:     totalSize,
+		Downloaded:    downloaded,
+		ReceivedBytes: downloaded > sessionStart,
+		Status:        "downloading",
+		RateLimit:     adRateLimitBps,
+		RateLimitSet:  adRateLimitSet,
 	}
 	if dp := state.GetDestPath(); dp != "" {
 		status.DestPath = dp

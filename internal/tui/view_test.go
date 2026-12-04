@@ -107,6 +107,23 @@ func TestRenderHeaderBox_CompactLocalModeStaysEmptyWhenServerDisabled(t *testing
 	}
 }
 
+func TestStatusSnapshotDistinguishesConnectingFromTransferHistory(t *testing.T) {
+	for _, tc := range []struct {
+		status types.DownloadStatus
+		want   string
+	}{
+		{types.DownloadStatus{Status: "downloading", Downloaded: 40}, "Connecting"},
+		{types.DownloadStatus{Status: "downloading", Downloaded: 40, ReceivedBytes: true}, "Downloading"},
+		{types.DownloadStatus{Status: "verifying"}, "Downloading"},
+		{types.DownloadStatus{Status: "downloading", Phase: "finalizing"}, "Downloading"},
+	} {
+		d := downloadModelFromStatus(tc.status, false)
+		if got := getDownloadStatus(d, "⠋"); !strings.Contains(got, tc.want) {
+			t.Errorf("snapshot %+v rendered %q, want %s", tc.status, got, tc.want)
+		}
+	}
+}
+
 func TestGetDownloadStatus(t *testing.T) {
 	spinnerView := "⠋"
 

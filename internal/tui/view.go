@@ -912,7 +912,7 @@ func getDownloadStatus(d *DownloadModel, spinnerView string) string {
 	if d.done && d.err == nil && d.fileMissing {
 		return components.StatusMissing.Render()
 	}
-	status := components.DetermineStatus(d.done, d.paused, d.err != nil, d.started, d.resuming)
+	status := components.DetermineStatus(d.done, d.paused, d.err != nil, d.started, d.resuming, d.receivedBytes)
 	return status.RenderWithSpinner(spinnerView)
 }
 

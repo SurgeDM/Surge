@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -206,6 +207,55 @@ func TestRunDownload_StartedEventUsesFullDestPath(t *testing.T) {
 		case <-deadline:
 			t.Fatal("timed out waiting for started event")
 		}
+	}
+}
+
+func TestPlainGETAfterRepeatedSizeProbeEOF(t *testing.T) {
+	for _, status := range []int{200, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var ordinary atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != "" {
+					panic(http.ErrAbortHandler)
+				}
+				ordinary.Add(1)
+				w.WriteHeader(status)
+				if _, err := fmt.Fprint(w, "payload"); err != nil {
+					t.Errorf("write response: %v", err)
+				}
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "file.bin")
+			if err := os.WriteFile(path+types.IncompleteSuffix, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := types.DownloadRecord{ID: "probe", URL: server.URL, OutputPath: dir, Filename: "file.bin", SupportsRange: true}
+			if err := RunDownload(t.Context(), &cfg); !errors.Is(err, types.ErrSizeProbeClosed) || ordinary.Load() != 0 {
+				t.Fatalf("first probe: %v, ordinary requests: %d", err, ordinary.Load())
+			}
+			resume := cfg
+			resume.IsResume = true
+			resume.DestPath = path
+			if err := runDownload(t.Context(), &resume, true, nil); !errors.Is(err, types.ErrSizeProbeClosed) || ordinary.Load() != 0 {
+				t.Fatalf("resume: %v, ordinary requests: %d", err, ordinary.Load())
+			}
+			err := runDownload(t.Context(), &cfg, true, nil)
+			if ordinary.Load() != 1 {
+				t.Fatalf("ordinary requests = %d", ordinary.Load())
+			}
+			if status == 200 {
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, readErr := os.ReadFile(path + types.IncompleteSuffix)
+				if readErr != nil || string(data) != "payload" {
+					t.Fatalf("file = %q, error = %v", data, readErr)
+				}
+			} else if !errors.Is(err, errPlainGETFailed) || shouldRetryFailedDownload(false, err, 1) {
+				t.Fatalf("expected final ordinary GET failure, got %v", err)
+			}
+		})
 	}
 }
 

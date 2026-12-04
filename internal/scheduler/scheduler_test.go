@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,6 +18,71 @@ import (
 	"github.com/SurgeDM/Surge/internal/transport"
 	"github.com/SurgeDM/Surge/internal/types"
 )
+
+func TestWorkerReconnectsAfterSizeProbeEOFFollowingHTTP500(t *testing.T) {
+	var probes atomic.Int32
+	var ordinary atomic.Int32
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "" {
+			ordinary.Add(1)
+		} else {
+			switch probes.Add(1) {
+			case 1:
+				w.Header().Set("Connection", "close")
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			case 2:
+				panic(http.ErrAbortHandler)
+			case 3:
+				w.Header().Set("Content-Range", "bytes 0-0/7")
+				w.WriteHeader(http.StatusPartialContent)
+				if _, err := fmt.Fprint(w, "p"); err != nil {
+					t.Errorf("write probe response: %v", err)
+				}
+				return
+			}
+			w.Header().Set("Content-Range", "bytes 0-6/7")
+			w.WriteHeader(http.StatusPartialContent)
+		}
+		if _, err := fmt.Fprint(w, "payload"); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	ch := make(chan types.DownloadEvent, 64)
+	pool := New(ch, 1)
+	defer pool.GracefulShutdown()
+	dir := t.TempDir()
+	filename := "probe.bin"
+	path := filepath.Join(dir, filename)
+	if err := os.WriteFile(path+types.IncompleteSuffix, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pool.Add(types.DownloadRecord{
+		ID: "probe-reconnect", URL: server.URL, OutputPath: dir, Filename: filename,
+		SupportsRange: true, ProgressCh: ch, ProgressState: progress.New("probe-reconnect", 0),
+	})
+
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case event := <-ch:
+			switch event.Type {
+			case types.EventError:
+				t.Fatalf("worker failed after %d range requests: %v", probes.Load(), event.Err)
+			case types.EventComplete:
+				data, err := os.ReadFile(path + types.IncompleteSuffix)
+				if err != nil || string(data) != "payload" || probes.Load() != 4 || ordinary.Load() != 0 {
+					t.Fatalf("got %q (%v), %d range requests and %d ordinary GETs", data, err, probes.Load(), ordinary.Load())
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("worker did not complete")
+		}
+	}
+}
 
 func TestNew(t *testing.T) {
 	ch := make(chan types.DownloadEvent, 10)
