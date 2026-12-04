@@ -9,7 +9,8 @@ Use the package manager or release artifact that suits your platform:
 
 | Platform | Command or source |
 | --- | --- |
-| Windows | `winget install surge-downloader.surge`, `scoop install surge`, or `choco install surge` |
+| Windows Setup (recommended) | [Download Setup from Releases](https://github.com/SurgeDM/Surge/releases/latest) and run `Surge_<version>_windows_setup.exe`. Setup selects the right build for your PC, adds Surge to `PATH`, and helps set up the bundled Nerd Font. |
+| Windows package managers | `winget install surge-downloader.surge`, `scoop install surge`, or `choco install surge` |
 | macOS / Linux | `brew install SurgeDM/tap/surge` |
 | Arch Linux | `yay -S surge` |
 | Nix / NixOS | `nix profile install --refresh github:SurgeDM/Surge` |
