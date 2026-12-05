@@ -333,20 +333,21 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, previousSizePro
 			effectiveTotalSize = d.TotalSize
 		}
 		if downloadErr != nil {
-			if plainGET &&
-				!errors.Is(downloadErr, context.Canceled) &&
-				!errors.Is(downloadErr, context.DeadlineExceeded) &&
-				(progState == nil || !progState.IsPaused()) {
-				if truncErr := os.Truncate(finalDestPath+types.IncompleteSuffix, 0); truncErr != nil && !errors.Is(truncErr, os.ErrNotExist) {
-					utils.Debug("Failed to reset working file after plain GET failure: %v", truncErr)
+			if plainGET {
+				if !errors.Is(downloadErr, context.Canceled) &&
+					!errors.Is(downloadErr, context.DeadlineExceeded) &&
+					(progState == nil || !progState.IsPaused()) {
+					if truncErr := os.Truncate(finalDestPath+types.IncompleteSuffix, 0); truncErr != nil && !errors.Is(truncErr, os.ErrNotExist) {
+						utils.Debug("Failed to reset working file after plain GET failure: %v", truncErr)
+					}
+					if progState != nil {
+						progState.Bytes.Downloaded.Store(0)
+						progState.Bytes.VerifiedProgress.Store(0)
+						progState.Session.SessionReset()
+						progState.Bitmap.Reset()
+					}
+					cfg.Downloaded = 0
 				}
-				if progState != nil {
-					progState.Bytes.Downloaded.Store(0)
-					progState.Bytes.VerifiedProgress.Store(0)
-					progState.Session.SessionReset()
-					progState.Bitmap.Reset()
-				}
-				cfg.Downloaded = 0
 				downloadErr = fmt.Errorf("%w: %w", errPlainGETFailed, downloadErr)
 			}
 			utils.Debug("Single-threaded download failed: %v", downloadErr)
