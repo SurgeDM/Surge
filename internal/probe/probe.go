@@ -169,9 +169,11 @@ func ProbeServerWithProxy(ctx context.Context, rawurl string, filenameHint strin
 
 		resp, err = client.Do(req)
 
-		// Some origins reject ranged probes outright; a second request without Range
-		// lets us still discover filename and size for sequential downloads.
-		if err == nil && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed) {
+		// Some origins reject ranged probes outright, and an empty file cannot
+		// satisfy bytes=0-0 (416); a second request without Range lets us still
+		// discover filename and size for sequential downloads.
+		if err == nil && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed ||
+			resp.StatusCode == http.StatusRequestedRangeNotSatisfiable) {
 			utils.Debug("Probe got %d, retrying without Range header", resp.StatusCode)
 			_ = resp.Body.Close() // Close previous response
 
