@@ -23,11 +23,6 @@ func (v *Validator) ExtractURL(text string) string {
 		return ""
 	}
 
-	// Must start with http:// or https://
-	if !strings.HasPrefix(text, "http://") && !strings.HasPrefix(text, "https://") {
-		return ""
-	}
-
 	parsed, err := url.Parse(text)
 	if err != nil || parsed.Host == "" || !v.allowedSchemes[parsed.Scheme] {
 		return ""
