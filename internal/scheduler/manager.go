@@ -260,18 +260,16 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 			downloaded = progState.Bytes.Downloaded.Load()
 		}
 
-		// Preserve pause/cancel before fallback: SessionReset clears Paused/Pausing.
-		if downloadErr != nil {
-			if progState != nil && (progState.IsPaused() || progState.IsPausing()) {
-				return types.ErrPaused
-			}
+		// Only confirmed lack of range support warrants restarting from byte zero.
+		if shouldFallbackToSingle(downloadErr, downloaded) {
+			// Preserve pause/cancel before fallback: SessionReset clears Paused/Pausing.
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-		}
+			if progState != nil && (progState.IsPaused() || progState.IsPausing()) {
+				return context.Canceled
+			}
 
-		// Only confirmed lack of range support warrants restarting from byte zero.
-		if shouldFallbackToSingle(downloadErr, downloaded) {
 			utils.Debug("Concurrent download failed: %v - falling back to single-threaded", downloadErr)
 			useConcurrent = false // Trigger sequential block below
 			cfg.SupportsRange = false

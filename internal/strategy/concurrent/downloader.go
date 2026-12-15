@@ -898,9 +898,6 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 
 	resp, err := client.Do(req)
 	if err != nil {
-		if d.State != nil && (d.State.IsPaused() || d.State.IsPausing()) {
-			return 0, types.ErrPaused
-		}
 		return 0, fmt.Errorf("failed to bootstrap concurrent download: %w", err)
 	}
 	defer func() {
@@ -910,9 +907,6 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 
 	// Respect an in-flight pause/cancel before classifying status or Content-Range
 	// errors so RunDownload does not fall back and reset pause state.
-	if d.State != nil && (d.State.IsPaused() || d.State.IsPausing()) {
-		return 0, types.ErrPaused
-	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return 0, ctxErr
 	}
