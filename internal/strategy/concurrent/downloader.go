@@ -932,21 +932,21 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 
 	contentRange := resp.Header.Get("Content-Range")
 	if contentRange == "" {
-		return 0, fmt.Errorf("concurrent bootstrap missing Content-Range header")
+		return 0, fmt.Errorf("concurrent bootstrap missing Content-Range header: %w", types.ErrUnknownSize)
 	}
 	idx := strings.LastIndex(contentRange, "/")
 	if idx == -1 || idx+1 >= len(contentRange) {
-		return 0, fmt.Errorf("concurrent bootstrap invalid Content-Range header: %q", contentRange)
+		return 0, fmt.Errorf("concurrent bootstrap invalid Content-Range header %q: %w", contentRange, types.ErrUnknownSize)
 	}
 
 	sizeStr := contentRange[idx+1:]
 	if sizeStr == "*" {
-		return 0, fmt.Errorf("concurrent bootstrap returned unknown size")
+		return 0, fmt.Errorf("concurrent bootstrap returned unknown size: %w", types.ErrUnknownSize)
 	}
 
 	fileSize, err := strconv.ParseInt(sizeStr, 10, 64)
 	if err != nil || fileSize <= 0 {
-		return 0, fmt.Errorf("concurrent bootstrap invalid file size %q", sizeStr)
+		return 0, fmt.Errorf("concurrent bootstrap invalid file size %q: %w", sizeStr, types.ErrUnknownSize)
 	}
 
 	if d.State != nil {

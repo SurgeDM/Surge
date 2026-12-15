@@ -36,6 +36,9 @@ var (
 	// ErrRangeUnsupported indicates the server returned 200 OK without range content when requested
 	ErrRangeUnsupported = errors.New("server indicated success (200) but ignored range request (expected 206)")
 
+	// ErrUnknownSize indicates the server responded with 206 Partial Content without a usable positive total file size
+	ErrUnknownSize = errors.New("server did not provide a known total file size")
+
 	// ErrRetryBudgetExceeded ends automatic retries while retaining resumable data.
 	ErrRetryBudgetExceeded = errors.New("automatic retry budget exhausted")
 )

@@ -407,7 +407,8 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	return downloadErr
 }
 
-// shouldFallbackToSingle permits a restart only for confirmed range rejection.
+// shouldFallbackToSingle permits a restart only for confirmed range rejection
+// or an unknown-size bootstrap before any concurrent bytes are written.
 // Pause, cancellation and disk-full errors take precedence in joined errors.
 func shouldFallbackToSingle(downloadErr error, downloaded int64) bool {
 	if downloadErr == nil {
@@ -423,6 +424,9 @@ func shouldFallbackToSingle(downloadErr error, downloaded int64) bool {
 		return false
 	}
 	if errors.Is(downloadErr, types.ErrRangeUnsupported) {
+		return true
+	}
+	if downloaded == 0 && errors.Is(downloadErr, types.ErrUnknownSize) {
 		return true
 	}
 	return false

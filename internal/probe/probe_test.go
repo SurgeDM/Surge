@@ -346,7 +346,19 @@ func TestProbeServer_ContentRangeFormats(t *testing.T) {
 			name:          "Unknown size",
 			contentRange:  "bytes 0-0/*",
 			expectedSize:  0,
-			supportsRange: true,
+			supportsRange: false,
+		},
+		{
+			name:          "Missing Content-Range",
+			contentRange:  "",
+			expectedSize:  0,
+			supportsRange: false,
+		},
+		{
+			name:          "Zero size",
+			contentRange:  "bytes 0-0/0",
+			expectedSize:  0,
+			supportsRange: false,
 		},
 	}
 

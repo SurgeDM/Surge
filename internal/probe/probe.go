@@ -211,11 +211,12 @@ func ProbeServerWithProxy(ctx context.Context, rawurl string, filenameHint strin
 	utils.Debug("Probe response status: %d", resp.StatusCode)
 	result := &ProbeResult{}
 
-	// Only a 206 response proves resume-safe range support; a 200 means the
-	// downloader must fall back to a single sequential stream.
+	// Only a 206 response with a known positive total size proves resume-safe
+	// range support suitable for concurrent chunked downloads; a 200 or an
+	// unknown-size 206 (e.g. Content-Range: bytes 0-0/*) must fall back to a
+	// single sequential stream.
 	switch resp.StatusCode {
 	case http.StatusPartialContent: // 206
-		result.SupportsRange = true
 		contentRange := resp.Header.Get("Content-Range")
 		utils.Debug("Content-Range header: %s", contentRange)
 		if contentRange != "" {
@@ -226,7 +227,8 @@ func ProbeServerWithProxy(ctx context.Context, rawurl string, filenameHint strin
 				}
 			}
 		}
-		utils.Debug("Range supported, file size: %d", result.FileSize)
+		result.SupportsRange = result.FileSize > 0
+		utils.Debug("Range supported: %v, file size: %d", result.SupportsRange, result.FileSize)
 
 	case http.StatusOK: // 200 - server ignores Range header
 		result.SupportsRange = false
