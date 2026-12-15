@@ -1005,3 +1005,45 @@ func TestSingleDownloader_Download_UnknownLength(t *testing.T) {
 		})
 	}
 }
+
+func TestSingleDownloader_TruncatesStaleWorkingFileOnRetry(t *testing.T) {
+	tmpDir, cleanup, err := testutil.TempDir("surge-single-truncate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	fresh := []byte("fresh-unknown-length-payload")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(fresh)
+	}))
+	defer server.Close()
+
+	destPath := filepath.Join(tmpDir, "retry.bin")
+	workingPath := destPath + types.IncompleteSuffix
+	stale := bytes.Repeat([]byte("X"), 4096)
+	if err := os.WriteFile(workingPath, stale, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	state := progress.New("single-truncate-retry", 0)
+	state.Bytes.Downloaded.Store(int64(len(stale)))
+	state.Bytes.VerifiedProgress.Store(int64(len(stale)))
+	downloader := NewSingleDownloader("single-truncate-retry", nil, state, &types.RuntimeConfig{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := downloader.Download(ctx, server.URL, destPath, 0, "retry.bin"); err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+
+	got, err := os.ReadFile(workingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, fresh) {
+		t.Fatalf("working file mismatch: got %d bytes, want %d bytes", len(got), len(fresh))
+	}
+}

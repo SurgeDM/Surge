@@ -905,6 +905,12 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 		_ = resp.Body.Close()
 	}()
 
+	// Respect an in-flight pause/cancel before classifying status or Content-Range
+	// errors so RunDownload does not fall back and reset pause state.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+
 	if resp.StatusCode != http.StatusPartialContent {
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			now := time.Now()
@@ -932,21 +938,21 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 
 	contentRange := resp.Header.Get("Content-Range")
 	if contentRange == "" {
-		return 0, fmt.Errorf("concurrent bootstrap missing Content-Range header")
+		return 0, fmt.Errorf("concurrent bootstrap missing Content-Range header: %w", types.ErrUnknownSize)
 	}
 	idx := strings.LastIndex(contentRange, "/")
 	if idx == -1 || idx+1 >= len(contentRange) {
-		return 0, fmt.Errorf("concurrent bootstrap invalid Content-Range header: %q", contentRange)
+		return 0, fmt.Errorf("concurrent bootstrap invalid Content-Range header %q: %w", contentRange, types.ErrUnknownSize)
 	}
 
 	sizeStr := contentRange[idx+1:]
 	if sizeStr == "*" {
-		return 0, fmt.Errorf("concurrent bootstrap returned unknown size")
+		return 0, fmt.Errorf("concurrent bootstrap returned unknown size: %w", types.ErrUnknownSize)
 	}
 
 	fileSize, err := strconv.ParseInt(sizeStr, 10, 64)
 	if err != nil || fileSize <= 0 {
-		return 0, fmt.Errorf("concurrent bootstrap invalid file size %q", sizeStr)
+		return 0, fmt.Errorf("concurrent bootstrap invalid file size %q: %w", sizeStr, types.ErrUnknownSize)
 	}
 
 	if d.State != nil {

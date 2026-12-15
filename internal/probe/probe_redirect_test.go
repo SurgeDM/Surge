@@ -15,6 +15,7 @@ func TestProbeRedirectRange(t *testing.T) {
 	// Destination server supports range
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/1")
 			w.WriteHeader(http.StatusPartialContent)
 			return
 		}

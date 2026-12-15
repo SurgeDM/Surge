@@ -825,6 +825,37 @@ func TestConcurrentDownloader_Download_BootstrapFail_InvalidRange(t *testing.T) 
 	if !strings.Contains(err.Error(), "invalid Content-Range header") {
 		t.Errorf("Expected range error, got: %v", err)
 	}
+	if !errors.Is(err, types.ErrUnknownSize) {
+		t.Errorf("Expected ErrUnknownSize sentinel, got: %v", err)
+	}
+}
+
+func TestConcurrentDownloader_Download_BootstrapFail_UnknownSize(t *testing.T) {
+	tmpDir, cleanup := initTestState(t)
+	defer cleanup()
+
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-0/*")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
+	}))
+	defer server.Close()
+
+	destPath := filepath.Join(tmpDir, "bootstrap_unknown_size.bin")
+	state := progress.New("bootstrap-unknown-size-id", 0)
+	downloader := NewConcurrentDownloader("bootstrap-unknown-size-id", nil, state, nil)
+
+	if f, err := os.Create(destPath + ".surge"); err == nil {
+		_ = f.Close()
+	}
+
+	err := downloader.Download(context.Background(), server.URL, nil, nil, destPath, 0)
+	if err == nil {
+		t.Fatal("Expected error when bootstrap returns unknown size")
+	}
+	if !errors.Is(err, types.ErrUnknownSize) {
+		t.Errorf("Expected ErrUnknownSize sentinel, got: %v", err)
+	}
 }
 
 func TestConcurrentDownloader_PauseDuringRetryBackoff(t *testing.T) {
