@@ -236,6 +236,20 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		}
 	}()
 
+	// Single-stream downloads always restart from byte 0; clear any stale bytes
+	// and byte counters left behind by an earlier failed attempt.
+	if err := outFile.Truncate(0); err != nil {
+		return fmt.Errorf("failed to reset working file: %w", err)
+	}
+	if _, err := outFile.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("failed to seek working file: %w", err)
+	}
+	if d.State != nil {
+		d.State.Bytes.Downloaded.Store(0)
+		d.State.Bytes.VerifiedProgress.Store(0)
+		d.State.Bitmap.Reset()
+	}
+
 	preallocated := false
 	if fileSize > 0 {
 		if err := preallocate(outFile, fileSize); err != nil {
