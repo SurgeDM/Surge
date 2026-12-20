@@ -823,6 +823,7 @@ async function handleDownloadCreated(downloadItem: InterceptedDownload): Promise
         pendingId: `dup_${++pendingDuplicateCounter}`,
         url,
         filename: duplicateDisplayName,
+        browserFilename: filename,
         directory,
         headers,
         cleanupStaleDuplicates,
@@ -834,8 +835,10 @@ async function handleDownloadCreated(downloadItem: InterceptedDownload): Promise
       return;
     }
 
-    // Force empty filename hint for backend - rely on backend prober.
-    const result = await sendToSurge(url, '', directory, headers, {
+    // Send the name the browser gave the download, so a rename in the save
+    // dialog is kept. Without one, send no hint (never a piece of the URL):
+    // the backend prober names the file.
+    const result = await sendToSurge(url, filename, directory, headers, {
       skipDuplicateWarning: !warnOnDuplicate,
     });
     logDownload('handoff complete', { id: downloadItem.id, url, outcome: result.outcome });
@@ -1125,7 +1128,7 @@ async function handleConfirmDuplicate(id: string): Promise<{ success: boolean; e
 
   const result = await sendToSurge(
     pending.url,
-    '', // Force empty - rely on backend prober
+    pending.browserFilename ?? '', // Empty when the browser gave no name; the backend prober decides.
     pending.directory,
     pending.headers,
     { skipApproval: true },

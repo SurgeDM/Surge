@@ -1,6 +1,8 @@
 export interface PendingDup {
   url: string;
   filename: string;
+  // Name the browser gave the download; empty or missing when it gave none.
+  browserFilename?: string;
   directory: string;
   timestamp: number;
   headers: Record<string, string>;
@@ -159,6 +161,7 @@ interface QueueDuplicateDownloadOptions {
   pendingId: string;
   url: string;
   filename: string;
+  browserFilename?: string;
   directory: string;
   headers: Record<string, string>;
   persistPendingDuplicates: () => Promise<unknown>;
@@ -174,6 +177,7 @@ export async function queueDuplicateDownload(opts: QueueDuplicateDownloadOptions
   opts.pendingDuplicates.set(pendingId, {
     url: opts.url,
     filename: opts.filename,
+    browserFilename: opts.browserFilename ?? '',
     directory: opts.directory,
     headers: { ...opts.headers },
     timestamp: opts.now?.() ?? Date.now(),

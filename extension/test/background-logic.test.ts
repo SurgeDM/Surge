@@ -120,6 +120,7 @@ describe('background logic', () => {
       pendingId: 'dup_1',
       url: 'https://example.com/file.zip',
       filename: 'file.zip',
+      browserFilename: 'renamed.zip',
       directory: '/downloads',
       headers: { 'X-Download-Token': 'snapshot' },
       persistPendingDuplicates,
@@ -134,6 +135,7 @@ describe('background logic', () => {
       {
         url: 'https://example.com/file.zip',
         filename: 'file.zip',
+        browserFilename: 'renamed.zip',
         directory: '/downloads',
         headers: { 'X-Download-Token': 'snapshot' },
         timestamp: 1234,
