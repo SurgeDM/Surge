@@ -204,4 +204,13 @@ describe('background logic', () => {
       expect(filenameHintForSurge(rejected)).toBe('');
     }
   });
+
+  it('drops bare Windows device names, which a Windows server rejects', () => {
+    for (const rejected of ['CON', 'con', 'PRN', 'AUX', 'NUL', 'COM1', 'lpt9', 'COM\u00b9', 'LPT\u00b3', 'CONIN$', 'conout$', 'AUX ', 'NUL.', 'CON. ']) {
+      expect(filenameHintForSurge(rejected)).toBe('');
+    }
+    for (const accepted of ['con.txt', 'aux.js', 'nul.txt', 'COM0', 'COM10', 'LPT10', 'CLOCK$', 'console.log']) {
+      expect(filenameHintForSurge(accepted)).toBe(accepted);
+    }
+  });
 });

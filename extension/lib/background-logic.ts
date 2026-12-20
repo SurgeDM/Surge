@@ -29,11 +29,16 @@ export function extractPathInfo(downloadItem: { filename?: string }): { filename
   return { filename, directory };
 }
 
+// Bare Windows device names, also with trailing spaces or dots. A Windows
+// server rejects them (filepath.IsLocal); the same names with an extension pass.
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$)[ .]*$/i;
+
 // The server (validateDownloadRequest in cmd/root_downloads.go) rejects these
 // names, and a rejected handoff falls back to the browser. Send no hint for
 // them instead, so Surge still takes the download and names it from the probe.
 export function filenameHintForSurge(filename: string): string {
   if (filename === '.' || filename.includes('..') || /[/\\:\0]/.test(filename)) return '';
+  if (WINDOWS_DEVICE_NAME.test(filename)) return '';
   return filename;
 }
 
