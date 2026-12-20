@@ -329,6 +329,34 @@ func TestProbeServer_ZeroFileSize(t *testing.T) {
 	}
 }
 
+// A ranged request for bytes=0-0 of an empty file cannot be satisfied, so
+// servers such as S3 answer 416. The file still exists and must download.
+func TestProbeServer_EmptyFileRangeNotSatisfiable(t *testing.T) {
+	server := testutil.NewMockServerT(t,
+		testutil.WithFileSize(0),
+		testutil.WithRangeSupport(true),
+		testutil.WithFilename("empty.bin"),
+	)
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	result, err := probe.ProbeServer(ctx, server.URL(), "", nil)
+	if err != nil {
+		t.Fatalf("probeServer failed: %v", err)
+	}
+	if result.SupportsRange {
+		t.Error("Expected SupportsRange to be false")
+	}
+	if result.FileSize != 0 {
+		t.Errorf("Expected FileSize 0, got %d", result.FileSize)
+	}
+	if result.Filename != "empty.bin" {
+		t.Errorf("Expected Filename empty.bin, got %q", result.Filename)
+	}
+}
+
 func TestProbeServer_ContentRangeFormats(t *testing.T) {
 	tests := []struct {
 		name          string
