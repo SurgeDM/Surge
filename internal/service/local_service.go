@@ -327,27 +327,29 @@ func (s *LocalDownloadService) Purge(id string) error {
 	}
 	defer finish()
 	destPath := ""
-	status, err := s.GetStatus(id)
-	if err == nil && status != nil {
+	completed := false
+	entry, err := store.GetDownload(id)
+	if err != nil {
+		return fmt.Errorf("failed to inspect download record: %w", err)
+	}
+	if entry != nil {
+		destPath = filepath.Clean(entry.DestPath)
+		completed = entry.Status == "completed"
+	} else if status, err := s.GetStatus(id); err == nil && status != nil {
+		// An active download should always have a record, but if persistence is
+		// missing, still clean its working file without treating the final path
+		// as a Surge-owned artifact.
 		destPath = filepath.Clean(status.DestPath)
-	} else {
-		history, err := s.History()
-		if err == nil {
-			for _, entry := range history {
-				if entry.ID == id {
-					destPath = filepath.Clean(entry.DestPath)
-					break
-				}
-			}
-		}
 	}
 	if err := s.Delete(id); err != nil {
 		return err
 	}
 	if destPath != "" && destPath != "." {
 		var errs []string
-		if err := utils.RemoveFile(destPath); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err.Error())
+		if completed {
+			if err := utils.RemoveFile(destPath); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err.Error())
+			}
 		}
 		if err := utils.RemoveFile(destPath + types.IncompleteSuffix); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err.Error())
