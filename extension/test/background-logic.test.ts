@@ -205,11 +205,14 @@ describe('background logic', () => {
     }
   });
 
-  it('drops bare Windows device names, which a Windows server rejects', () => {
-    for (const rejected of ['CON', 'con', 'PRN', 'AUX', 'NUL', 'COM1', 'lpt9', 'COM\u00b9', 'LPT\u00b3', 'CONIN$', 'conout$', 'AUX ', 'NUL.', 'CON. ']) {
+  it('drops Windows device names, with or without an extension', () => {
+    for (const rejected of [
+      'CON', 'con', 'PRN', 'AUX', 'NUL', 'COM1', 'lpt9', 'COM\u00b9', 'LPT\u00b3', 'CONIN$', 'conout$', 'AUX ', 'NUL.', 'CON. ',
+      'con.txt', 'aux.js', 'nul.txt', 'CON.zip', 'com1.bin', 'PRN.pdf', 'con .txt', 'nul.tar.gz',
+    ]) {
       expect(filenameHintForSurge(rejected)).toBe('');
     }
-    for (const accepted of ['con.txt', 'aux.js', 'nul.txt', 'COM0', 'COM10', 'LPT10', 'CLOCK$', 'console.log']) {
+    for (const accepted of ['COM0', 'COM10', 'LPT10', 'CLOCK$', 'console.log', 'nullable.txt', 'conx.txt', 'auxiliary.js']) {
       expect(filenameHintForSurge(accepted)).toBe(accepted);
     }
   });
