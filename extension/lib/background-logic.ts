@@ -29,6 +29,14 @@ export function extractPathInfo(downloadItem: { filename?: string }): { filename
   return { filename, directory };
 }
 
+// The server (validateDownloadRequest in cmd/root_downloads.go) rejects these
+// names, and a rejected handoff falls back to the browser. Send no hint for
+// them instead, so Surge still takes the download and names it from the probe.
+export function filenameHintForSurge(filename: string): string {
+  if (filename === '.' || filename.includes('..') || /[/\\:\0]/.test(filename)) return '';
+  return filename;
+}
+
 export function coerceStoredBoolean(value: unknown): boolean | undefined {
   if (typeof value === 'boolean') return value;
   if (value === 'true') return true;

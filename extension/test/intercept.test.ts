@@ -121,6 +121,25 @@ describe('download interception naming', () => {
     expect(body.path).toBe('/path/to');
   });
 
+  it('sends no filename when the browser name would be rejected by the server', async () => {
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url.includes('/health')) return { ok: true };
+      if (url.includes('/list')) return { ok: true, json: async () => [] };
+      if (url.endsWith('/download')) return { ok: true, json: async () => ({ status: 'queued', id: '457', filename: 'report.pdf' }) };
+      return { ok: false };
+    });
+
+    await __test__.handleDownloadCreated({
+      id: 457,
+      url: 'https://example.com/report.pdf',
+      filename: '/path/to/report..pdf',
+      startTime: new Date().toISOString(),
+    });
+
+    const downloadCall = mockFetch.mock.calls.find(call => call[0].endsWith('/download'));
+    expect(JSON.parse(downloadCall?.[1].body)).toMatchObject({ filename: '', path: '/path/to' });
+  });
+
   it('uses the server duplicate check and prompts when the warning is enabled', async () => {
     mockFetch.mockImplementation(async (url: string) => {
       if (url.endsWith('/download/duplicate')) {
@@ -325,6 +344,14 @@ describe('download interception naming', () => {
 
       const downloadCall = mockFetch.mock.calls.find(([requestUrl]) => requestUrl.endsWith('/download'));
       expect(JSON.parse(downloadCall?.[1].body)).toMatchObject({ filename: 'renamed.zip', path: 'C:/Users/me/Downloads' });
+    });
+
+    it('sends no filename on confirmation when the browser name would be rejected by the server', async () => {
+      await __test__.handleDownloadCreated({ id: 8003, url, filename: 'C:\\Users\\me\\Downloads\\report..zip' });
+      expect(await __test__.handleMessage({ type: 'confirmDuplicate', id: 'dup_1' })).toEqual({ success: true });
+
+      const downloadCall = mockFetch.mock.calls.find(([requestUrl]) => requestUrl.endsWith('/download'));
+      expect(JSON.parse(downloadCall?.[1].body)).toMatchObject({ filename: '', path: 'C:/Users/me/Downloads' });
     });
 
     it('prunes expired entries before returning the popup list', async () => {

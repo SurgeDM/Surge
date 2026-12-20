@@ -5,6 +5,7 @@ import {
   buildEventStreamHeaders,
   coerceStoredBoolean,
   extractPathInfo,
+  filenameHintForSurge,
   filterPendingDuplicates,
   findReachableCandidate,
   openEventStream,
@@ -193,5 +194,14 @@ describe('background logic', () => {
       filename: 'plain.txt',
       directory: '',
     });
+  });
+
+  it('drops filename hints that the Surge server would reject', () => {
+    expect(filenameHintForSurge('renamed.zip')).toBe('renamed.zip');
+    expect(filenameHintForSurge('report v1.2.pdf')).toBe('report v1.2.pdf');
+    expect(filenameHintForSurge('')).toBe('');
+    for (const rejected of ['report..pdf', '..', '.', 'a:b.zip', 'a/b.zip', 'a\\b.zip', 'a\u0000b.zip']) {
+      expect(filenameHintForSurge(rejected)).toBe('');
+    }
   });
 });
