@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"syscall"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/config"
@@ -14,11 +13,12 @@ import (
 )
 
 var (
-	renameArtifactNoReplace    = utils.RenameNoReplace
-	removeCompletedWorkingFile = retryRemove
-	renameCompletedFile        = retryRename
-	copyCompletedFile          = utils.CopyFile
-	notify                     = utils.Notify
+	renameArtifactNoReplace     = retryRenameNoReplace
+	removeCompletedWorkingFile  = retryRemove
+	renameCompletedFile         = retryRenameNoReplace
+	fallbackRenameCompletedFile = os.Rename
+	linkCompletedFile           = os.Link
+	notify                      = utils.Notify
 )
 
 // advanceRemainingTasks keeps saved chunk boundaries aligned when pause
@@ -67,29 +67,70 @@ func isTaskBackedResumeSnapshot(rec types.DownloadRecord) bool {
 	return true
 }
 
+func promoteCompletedFile(src, finalPath string, renameFn func(string, string) error, allowBestEffortFallback bool) error {
+	err := renameFn(src, finalPath)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+
+	linkErr := linkCompletedFile(src, finalPath)
+	if linkErr == nil {
+		// Linking publishes the file. Cleanup failure must not turn it back into
+		// retryable working data; RunDownload also rejects retained published links.
+		if rmErr := removeCompletedWorkingFile(src); rmErr != nil && !os.IsNotExist(rmErr) {
+			utils.Debug("Lifecycle: Published file at %s; working-link cleanup failed: %v", finalPath, rmErr)
+		}
+		return nil
+	}
+	if isCrossDeviceErr(linkErr) {
+		return linkErr
+	}
+	if !isLinkUnsupportedErr(linkErr) {
+		return linkErr
+	}
+	if !allowBestEffortFallback {
+		return linkErr
+	}
+
+	// Filesystems without either atomic primitive cannot fully close the
+	// check-to-rename race. The legacy path keeps that race as narrow as possible
+	// rather than publishing partial bytes through a streaming final-path copy.
+	if _, lerr := os.Lstat(finalPath); lerr == nil {
+		return os.ErrExist
+	} else if !os.IsNotExist(lerr) {
+		return lerr
+	}
+	return fallbackRenameCompletedFile(src, finalPath)
+}
+
+func finalizePromotedFile(surgePath, finalPath string, renameFn func(string, string) error, allowBestEffortFallback bool) error {
+	err := promoteCompletedFile(surgePath, finalPath, renameFn, allowBestEffortFallback)
+	if err == nil {
+		return nil
+	}
+
+	// Idempotent completion only when promotion reported a missing source, the
+	// working file is gone, and the final file is already present.
+	if errors.Is(err, os.ErrNotExist) {
+		if _, sErr := os.Lstat(surgePath); os.IsNotExist(sErr) {
+			if info, fErr := os.Lstat(finalPath); fErr == nil && info.Mode().IsRegular() {
+				return nil
+			}
+		}
+	}
+	return err
+}
+
 func finalizeCompletedFile(finalPath string) error {
 	if finalPath == "" {
 		return fmt.Errorf("missing destination path for completed download")
 	}
 
 	surgePath := finalPath + types.IncompleteSuffix
-	if err := renameCompletedFile(surgePath, finalPath); err != nil {
-		if errors.Is(err, syscall.EXDEV) {
-			if err := copyCompletedFile(surgePath, finalPath); err != nil {
-				_ = os.Remove(finalPath)
-				return fmt.Errorf("copy completed file: %w", err)
-			}
-			if err := retryRemove(surgePath); err != nil {
-				return fmt.Errorf("remove copied working file: %w", err)
-			}
-			return nil
-		}
-		if _, statErr := os.Stat(finalPath); statErr == nil {
-			return nil
-		}
-		return err
-	}
-	return nil
+	return finalizePromotedFile(surgePath, finalPath, renameCompletedFile, true)
 }
 
 // StartEventWorker listens to engine events and handles database persistence
@@ -684,16 +725,5 @@ func finalizeArtifact(path string, policy types.ArtifactPolicy) error {
 	if path == "" {
 		return fmt.Errorf("missing artifact path")
 	}
-	if err := renameArtifactNoReplace(path+types.IncompleteSuffix, path); !errors.Is(err, errors.ErrUnsupported) {
-		return err
-	}
-	if err := os.Link(path+types.IncompleteSuffix, path); err != nil {
-		return err
-	}
-	// Linking publishes the artifact. Cleanup failure must not turn it back into
-	// retryable working data; RunDownload also rejects retained published links.
-	if err := removeCompletedWorkingFile(path + types.IncompleteSuffix); err != nil && !os.IsNotExist(err) {
-		utils.Debug("Lifecycle: Published artifact at %s; working-link cleanup failed: %v", path, err)
-	}
-	return nil
+	return promoteCompletedFile(path+types.IncompleteSuffix, path, renameArtifactNoReplace, false)
 }
