@@ -43,6 +43,11 @@ func TestValidator_ExtractURL(t *testing.T) {
 			expected: "https://example.com",
 		},
 		{
+			name:     "Mixed-case HTTPS scheme",
+			input:    "HtTpS://example.com/file.zip",
+			expected: "https://example.com/file.zip",
+		},
+		{
 			name:     "URL with path",
 			input:    "https://example.com/path/to/resource",
 			expected: "https://example.com/path/to/resource",
