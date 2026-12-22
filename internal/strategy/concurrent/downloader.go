@@ -518,6 +518,11 @@ func (d *ConcurrentDownloader) setupTasks(destPath string, fileSize, chunkSize i
 	if err := outFile.Truncate(fileSize); err != nil {
 		return nil, fmt.Errorf("failed to preallocate file: %w", err)
 	}
+	// Workers start at spread-out offsets, which on a regular NTFS file zero-fills
+	// the gaps first. Truncate runs before this so a full disk still fails early.
+	if err := utils.MarkSparse(outFile); err != nil {
+		utils.Debug("Sparse file not supported, writing a regular file: %v", err)
+	}
 	if d.State != nil {
 		d.State.Bytes.Downloaded.Store(0)
 		d.State.SyncSessionStart()
