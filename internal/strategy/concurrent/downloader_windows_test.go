@@ -12,21 +12,21 @@ import (
 )
 
 func TestSetupTasks_NewDownloadIsSparseOnWindows(t *testing.T) {
-	dir := t.TempDir()
-	create := func(name string) *os.File {
-		f, err := os.Create(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = f.Close() })
-		return f
+	f, err := os.Create(filepath.Join(t.TempDir(), "new.bin"+types.IncompleteSuffix))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := utils.MarkSparse(create("probe")); err != nil {
-		t.Skipf("filesystem does not support sparse files: %v", err)
+	t.Cleanup(func() { _ = f.Close() })
+
+	var volumeFlags uint32
+	if err := windows.GetVolumeInformationByHandle(windows.Handle(f.Fd()), nil, 0, nil, nil, &volumeFlags, nil, 0); err != nil {
+		t.Fatalf("failed to read volume flags: %v", err)
+	}
+	if volumeFlags&windows.FILE_SUPPORTS_SPARSE_FILES == 0 {
+		t.Skip("filesystem does not support sparse files")
 	}
 
 	const fileSize = int64(8 * utils.MiB)
-	f := create("new.bin" + types.IncompleteSuffix)
 	d := &ConcurrentDownloader{Runtime: &types.RuntimeConfig{}}
 	if _, err := d.setupTasks("", fileSize, fileSize/2, 2, f, nil, false); err != nil {
 		t.Fatalf("setupTasks failed: %v", err)
