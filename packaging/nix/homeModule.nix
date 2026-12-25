@@ -55,7 +55,12 @@
 
           package = lib.mkOption {
             description = "Package to use for surge";
-            default = flakeConfig.packages.default;
+            # Older Nixpkgs releases package Surge without --managed-service.
+            default =
+              if pkgs ? surge-downloader && lib.versionAtLeast (lib.getVersion pkgs.surge-downloader) "0.12.3"
+              then pkgs.surge-downloader
+              else flakeConfig.packages.default;
+            defaultText = lib.literalMD "`pkgs.surge-downloader` (0.12.3 or newer), or the compatibility package.";
             type = lib.types.package;
           };
 
