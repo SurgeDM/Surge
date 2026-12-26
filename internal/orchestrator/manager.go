@@ -494,6 +494,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 				MinChunkSize: queuedEvent.MinChunkSize,
 			}); err != nil {
 				utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
+				return fmt.Errorf("persist queued download: %w", err)
 			}
 			if len(cfg.Headers) > 0 {
 				snapshot := &types.DownloadRecord{Artifact: cfg.Artifact,
