@@ -15,6 +15,7 @@ import (
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/store"
+	"github.com/SurgeDM/Surge/internal/testutil"
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
@@ -39,6 +40,7 @@ func TestLifecycleManager_Settings(t *testing.T) {
 
 func TestLifecycleManager_EnqueueSuccess(t *testing.T) {
 	// Create a test HTTP server
+	testutil.SetupStateDB(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "1024")
 		w.Header().Set("Accept-Ranges", "bytes")
@@ -130,6 +132,7 @@ func TestLifecycleManager_EnqueueRejectsProbeTimeout(t *testing.T) {
 }
 
 func TestLifecycleManager_EnqueueWithID(t *testing.T) {
+	testutil.SetupStateDB(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer ts.Close()
 
@@ -159,6 +162,7 @@ func TestLifecycleManager_EnqueueWithID(t *testing.T) {
 }
 
 func TestLifecycleManager_EnqueueCoalescesConcurrentRequests(t *testing.T) {
+	testutil.SetupStateDB(t)
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var requests atomic.Int32
@@ -208,6 +212,7 @@ func TestLifecycleManager_EnqueueCoalescesConcurrentRequests(t *testing.T) {
 }
 
 func TestLifecycleManager_EnqueueDoesNotCoalesceDifferentRequests(t *testing.T) {
+	testutil.SetupStateDB(t)
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -54,3 +54,39 @@ func TestEnqueue_RejectedAdmissionDoesNotPersistOrPublish(t *testing.T) {
 		}
 	}
 }
+
+func TestEnqueue_RejectsWhenQueuedRecordCannotBeSaved(t *testing.T) {
+	stateDir := testutil.SetupStateDB(t)
+	destdir := t.TempDir()
+
+	if err := os.Mkdir(filepath.Join(stateDir, "master.gob"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		_, _ = w.Write([]byte("x"))
+	}))
+	t.Cleanup(server.Close)
+
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, nil)
+	t.Cleanup(mgr.Shutdown)
+	const id = "failed-enqueue"
+	_, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL:      server.URL,
+		Path:     destdir,
+		Filename: "example.bin",
+	}, id)
+
+	if err == nil {
+		t.Error("enqueue succeeded despite failed queued-record persistence")
+	}
+
+	workingPath := filepath.Join(destdir, "example.bin") + types.IncompleteSuffix
+	_, staterr := os.Stat(workingPath)
+	if staterr == nil || !errors.Is(staterr, os.ErrNotExist) {
+		t.Errorf("working file %q remains after failed enqueue: %v", workingPath, staterr)
+	}
+
+}
