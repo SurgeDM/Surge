@@ -3,6 +3,7 @@ package scheduler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -118,5 +119,213 @@ func TestProbe206ThenTransfer200RestartsSafely(t *testing.T) {
 				t.Fatal("in-memory range checkpoint survived fallback")
 			}
 		})
+	}
+}
+
+func TestBootstrap206UnknownSizeFallsBackToSingle(t *testing.T) {
+	testutil.SetupStateDB(t)
+	dir := t.TempDir()
+	payload := bytes.Repeat([]byte("unknown-size-stream-content\n"), 4096)
+	var rangeGets, fullGets atomic.Int64
+
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			rangeGets.Add(1)
+			w.Header().Set("Content-Range", "bytes 0-0/*")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:1])
+			return
+		}
+		fullGets.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Verify probe itself classifies 206 with Content-Range: bytes 0-0/* as non-rangeable.
+	metadata, err := probe.ProbeServer(ctx, server.URL+"/stream.bin", "", nil)
+	if err != nil {
+		t.Fatalf("ProbeServer failed: %v", err)
+	}
+	if metadata.SupportsRange || metadata.FileSize != 0 {
+		t.Fatalf("expected SupportsRange=false FileSize=0 for unknown-size 206, got %+v", metadata)
+	}
+
+	// Simulate an optimistic fallback probe (SupportsRange=true, TotalSize=0) reaching RunDownload.
+	path := filepath.Join(dir, "stream.bin")
+	if err := os.WriteFile(path+types.IncompleteSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := progress.New("unknown-size-fallback", 0)
+	cfg := types.DownloadRecord{
+		ID:            "unknown-size-fallback",
+		URL:           server.URL + "/stream.bin",
+		Filename:      "stream.bin",
+		OutputPath:    dir,
+		DestPath:      path,
+		TotalSize:     0,
+		SupportsRange: true,
+		Status:        "queued",
+		ProgressState: state,
+		Runtime:       &types.RuntimeConfig{Workers: 2, MaxConnectionsPerDownload: 2, MinChunkSize: 32768},
+	}
+	if err := store.AddToMasterList(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := RunDownload(ctx, &cfg); err != nil {
+		t.Fatalf("RunDownload failed: %v", err)
+	}
+	got, err := os.ReadFile(path + types.IncompleteSuffix)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("fallback file mismatch: err=%v len=%d want=%d", err, len(got), len(payload))
+	}
+	if cfg.SupportsRange {
+		t.Fatal("expected SupportsRange to be cleared after fallback")
+	}
+	if rangeGets.Load() < 1 || fullGets.Load() != 1 {
+		t.Fatalf("unexpected request counts: rangeGets=%d fullGets=%d", rangeGets.Load(), fullGets.Load())
+	}
+}
+
+func TestBootstrap206UnknownSizePausePreserved(t *testing.T) {
+	testutil.SetupStateDB(t)
+	dir := t.TempDir()
+	var fullGets atomic.Int64
+	state := progress.New("unknown-size-pause", 0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-0/*")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("x"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			// Simulate user pausing right after wildcard headers arrive, before bootstrap cleanup finishes.
+			state.SetPausing(true)
+			state.Pause()
+			return
+		}
+		fullGets.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("should-not-run"))
+	}))
+	defer server.Close()
+
+	path := filepath.Join(dir, "paused-stream.bin")
+	if err := os.WriteFile(path+types.IncompleteSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := types.DownloadRecord{
+		ID:            "unknown-size-pause",
+		URL:           server.URL + "/stream.bin",
+		Filename:      "paused-stream.bin",
+		OutputPath:    dir,
+		DestPath:      path,
+		TotalSize:     0,
+		SupportsRange: true,
+		Status:        "queued",
+		ProgressState: state,
+		Runtime:       &types.RuntimeConfig{Workers: 2, MaxConnectionsPerDownload: 2, MinChunkSize: 32768},
+	}
+	if err := store.AddToMasterList(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	err := RunDownload(ctx, &cfg)
+	if !errors.Is(err, types.ErrPaused) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ErrPaused or context.Canceled, got: %v", err)
+	}
+	if !state.IsPaused() {
+		t.Fatal("accepted pause was cleared by bootstrap fallback")
+	}
+	if fullGets.Load() != 0 {
+		t.Fatalf("expected no single-stream fallback GET after pause, got %d", fullGets.Load())
+	}
+}
+
+func TestSingleRetryTruncatesStaleBytes(t *testing.T) {
+	testutil.SetupStateDB(t)
+	dir := t.TempDir()
+	stalePart := bytes.Repeat([]byte("STALE"), 2048) // 10 KiB written on failed attempt 1
+	freshBody := bytes.Repeat([]byte("FRESH"), 256)  // 1.25 KiB written on attempt 2 (unknown length)
+	var attempts atomic.Int32
+
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			// Declare larger Content-Length than written and drop the connection mid-stream.
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(stalePart)*2))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(stalePart)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+			return
+		}
+		// Unknown-size chunked response shorter than attempt 1's partial write.
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(freshBody)
+	}))
+	defer server.Close()
+
+	path := filepath.Join(dir, "retry-stream.bin")
+	if err := os.WriteFile(path+types.IncompleteSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := progress.New("retry-unknown-size", 0)
+	cfg := types.DownloadRecord{
+		ID:            "retry-unknown-size",
+		URL:           server.URL + "/stream.bin",
+		Filename:      "retry-stream.bin",
+		OutputPath:    dir,
+		DestPath:      path,
+		TotalSize:     0,
+		SupportsRange: false,
+		Status:        "queued",
+		ProgressState: state,
+		Runtime:       &types.RuntimeConfig{Workers: 1, MaxConnectionsPerDownload: 1, MinChunkSize: 32768},
+	}
+	if err := store.AddToMasterList(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Attempt 1 fails mid-stream after writing stalePart to the .surge working file.
+	err := RunDownload(ctx, &cfg)
+	if err == nil || os.IsNotExist(err) {
+		t.Fatalf("expected attempt 1 mid-stream copy failure, got: %v", err)
+	}
+
+	// Attempt 2 (automatic retry) completes with shorter unknown-size payload.
+	if err := RunDownload(ctx, &cfg); err != nil {
+		t.Fatalf("attempt 2 RunDownload failed: %v", err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 server attempts, got %d", attempts.Load())
+	}
+
+	got, err := os.ReadFile(path + types.IncompleteSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, freshBody) {
+		t.Fatalf("working file retains stale bytes: got len %d, want %d", len(got), len(freshBody))
+	}
+	if state.Bytes.Downloaded.Load() != int64(len(freshBody)) {
+		t.Fatalf("Downloaded = %d, want %d", state.Bytes.Downloaded.Load(), len(freshBody))
 	}
 }

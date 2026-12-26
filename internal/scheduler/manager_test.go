@@ -105,6 +105,12 @@ func TestShouldFallbackToSingleRequiresRangeUnsupportedSentinel(t *testing.T) {
 	if !shouldFallbackToSingle(fmt.Errorf("download failed: %w", types.ErrRangeUnsupported), 1) {
 		t.Fatal("wrapped ErrRangeUnsupported must trigger fallback")
 	}
+	if !shouldFallbackToSingle(fmt.Errorf("bootstrap failed: %w", types.ErrUnknownSize), 0) {
+		t.Fatal("wrapped ErrUnknownSize with zero downloaded bytes must trigger fallback")
+	}
+	if shouldFallbackToSingle(fmt.Errorf("bootstrap failed: %w", types.ErrUnknownSize), 1) {
+		t.Fatal("wrapped ErrUnknownSize after bytes were written must not truncate and restart")
+	}
 }
 
 func TestUniqueFilePath_NoExtension(t *testing.T) {
