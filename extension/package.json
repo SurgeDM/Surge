@@ -27,6 +27,7 @@
     "@typescript-eslint/parser": "^8.75.0",
     "eslint": "^10.17.0",
     "eslint-plugin-solid": "^0.18.1",
+    "happy-dom": "^21.0.4",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.73.0",
     "vite-plugin-solid": "^2.11.17",
