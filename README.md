@@ -67,7 +67,7 @@ Surge is available on multiple platforms. Choose the method that works best for 
 | **Prebuilt Binary**          | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Extract the archive for your platform and run Surge.       |
 | **Linux AppImage**           | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Run `chmod +x Surge_..._linux_x86_64.AppImage`, then `./Surge_..._linux_x86_64.AppImage`. Supports delta updates. |
 | **Arch Linux (AUR)**         | `yay -S surge`                                                                 | Managed via AUR.                             |
-| **Nix / NixOS**              | `nix profile install --refresh github:SurgeDM/Surge`                   | Installs the official release and adds `surge` to your Nix profile. [Nix instructions](docs/getting-started.md#nix-installation-and-updates). |
+| **Nix / NixOS**              | `nix profile install nixpkgs#surge-downloader`                         | Installs `surge` from your Nixpkgs channel. [Nix instructions](docs/getting-started.md#nix-installation-and-updates). |
 | **FreeBSD**                  | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Extract the `freebsd` archive for your architecture and run `surge`. User service management and power actions are unavailable. |
 | **Dockerfile**               | [See instructions](#4-server-mode-with-docker-compose)                              | Run Surge in server mode with Docker Compose |
 | **Go Install**               | `go install github.com/SurgeDM/Surge@latest`                          | Requires Go 1.25+                           |

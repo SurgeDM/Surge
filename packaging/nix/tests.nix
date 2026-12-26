@@ -12,10 +12,10 @@ let
       nativeDir =
         if darwin then "${homeDir}/Library/Application Support/surge" else "${homeDir}/.config/surge";
       package = pkgs.hello;
-      evaluate =
-        overrides:
+      evaluateWith =
+        packageSet: overrides:
         (homeManager.lib.homeManagerConfiguration {
-          inherit pkgs;
+          pkgs = packageSet;
           modules = [
             surge.homeModules.default
             {
@@ -24,13 +24,27 @@ let
               home.stateVersion = "26.05";
               programs.surge = {
                 enable = true;
-                inherit package;
                 headless.enable = true;
               };
             }
             overrides
           ];
         }).config;
+      evaluate =
+        overrides:
+        evaluateWith pkgs {
+          imports = [ { programs.surge.package = package; } overrides ];
+        };
+      packageSetWithSurge =
+        version:
+        pkgs.extend (_: prev: {
+          surge-downloader = prev.runCommand "surge-downloader-test-${version}" { inherit version; } ''
+            mkdir -p "$out"
+          '';
+        });
+      legacy = evaluateWith (packageSetWithSurge "0.12.1") { };
+      currentPkgs = packageSetWithSurge "0.13.2";
+      current = evaluateWith currentPkgs { };
       defaults = evaluate { };
       configured = evaluate {
         programs.surge.settings.general.theme = 2;
@@ -70,6 +84,8 @@ let
     assert builtins.all (a: a.assertion) defaults.assertions;
     assert builtins.all (a: a.assertion) configured.assertions;
     assert !invalid.success;
+    assert legacy.programs.surge.package.drvPath == surge.packages.${system}.default.drvPath;
+    assert current.programs.surge.package.drvPath == currentPkgs.surge-downloader.drvPath;
     assert builtins.elem package defaults.home.packages;
     assert !(defaults.home.file ? "${nativeDir}/settings.toml");
     assert !(defaults.home.file ? "${nativeDir}/token");
