@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	neturl "net/url"
 	"os"
@@ -31,17 +30,17 @@ import (
 type IsNameActiveFunc func(dir, name string) bool
 
 type LifecycleManager struct {
-	settings            *config.Settings
-	settingsMu          sync.RWMutex
-	settingsRefreshedAt time.Time
-	pool                *scheduler.Scheduler
-	eventBus            *EventBus
-	aggregator          *ProgressAggregator
-	isNameActive        IsNameActiveFunc
+	settings     *config.Settings
+	settingsMu   sync.RWMutex
+	pool         *scheduler.Scheduler
+	eventBus     *EventBus
+	aggregator   *ProgressAggregator
+	isNameActive IsNameActiveFunc
 
-	// probeSem caps the number of simultaneous server probes so adding a
-	// large batch of downloads does not flood the network with HEAD requests.
+	// probeSem caps the number of simultaneous server probes.
 	probeSem        chan struct{}
+	shutdownCtx     context.Context
+	cancelAdmission context.CancelFunc
 	shutdownOnce    sync.Once
 	categoryMoves   atomic.Int64
 	inflightMu      sync.Mutex
@@ -52,6 +51,7 @@ type LifecycleManager struct {
 	// production behavior.
 	inflightJoinHook    func()
 	inflightStartHook   func()
+	beforeQueuedPersist func()
 	beforeQueuedPublish func()
 }
 
@@ -126,13 +126,16 @@ func NewLifecycleManager(pool *scheduler.Scheduler, eventBus *EventBus, settings
 		aggregator = NewProgressAggregator(pool, eventBus, settings)
 	}
 
+	shutdownCtx, cancelAdmission := context.WithCancel(context.Background())
 	mgr := &LifecycleManager{
-		pool:         pool,
-		eventBus:     eventBus,
-		aggregator:   aggregator,
-		isNameActive: activeCheck,
-		probeSem:     sem,
-		inflight:     make(map[string]*inflightEnqueue),
+		pool:            pool,
+		eventBus:        eventBus,
+		aggregator:      aggregator,
+		isNameActive:    activeCheck,
+		probeSem:        sem,
+		inflight:        make(map[string]*inflightEnqueue),
+		shutdownCtx:     shutdownCtx,
+		cancelAdmission: cancelAdmission,
 	}
 	mgr.publishSettingsLocked(settings)
 	return mgr
@@ -150,6 +153,12 @@ func (mgr *LifecycleManager) GetEventBus() *EventBus {
 
 func (mgr *LifecycleManager) Shutdown() {
 	mgr.shutdownOnce.Do(func() {
+		mgr.cancelAdmission()
+		if mgr.eventBus != nil {
+			// Unblock publishers before waiting for scheduler reservations. Worker
+			// events can still reach ingress until the scheduler has stopped.
+			mgr.eventBus.cancel()
+		}
 		if mgr.aggregator != nil {
 			mgr.aggregator.Shutdown()
 		}
@@ -188,7 +197,7 @@ func (m *LifecycleManager) ApplySettings(s *config.Settings) {
 	m.settingsMu.Unlock()
 }
 
-// publishSettingsLocked updates the live snapshot and its global speed limit.
+// publishSettingsLocked updates the live snapshot and runtime settings consumers.
 // Callers hold settingsMu, except during construction before the manager is shared.
 func (m *LifecycleManager) publishSettingsLocked(next *config.Settings) {
 	var nextRate int64
@@ -203,8 +212,17 @@ func (m *LifecycleManager) publishSettingsLocked(next *config.Settings) {
 			}
 		}
 	}
+	if m.pool != nil && next.Network.DefaultDownloadRateLimit != nil {
+		value := next.Network.DefaultDownloadRateLimit.Value
+		if rate, err := utils.ParseRateLimitValue(value); err == nil &&
+			(m.settings == nil || m.settings.Network.DefaultDownloadRateLimit == nil || m.settings.Network.DefaultDownloadRateLimit.Value != value) {
+			m.pool.SetDefaultDownloadRateLimit(rate)
+		}
+	}
+	if m.aggregator != nil {
+		m.aggregator.SetSettings(next)
+	}
 	m.settings = next
-	m.settingsRefreshedAt = time.Now()
 	if rateChanged {
 		m.pool.SetGlobalRateLimit(nextRate)
 	}
@@ -219,7 +237,6 @@ type DownloadRequest struct {
 	Mirrors            []string
 	Headers            map[string]string
 	IsExplicitCategory bool
-	SkipApproval       bool
 	Workers            int
 	MinChunkSize       int64
 	EnqueueTimeout     time.Duration
@@ -239,6 +256,11 @@ func (mgr *LifecycleManager) Enqueue(ctx context.Context, req *DownloadRequest) 
 func (mgr *LifecycleManager) EnqueueWithID(ctx context.Context, req *DownloadRequest, requestID string) (string, string, error) {
 	if mgr.pool == nil {
 		return "", "", types.ErrServiceUnavailable
+	}
+	if id := strings.TrimSpace(requestID); id != "" {
+		if err := store.ValidateDownloadID(id); err != nil {
+			return "", "", err
+		}
 	}
 
 	utils.Debug("Lifecycle: EnqueueWithID from host %s (%s)", utils.URLHostForLog(req.URL), requestID)
@@ -321,7 +343,7 @@ func enqueueCoalescingKey(req *DownloadRequest) string {
 		writeString(req.Headers[name])
 	}
 
-	fmt.Fprintf(&key, "%t:%t:%d:%d:%d", req.IsExplicitCategory, req.SkipApproval, req.Workers, req.MinChunkSize, req.EnqueueTimeout)
+	fmt.Fprintf(&key, "%t:%d:%d:%d", req.IsExplicitCategory, req.Workers, req.MinChunkSize, req.EnqueueTimeout)
 	return key.String()
 }
 
@@ -339,11 +361,16 @@ func (err *probeTimeoutError) Unwrap() error {
 }
 
 func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadRequest, requestID string) (string, string, error) {
-	if err := req.Artifact.Validate(); err != nil {
+	settings := mgr.GetSettings()
+	runtime := settings.ToRuntimeConfig()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(mgr.shutdownCtx, cancel)
+	defer stop()
+	if err := mgr.shutdownCtx.Err(); err != nil {
 		return "", "", err
 	}
-	req.Artifact = req.Artifact.Normalized()
-	settings := mgr.GetSettings()
 
 	if req.EnqueueTimeout > 0 {
 		var cancel context.CancelFunc
@@ -351,19 +378,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		defer cancel()
 	}
 
-	// Throttle concurrent probes — acquire a semaphore slot before probing.
-	// If the context is cancelled (e.g., shutdown) we abort immediately.
-	if mgr.probeSem != nil {
-		select {
-		case <-mgr.probeSem:
-			// acquired
-		case <-ctx.Done():
-			return "", "", fmt.Errorf("enqueue aborted before probe: %w", ctx.Err())
-		}
-		defer func() { mgr.probeSem <- struct{}{} }()
-	}
-
-	probeResult, probeErr := probing.ProbeServerWithProxy(ctx, req.URL, req.Filename, req.Headers, settings.ToRuntimeConfig())
+	probeResult, probeErr := probing.ProbeServerWithLimit(ctx, req.URL, req.Filename, req.Headers, runtime, mgr.probeSem)
 	if probeErr != nil {
 		if err := ctx.Err(); err != nil {
 			probeErr = err
@@ -429,7 +444,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			if freeErr != nil {
 				utils.Debug("Lifecycle: free-space query failed for %s: %v (fail-open)", finalPath, freeErr)
 			} else {
-				buffer := settings.ToRuntimeConfig().GetPrecheckSafetyBuffer()
+				buffer := runtime.GetPrecheckSafetyBuffer()
 				if !utils.HasSufficientDiskSpace(probeResult.FileSize, free, buffer) {
 					utils.Debug("Lifecycle: insufficient disk for %s (size=%d free=%d buffer=%d)", finalPath, probeResult.FileSize, free, buffer)
 					return "", "", types.ErrInsufficientDiskSpace
@@ -437,6 +452,9 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return "", "", fmt.Errorf("enqueue aborted: %w", err)
+		}
 		// Reserve the working path before dispatch so a concurrent enqueue has to
 		// pick a different name instead of truncating this in-flight download.
 		if err := reserveWorkingFile(finalPath, finalFilename); err != nil {
@@ -451,7 +469,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 
 		surgePath := filepath.Join(finalPath, finalFilename) + types.IncompleteSuffix
 
-		cfg, err := mgr.buildDownloadRecord(req, requestID, finalPath, finalFilename, probeResult)
+		cfg, err := mgr.buildDownloadRecord(req, requestID, finalPath, finalFilename, probeResult, runtime)
 		if err != nil {
 			_ = os.Remove(surgePath)
 			return "", "", err
@@ -464,10 +482,8 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			URL:          req.URL,
 			DestPath:     filepath.Join(finalPath, finalFilename),
 			Mirrors:      append([]string(nil), req.Mirrors...),
-			RateLimit:    cfg.RateLimit,
-			RateLimitSet: cfg.RateLimitSet,
-			Workers:      req.Workers,
-			MinChunkSize: req.MinChunkSize,
+			Workers:      cfg.Workers,
+			MinChunkSize: cfg.MinChunkSize,
 		}
 		// A removal of this download must follow its queued publication. This
 		// lock is per ID: event backpressure never holds the scheduler lock or
@@ -475,69 +491,53 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		unlock := mgr.lockDownload(cfg.ID)
 		defer unlock()
 
-		// Reject duplicates and shutdown before touching persistence or publishing.
-		// Persistence runs under the scheduler lock; the queued event is
-		// published only after AddWithPreparation returns so Publish
-		// backpressure cannot stall the lock, and EventStarted may arrive first.
-		accepted, err := mgr.pool.AddWithPreparation(*cfg, func() error {
-			if err := store.AddToMasterList(types.DownloadRecord{Artifact: cfg.Artifact,
+		var committed bool
+		accepted, err := mgr.pool.AddWithBeforeStart(*cfg, func() error {
+			if mgr.beforeQueuedPersist != nil {
+				mgr.beforeQueuedPersist()
+			}
+			state := progress.CfgProgress(cfg)
+			if err := store.InsertToMasterList(ctx, types.DownloadRecord{Artifact: cfg.Artifact,
 				ID:           queuedEvent.DownloadID,
 				URL:          queuedEvent.URL,
 				URLHash:      store.URLHash(queuedEvent.URL),
 				DestPath:     queuedEvent.DestPath,
 				Filename:     queuedEvent.Filename,
-				Mirrors:      append([]string(nil), queuedEvent.Mirrors...),
+				Mirrors:      queuedEvent.Mirrors,
 				Status:       "queued",
-				RateLimit:    queuedEvent.RateLimit,
-				RateLimitSet: queuedEvent.RateLimitSet,
+				TotalSize:    cfg.TotalSize,
 				Workers:      queuedEvent.Workers,
 				MinChunkSize: queuedEvent.MinChunkSize,
-			}); err != nil {
+				Headers:      cfg.Headers,
+			}, state.GetRateLimit); err != nil {
 				utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
+				return fmt.Errorf("persist queued download: %w", err)
 			}
-			if len(cfg.Headers) > 0 {
-				snapshot := &types.DownloadRecord{Artifact: cfg.Artifact,
-					ID:           cfg.ID,
-					URL:          cfg.URL,
-					DestPath:     queuedEvent.DestPath,
-					Filename:     cfg.Filename,
-					TotalSize:    cfg.TotalSize,
-					Status:       "queued",
-					Mirrors:      append([]string(nil), cfg.Mirrors...),
-					RateLimit:    cfg.RateLimit,
-					RateLimitSet: cfg.RateLimitSet,
-					Workers:      cfg.Workers,
-					MinChunkSize: cfg.MinChunkSize,
-					Headers:      maps.Clone(cfg.Headers),
+			committed = true
+			if mgr.eventBus != nil {
+				if mgr.beforeQueuedPublish != nil {
+					mgr.beforeQueuedPublish()
 				}
-				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
-					if rollbackErr := store.DeleteState(cfg.ID); rollbackErr != nil {
-						utils.Debug("Lifecycle: Failed to roll back queued download after header persistence failure: %v", rollbackErr)
-					}
-					return fmt.Errorf("persist queued download headers: %w", err)
-				}
+				queuedEvent.RateLimit, queuedEvent.RateLimitSet = state.GetRateLimit()
+				return mgr.eventBus.Publish(queuedEvent)
 			}
 			return nil
 		})
-		if err != nil {
-			_ = os.Remove(surgePath)
-			return "", "", err
-		}
-		if !accepted {
-			_ = os.Remove(surgePath)
-			return "", "", types.ErrIDExists
-		}
-		if mgr.eventBus != nil {
-			if mgr.beforeQueuedPublish != nil {
-				mgr.beforeQueuedPublish()
-			}
-			_ = mgr.eventBus.Publish(queuedEvent)
-			if probeResult.Warning != "" {
+		if committed {
+			// An unpublished job remains queued on disk for the next session.
+			if accepted && mgr.eventBus != nil && probeResult.Warning != "" {
 				_ = mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning})
 			}
+			return cfg.ID, finalFilename, nil
 		}
-
-		return cfg.ID, finalFilename, nil
+		_ = os.Remove(surgePath)
+		if err != nil {
+			return "", "", err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", "", fmt.Errorf("enqueue aborted: %w", err)
+		}
+		return "", "", types.ErrIDExists
 	}
 
 	return "", "", fmt.Errorf("failed to reserve unique working file for %q after %d attempts", req.URL, maxWorkingFileReservationAttempts)
@@ -549,12 +549,11 @@ func (mgr *LifecycleManager) IsNameActive(dir, name string) bool {
 	return mgr.buildIsNameActive()(dir, name)
 }
 
-func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID string, finalPath string, finalFilename string, probeResult *probing.ProbeResult) (*types.DownloadRecord, error) {
+func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID string, finalPath string, finalFilename string, probeResult *probing.ProbeResult, runtime *types.RuntimeConfig) (*types.DownloadRecord, error) {
 	if mgr.pool == nil {
 		return nil, types.ErrPoolNotInit
 	}
 
-	settings := mgr.GetSettings()
 	id := strings.TrimSpace(requestID)
 	if id == "" {
 		id = uuid.New().String()
@@ -567,25 +566,14 @@ func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID
 	state := progress.New(id, 0)
 	state.SetDestPath(filepath.Join(finalPath, finalFilename))
 
-	runtime := settings.ToRuntimeConfig()
-	if req.Workers > 0 {
-		maxConns := runtime.GetMaxConnectionsPerDownload()
-		if req.Workers > maxConns {
-			req.Workers = maxConns
-		}
-		runtime.Workers = req.Workers
+	workers := max(0, req.Workers)
+	if workers > 0 {
+		workers = min(workers, runtime.GetMaxConnectionsPerDownload())
+		runtime.Workers = workers
 	}
-	if req.MinChunkSize > 0 {
-		runtime.MinChunkSize = req.MinChunkSize
-	}
-
-	var rateLimit int64
-	var rateLimitSet bool
-	if settings.Network.DefaultDownloadRateLimit != nil {
-		if parsed, err := utils.ParseRateLimitValue(settings.Network.DefaultDownloadRateLimit.Value); err == nil {
-			rateLimit = parsed
-			rateLimitSet = true
-		}
+	minChunkSize := max(0, req.MinChunkSize)
+	if minChunkSize > 0 {
+		runtime.MinChunkSize = minChunkSize
 	}
 
 	cfg := types.DownloadRecord{Artifact: req.Artifact,
@@ -600,8 +588,8 @@ func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID
 		IsExplicitCategory: req.IsExplicitCategory,
 		TotalSize:          probeResult.FileSize,
 		SupportsRange:      probeResult.SupportsRange,
-		RateLimit:          rateLimit,
-		RateLimitSet:       rateLimitSet,
+		Workers:            workers,
+		MinChunkSize:       minChunkSize,
 	}
 
 	if mgr.eventBus != nil {

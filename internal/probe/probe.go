@@ -98,6 +98,12 @@ func lockProbeHost(ctx context.Context, rawurl string) (func(), error) {
 // the effective proxy and want probe traffic to match the eventual download path
 // without re-reading settings from disk.
 func ProbeServerWithProxy(ctx context.Context, rawurl string, filenameHint string, headers map[string]string, runCfg *types.RuntimeConfig) (*ProbeResult, error) {
+	return ProbeServerWithLimit(ctx, rawurl, filenameHint, headers, runCfg, nil)
+}
+
+// ProbeServerWithLimit uses a permit only while probing, after acquiring the host slot.
+// A nil permits channel disables the global limit.
+func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint string, headers map[string]string, runCfg *types.RuntimeConfig, permits chan struct{}) (*ProbeResult, error) {
 	utils.Debug("Probing server host: %s", utils.URLHostForLog(rawurl))
 
 	// Sequentialize probes to the same host to prevent rate limiting (e.g., Google Drive).
@@ -106,6 +112,14 @@ func ProbeServerWithProxy(ctx context.Context, rawurl string, filenameHint strin
 		return nil, fmt.Errorf("probe aborted while waiting for host: %w", err)
 	}
 	defer releaseHost()
+	if permits != nil {
+		select {
+		case <-permits:
+			defer func() { permits <- struct{}{} }()
+		case <-ctx.Done():
+			return nil, fmt.Errorf("probe aborted while waiting for a permit: %w", ctx.Err())
+		}
+	}
 
 	// Embed custom headers in context so CheckRedirect can use them
 	if headers != nil {

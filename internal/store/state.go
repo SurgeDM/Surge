@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
@@ -156,9 +157,17 @@ func getMasterPath() string {
 	return filepath.Join(baseDir, "master.gob")
 }
 
-func getDetailPath(dir, id string) (string, error) {
+// ValidateDownloadID checks that an ID can be used as a detail filename.
+func ValidateDownloadID(id string) error {
 	if !filepath.IsLocal(id) || strings.ContainsAny(id, "/\\:\x00") || id == "." {
-		return "", fmt.Errorf("invalid download ID %q", id)
+		return fmt.Errorf("invalid download ID %q", id)
+	}
+	return nil
+}
+
+func getDetailPath(dir, id string) (string, error) {
+	if err := ValidateDownloadID(id); err != nil {
+		return "", err
 	}
 	return filepath.Join(dir, "details", id+".gob"), nil
 }
@@ -425,13 +434,11 @@ func DeleteState(id string) error {
 		return types.ErrMoving
 	}
 
-	detailPath, err := getDetailPath(baseDir, id)
-	if err != nil {
-		return err
-	}
-	// Remove detail file, propagating real errors (but not "file not found").
-	if err := utils.RemoveFile(detailPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to remove detail state: %w", err)
+	detailPath, invalidID := getDetailPath(baseDir, id)
+	if invalidID == nil {
+		if err := utils.RemoveFile(detailPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove detail state: %w", err)
+		}
 	}
 
 	// Also remove from the master list so LoadState won't find an orphaned index entry.
@@ -444,6 +451,10 @@ func DeleteState(id string) error {
 		if e.ID != id {
 			out = append(out, e)
 		}
+	}
+	// Legacy IDs can only have an index entry. Never derive a detail path for them.
+	if invalidID != nil && len(out) == len(list.Downloads) {
+		return invalidID
 	}
 	list.Downloads = out
 	return saveMasterListLocked(list)
@@ -506,6 +517,10 @@ func sanitizeMasterDownload(download *types.DownloadRecord) {
 }
 
 func saveMasterListLocked(list *types.MasterList) error {
+	return saveMasterListContextLocked(context.Background(), list)
+}
+
+func saveMasterListContextLocked(ctx context.Context, list *types.MasterList) error {
 	if baseDir == "" {
 		return fmt.Errorf("state backend not configured")
 	}
@@ -521,7 +536,7 @@ func saveMasterListLocked(list *types.MasterList) error {
 		Version:   2,
 		Downloads: downloads,
 	}
-	return atomicWrite(getMasterPath(), ms)
+	return atomicWriteContext(ctx, getMasterPath(), ms)
 }
 
 func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
@@ -594,6 +609,66 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 		list.Downloads = append(list.Downloads, entry)
 	}
 	return saveMasterListLocked(list)
+}
+
+// InsertToMasterList saves a new download and its optional header snapshot.
+// readRate must only read the reservation's rate. Capture it under the same
+// lock as default-rate writes so a reload can update the record after insertion.
+func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRate func() (int64, bool)) error {
+	masterMu.Lock()
+	defer masterMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if entry.ID == "" {
+		entry.ID = uuid.New().String()
+	}
+	if err := ValidateDownloadID(entry.ID); err != nil {
+		return err
+	}
+	if entry.Mirrors == nil {
+		entry.Mirrors = []string{}
+	}
+
+	list, err := loadMasterListUnlocked()
+	if err != nil {
+		return err
+	}
+	for _, e := range list.Downloads {
+		if e.ID == entry.ID {
+			return types.ErrIDExists
+		}
+	}
+	entry.RateLimit, entry.RateLimitSet = readRate()
+
+	var detailPath string
+	if len(entry.Headers) > 0 {
+		if err := ensureDirsLocked(); err != nil {
+			return err
+		}
+		detailPath, err = getDetailPath(baseDir, entry.ID)
+		if err != nil {
+			return err
+		}
+		detail := toPersistedDetail(&entry)
+		detail.CreatedAt = time.Now().Unix()
+		detail.PausedAt = detail.CreatedAt
+		if err := atomicWriteContext(ctx, detailPath, DetailState{Version: 2, State: detail}); err != nil {
+			return fmt.Errorf("persist queued download headers: %w", err)
+		}
+	}
+
+	list.Downloads = append(list.Downloads, entry)
+	if err := saveMasterListContextLocked(ctx, list); err != nil {
+		if detailPath != "" {
+			if removeErr := os.Remove(detailPath); removeErr != nil {
+				return errors.Join(err, fmt.Errorf("remove uncommitted download detail: %w", removeErr))
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func loadMasterListUnlocked() (*types.MasterList, error) {
@@ -678,7 +753,7 @@ func LoadPausedDownloads() ([]types.DownloadRecord, error) {
 	}
 	var paused []types.DownloadRecord
 	for _, e := range list.Downloads {
-		if e.Status == "paused" || e.Status == "queued" {
+		if (e.Status == "paused" || e.Status == "queued") && ValidateDownloadID(e.ID) == nil {
 			paused = append(paused, e)
 		}
 	}
@@ -822,22 +897,14 @@ func removeDownloadsByStatus(status string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	detailPaths := make([]string, len(list.Downloads))
-	for i, entry := range list.Downloads {
-		if entry.Status != status || movingDownloads[entry.ID] {
-			continue
-		}
-		detailPaths[i], err = getDetailPath(baseDir, entry.ID)
-		if err != nil {
-			return 0, err
-		}
-	}
 	var count int64
 	out := []types.DownloadRecord{}
-	for i, e := range list.Downloads {
+	for _, e := range list.Downloads {
 		if e.Status == status && !movingDownloads[e.ID] {
 			count++
-			_ = utils.RemoveFile(detailPaths[i])
+			if path, err := getDetailPath(baseDir, e.ID); err == nil {
+				_ = utils.RemoveFile(path)
+			}
 		} else {
 			out = append(out, e)
 		}
@@ -968,63 +1035,59 @@ func ValidateIntegrity() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	detailPaths := make([]string, len(list.Downloads))
-	for i, entry := range list.Downloads {
-		detailPaths[i], err = getDetailPath(baseDir, entry.ID)
-		if err != nil {
-			return 0, err
+	finalPaths := make(map[string]struct{})
+	for _, entry := range list.Downloads {
+		if entry.DestPath != "" {
+			finalPaths[filepath.Clean(entry.DestPath)] = struct{}{}
 		}
 	}
-
 	removed := 0
-	expectedSurgePaths := make(map[string]struct{})
-	candidateDirs := make(map[string]struct{})
 
 	var out []types.DownloadRecord
 
-	for i, e := range list.Downloads {
-		detailPath := detailPaths[i]
-		if e.DestPath == "" {
+	for _, e := range list.Downloads {
+		if e.DestPath == "" || (e.Status != "paused" && e.Status != "queued") {
+			out = append(out, e)
+			continue
+		}
+		detailPath, err := getDetailPath(baseDir, e.ID)
+		if err != nil {
+			utils.Debug("Integrity: skipping recovery for %v", err)
 			out = append(out, e)
 			continue
 		}
 
-		candidateDirs[filepath.Dir(e.DestPath)] = struct{}{}
-		if e.Status != "completed" {
-			expectedSurgePaths[e.DestPath+types.IncompleteSuffix] = struct{}{}
+		surgePath := e.DestPath + types.IncompleteSuffix
+
+		// Check if .surge file exists
+		_, statErr := os.Stat(surgePath)
+		if os.IsNotExist(statErr) {
+			// File missing - remove orphaned DB entry
+			utils.Debug("Integrity: .surge file missing for %s, removing entry %s", e.DestPath, e.ID)
+			_ = utils.RemoveFile(detailPath)
+			removed++
+			continue
+		}
+		if statErr != nil {
+			return removed, fmt.Errorf("failed to stat %s: %w", surgePath, statErr)
 		}
 
-		if e.Status == "paused" || e.Status == "queued" {
-			surgePath := e.DestPath + types.IncompleteSuffix
-
-			// Check if .surge file exists
-			_, statErr := os.Stat(surgePath)
-			if os.IsNotExist(statErr) {
-				// File missing - remove orphaned DB entry
-				utils.Debug("Integrity: .surge file missing for %s, removing entry %s", e.DestPath, e.ID)
+		// If we have a stored hash, verify it
+		var ds DetailState
+		if err := loadGob(detailPath, &ds); err == nil && ds.State != nil && ds.State.FileHash != "" {
+			matches, err := compareAgainstStoredFileHash(surgePath, ds.State.FileHash)
+			if err != nil {
+				return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
+			}
+			if !matches {
+				// File has been tampered with - remove entry and corrupted file
+				utils.Debug("Integrity: hash mismatch for %s (expected %s), removing", surgePath, ds.State.FileHash)
+				if _, isFinalPath := finalPaths[filepath.Clean(surgePath)]; !isFinalPath {
+					_ = utils.RemoveFile(surgePath)
+				}
 				_ = utils.RemoveFile(detailPath)
 				removed++
 				continue
-			}
-			if statErr != nil {
-				return removed, fmt.Errorf("failed to stat %s: %w", surgePath, statErr)
-			}
-
-			// If we have a stored hash, verify it
-			var ds DetailState
-			if err := loadGob(detailPath, &ds); err == nil && ds.State != nil && ds.State.FileHash != "" {
-				matches, err := compareAgainstStoredFileHash(surgePath, ds.State.FileHash)
-				if err != nil {
-					return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
-				}
-				if !matches {
-					// File has been tampered with - remove entry and corrupted file
-					utils.Debug("Integrity: hash mismatch for %s (expected %s), removing", surgePath, ds.State.FileHash)
-					_ = utils.RemoveFile(surgePath)
-					_ = utils.RemoveFile(detailPath)
-					removed++
-					continue
-				}
 			}
 		}
 
@@ -1035,32 +1098,6 @@ func ValidateIntegrity() (int, error) {
 	if removed > 0 {
 		if err := saveMasterListLocked(list); err != nil {
 			return removed, err
-		}
-	}
-
-	// Remove orphan .surge files that no longer have matching entries.
-	for dir := range candidateDirs {
-		files, err := os.ReadDir(dir)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return removed, fmt.Errorf("failed to read directory %s: %w", dir, err)
-		}
-		for _, f := range files {
-			if f.IsDir() {
-				continue
-			}
-			name := f.Name()
-			if !strings.HasSuffix(name, types.IncompleteSuffix) {
-				continue
-			}
-			surgePath := filepath.Join(dir, name)
-			if _, ok := expectedSurgePaths[surgePath]; ok {
-				continue
-			}
-			_ = utils.RemoveFile(surgePath)
-			utils.Debug("Integrity: removed orphan .surge file %s", surgePath)
 		}
 	}
 

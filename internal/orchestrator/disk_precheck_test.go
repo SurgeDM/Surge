@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/SurgeDM/Surge/internal/scheduler"
+	"github.com/SurgeDM/Surge/internal/testutil"
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
@@ -19,6 +20,7 @@ import (
 // contentLength (0 means no Content-Length header).
 func setupPrecheckTest(t *testing.T, contentLength int64) (*LifecycleManager, *httptest.Server, string) {
 	t.Helper()
+	testutil.SetupStateDB(t)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if contentLength > 0 {

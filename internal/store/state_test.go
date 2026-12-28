@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -1158,26 +1159,28 @@ func TestValidateIntegrity_QueuedWithoutPartialFileRemoved(t *testing.T) {
 	}
 }
 
-func TestValidateIntegrity_DeletesOrphanSurgeFile(t *testing.T) {
+func TestValidateIntegrity_PreservesCompletedAndUntrackedSurgeFiles(t *testing.T) {
 	tmpDir := setupTestDB(t)
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	defer CloseDB()
 
-	// Seed one normal completed entry so tmpDir is a known download directory.
+	completedPath := filepath.Join(tmpDir, "completed.surge")
 	if err := AddToMasterList(types.DownloadRecord{
 		ID:          "integrity-known-dir",
-		URL:         "https://example.com/known.zip",
-		DestPath:    filepath.Join(tmpDir, "known.zip"),
-		Filename:    "known.zip",
+		URL:         "https://example.com/completed.surge",
+		DestPath:    completedPath,
+		Filename:    "completed.surge",
 		Status:      "completed",
 		CompletedAt: time.Now().Unix(),
 	}); err != nil {
 		t.Fatalf("AddToMasterList failed: %v", err)
 	}
 
-	orphanPath := filepath.Join(tmpDir, "orphan.bin"+types.IncompleteSuffix)
-	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o644); err != nil {
-		t.Fatalf("failed to create orphan .surge file: %v", err)
+	untrackedPath := filepath.Join(tmpDir, "untracked.surge")
+	for _, path := range []string{completedPath, untrackedPath} {
+		if err := os.WriteFile(path, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	removed, err := ValidateIntegrity()
@@ -1188,8 +1191,57 @@ func TestValidateIntegrity_DeletesOrphanSurgeFile(t *testing.T) {
 		t.Errorf("ValidateIntegrity removed = %d, want 0 (no paused/queued DB entries removed)", removed)
 	}
 
-	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
-		t.Errorf("orphan .surge file should be removed, stat err: %v", err)
+	for _, path := range []string{completedPath, untrackedPath} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+			t.Errorf("%s: got %q, %v; want original contents", path, data, err)
+		}
+	}
+}
+
+func TestValidateIntegrity_SkipsLegacyInvalidID(t *testing.T) {
+	dir := setupTestDB(t)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(CloseDB)
+	for _, id := range []string{"legacy/id", "missing-partial"} {
+		if err := AddToMasterList(types.DownloadRecord{ID: id, Status: "queued", DestPath: filepath.Join(dir, "missing.bin")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed, err := ValidateIntegrity(); err != nil || removed != 1 {
+		t.Fatalf("ValidateIntegrity removed %d, err=%v; want the valid ID with a missing working file removed", removed, err)
+	}
+	if jobs, err := LoadPausedDownloads(); err != nil || len(jobs) != 0 {
+		t.Fatalf("recovery jobs = %v, err=%v; want none", jobs, err)
+	}
+	if err := DeleteState("legacy/id"); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := GetDownload("legacy/id"); err != nil || saved != nil {
+		t.Fatalf("legacy record after deletion = %v, err=%v", saved, err)
+	}
+}
+
+func TestInsertToMasterList_SerializesRateCaptureWithDefaultWrites(t *testing.T) {
+	dir := t.TempDir()
+	Configure(filepath.Join(dir, "surge.db"))
+	t.Cleanup(CloseDB)
+	const id = "reservation"
+	if err := UpdateDefaultRateLimit(id, 8192); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("update before admission returned %v, want ErrNotFound", err)
+	}
+	if err := InsertToMasterList(context.Background(), types.DownloadRecord{
+		ID: id, Status: "queued", RateLimit: 4096,
+	}, func() (int64, bool) {
+		if masterMu.TryLock() {
+			masterMu.Unlock()
+			t.Error("rate capture must use the same lock as default-rate updates")
+		}
+		return 8192, false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := GetDownload(id); err != nil || saved == nil || saved.RateLimitSet || saved.RateLimit != 8192 {
+		t.Fatalf("saved inherited rate = %+v, %v", saved, err)
 	}
 }
 
@@ -1521,10 +1573,11 @@ func TestCleanupValidatesIDsBeforeDeletingDetails(t *testing.T) {
 	tests := []struct {
 		name    string
 		status  string
+		removed int64
 		cleanup func() (int64, error)
 	}{
-		{"remove completed", "completed", RemoveCompletedDownloads},
-		{"integrity", "queued", func() (int64, error) { count, err := ValidateIntegrity(); return int64(count), err }},
+		{"remove completed", "completed", 2, RemoveCompletedDownloads},
+		{"integrity", "queued", 1, func() (int64, error) { count, err := ValidateIntegrity(); return int64(count), err }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1540,21 +1593,13 @@ func TestCleanupValidatesIDsBeforeDeletingDetails(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			detailPath := mustDetailPath(t, dir, "valid")
-			detail := []byte("detail must survive rejected cleanup")
+			detailPath := filepath.Join(dir, "invalid.gob")
+			detail := []byte("unrelated file must survive cleanup")
 			if err := os.WriteFile(detailPath, detail, 0600); err != nil {
 				t.Fatal(err)
 			}
-			before, err := os.ReadFile(getMasterPath())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if count, err := test.cleanup(); err == nil || count != 0 {
-				t.Fatalf("cleanup = %d, %v; want zero removals and error", count, err)
-			}
-			after, err := os.ReadFile(getMasterPath())
-			if err != nil || !bytes.Equal(before, after) {
-				t.Fatalf("master list changed: %v", err)
+			if count, err := test.cleanup(); err != nil || count != test.removed {
+				t.Fatalf("cleanup = %d, %v; want %d removals", count, err, test.removed)
 			}
 			actual, err := os.ReadFile(detailPath)
 			if err != nil || !bytes.Equal(detail, actual) {

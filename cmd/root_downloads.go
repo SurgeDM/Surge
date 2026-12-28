@@ -530,7 +530,6 @@ func enqueueDownloadRequest(r *http.Request, service service.DownloadService, re
 			Mirrors:            resolved.mirrorsForAdd,
 			Headers:            req.Headers,
 			IsExplicitCategory: req.IsExplicitCategory,
-			SkipApproval:       req.SkipApproval,
 			Workers:            req.Workers,
 			MinChunkSize:       req.MinChunkSize,
 		}

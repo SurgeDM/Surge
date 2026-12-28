@@ -243,14 +243,23 @@ func TestEnqueuePublicationBackpressureDoesNotHoldSchedulerLock(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Error("blocked event publisher retained the scheduler lock")
 	}
-	unblock()
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); mgr.Shutdown() }()
 	select {
 	case err := <-enqueued:
-		if err != nil && !errors.Is(err, context.Canceled) {
+		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("enqueue did not unblock")
+		t.Fatal("shutdown did not unblock enqueue")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+	if saved, err := store.GetDownload("blocked-id"); err != nil || saved == nil || saved.Status != "queued" {
+		t.Fatalf("shutdown lost the committed queued download: %+v, %v", saved, err)
 	}
 	select {
 	case <-read:
