@@ -91,6 +91,9 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
 // Hot path: download is still in pool memory (same session) - extract config directly.
 // Cold path: download was paused in a prior session, only stored in DB.
 func (mgr *LifecycleManager) Resume(id string) error {
+	if err := store.ValidateDownloadID(id); err != nil {
+		return err
+	}
 	if store.IsMoving(id) {
 		return types.ErrMoving
 	}
@@ -202,6 +205,10 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 	// Only the first occurrence of a duplicated ID goes through resume.
 	seen := make(map[string]struct{}, len(ids))
 	for i, id := range ids {
+		if err := store.ValidateDownloadID(id); err != nil {
+			errs[i] = err
+			continue
+		}
 		if store.IsMoving(id) {
 			errs[i] = types.ErrMoving
 			continue

@@ -1548,10 +1548,11 @@ func TestCleanupValidatesIDsBeforeDeletingDetails(t *testing.T) {
 	tests := []struct {
 		name    string
 		status  string
+		removed int64
 		cleanup func() (int64, error)
 	}{
-		{"remove completed", "completed", RemoveCompletedDownloads},
-		{"integrity", "queued", func() (int64, error) { count, err := ValidateIntegrity(); return int64(count), err }},
+		{"remove completed", "completed", 2, RemoveCompletedDownloads},
+		{"integrity", "queued", 1, func() (int64, error) { count, err := ValidateIntegrity(); return int64(count), err }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1567,21 +1568,13 @@ func TestCleanupValidatesIDsBeforeDeletingDetails(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			detailPath := mustDetailPath(t, dir, "valid")
-			detail := []byte("detail must survive rejected cleanup")
+			detailPath := filepath.Join(dir, "invalid.gob")
+			detail := []byte("unrelated file must survive cleanup")
 			if err := os.WriteFile(detailPath, detail, 0600); err != nil {
 				t.Fatal(err)
 			}
-			before, err := os.ReadFile(getMasterPath())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if count, err := test.cleanup(); err == nil || count != 0 {
-				t.Fatalf("cleanup = %d, %v; want zero removals and error", count, err)
-			}
-			after, err := os.ReadFile(getMasterPath())
-			if err != nil || !bytes.Equal(before, after) {
-				t.Fatalf("master list changed: %v", err)
+			if count, err := test.cleanup(); err != nil || count != test.removed {
+				t.Fatalf("cleanup = %d, %v; want %d removals", count, err, test.removed)
 			}
 			actual, err := os.ReadFile(detailPath)
 			if err != nil || !bytes.Equal(detail, actual) {

@@ -157,9 +157,17 @@ func getMasterPath() string {
 	return filepath.Join(baseDir, "master.gob")
 }
 
-func getDetailPath(dir, id string) (string, error) {
+// ValidateDownloadID checks that an ID can be used as a detail filename.
+func ValidateDownloadID(id string) error {
 	if !filepath.IsLocal(id) || strings.ContainsAny(id, "/\\:\x00") || id == "." {
-		return "", fmt.Errorf("invalid download ID %q", id)
+		return fmt.Errorf("invalid download ID %q", id)
+	}
+	return nil
+}
+
+func getDetailPath(dir, id string) (string, error) {
+	if err := ValidateDownloadID(id); err != nil {
+		return "", err
 	}
 	return filepath.Join(dir, "details", id+".gob"), nil
 }
@@ -426,13 +434,11 @@ func DeleteState(id string) error {
 		return types.ErrMoving
 	}
 
-	detailPath, err := getDetailPath(baseDir, id)
-	if err != nil {
-		return err
-	}
-	// Remove detail file, propagating real errors (but not "file not found").
-	if err := utils.RemoveFile(detailPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to remove detail state: %w", err)
+	detailPath, invalidID := getDetailPath(baseDir, id)
+	if invalidID == nil {
+		if err := utils.RemoveFile(detailPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove detail state: %w", err)
+		}
 	}
 
 	// Also remove from the master list so LoadState won't find an orphaned index entry.
@@ -445,6 +451,10 @@ func DeleteState(id string) error {
 		if e.ID != id {
 			out = append(out, e)
 		}
+	}
+	// Legacy IDs can only have an index entry. Never derive a detail path for them.
+	if invalidID != nil && len(out) == len(list.Downloads) {
+		return invalidID
 	}
 	list.Downloads = out
 	return saveMasterListLocked(list)
@@ -613,6 +623,9 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord) error {
 	if entry.ID == "" {
 		entry.ID = uuid.New().String()
 	}
+	if err := ValidateDownloadID(entry.ID); err != nil {
+		return err
+	}
 	if entry.Mirrors == nil {
 		entry.Mirrors = []string{}
 	}
@@ -738,7 +751,7 @@ func LoadPausedDownloads() ([]types.DownloadRecord, error) {
 	}
 	var paused []types.DownloadRecord
 	for _, e := range list.Downloads {
-		if e.Status == "paused" || e.Status == "queued" {
+		if (e.Status == "paused" || e.Status == "queued") && ValidateDownloadID(e.ID) == nil {
 			paused = append(paused, e)
 		}
 	}
@@ -882,22 +895,14 @@ func removeDownloadsByStatus(status string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	detailPaths := make([]string, len(list.Downloads))
-	for i, entry := range list.Downloads {
-		if entry.Status != status || movingDownloads[entry.ID] {
-			continue
-		}
-		detailPaths[i], err = getDetailPath(baseDir, entry.ID)
-		if err != nil {
-			return 0, err
-		}
-	}
 	var count int64
 	out := []types.DownloadRecord{}
-	for i, e := range list.Downloads {
+	for _, e := range list.Downloads {
 		if e.Status == status && !movingDownloads[e.ID] {
 			count++
-			_ = utils.RemoveFile(detailPaths[i])
+			if path, err := getDetailPath(baseDir, e.ID); err == nil {
+				_ = utils.RemoveFile(path)
+			}
 		} else {
 			out = append(out, e)
 		}
@@ -1028,14 +1033,6 @@ func ValidateIntegrity() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	detailPaths := make([]string, len(list.Downloads))
-	for i, entry := range list.Downloads {
-		detailPaths[i], err = getDetailPath(baseDir, entry.ID)
-		if err != nil {
-			return 0, err
-		}
-	}
-
 	finalPaths := make(map[string]struct{})
 	for _, entry := range list.Downloads {
 		if entry.DestPath != "" {
@@ -1046,46 +1043,49 @@ func ValidateIntegrity() (int, error) {
 
 	var out []types.DownloadRecord
 
-	for i, e := range list.Downloads {
-		detailPath := detailPaths[i]
-		if e.DestPath == "" {
+	for _, e := range list.Downloads {
+		if e.DestPath == "" || (e.Status != "paused" && e.Status != "queued") {
+			out = append(out, e)
+			continue
+		}
+		detailPath, err := getDetailPath(baseDir, e.ID)
+		if err != nil {
+			utils.Debug("Integrity: skipping recovery for %v", err)
 			out = append(out, e)
 			continue
 		}
 
-		if e.Status == "paused" || e.Status == "queued" {
-			surgePath := e.DestPath + types.IncompleteSuffix
+		surgePath := e.DestPath + types.IncompleteSuffix
 
-			// Check if .surge file exists
-			_, statErr := os.Stat(surgePath)
-			if os.IsNotExist(statErr) {
-				// File missing - remove orphaned DB entry
-				utils.Debug("Integrity: .surge file missing for %s, removing entry %s", e.DestPath, e.ID)
+		// Check if .surge file exists
+		_, statErr := os.Stat(surgePath)
+		if os.IsNotExist(statErr) {
+			// File missing - remove orphaned DB entry
+			utils.Debug("Integrity: .surge file missing for %s, removing entry %s", e.DestPath, e.ID)
+			_ = utils.RemoveFile(detailPath)
+			removed++
+			continue
+		}
+		if statErr != nil {
+			return removed, fmt.Errorf("failed to stat %s: %w", surgePath, statErr)
+		}
+
+		// If we have a stored hash, verify it
+		var ds DetailState
+		if err := loadGob(detailPath, &ds); err == nil && ds.State != nil && ds.State.FileHash != "" {
+			matches, err := compareAgainstStoredFileHash(surgePath, ds.State.FileHash)
+			if err != nil {
+				return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
+			}
+			if !matches {
+				// File has been tampered with - remove entry and corrupted file
+				utils.Debug("Integrity: hash mismatch for %s (expected %s), removing", surgePath, ds.State.FileHash)
+				if _, isFinalPath := finalPaths[filepath.Clean(surgePath)]; !isFinalPath {
+					_ = utils.RemoveFile(surgePath)
+				}
 				_ = utils.RemoveFile(detailPath)
 				removed++
 				continue
-			}
-			if statErr != nil {
-				return removed, fmt.Errorf("failed to stat %s: %w", surgePath, statErr)
-			}
-
-			// If we have a stored hash, verify it
-			var ds DetailState
-			if err := loadGob(detailPath, &ds); err == nil && ds.State != nil && ds.State.FileHash != "" {
-				matches, err := compareAgainstStoredFileHash(surgePath, ds.State.FileHash)
-				if err != nil {
-					return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
-				}
-				if !matches {
-					// File has been tampered with - remove entry and corrupted file
-					utils.Debug("Integrity: hash mismatch for %s (expected %s), removing", surgePath, ds.State.FileHash)
-					if _, isFinalPath := finalPaths[filepath.Clean(surgePath)]; !isFinalPath {
-						_ = utils.RemoveFile(surgePath)
-					}
-					_ = utils.RemoveFile(detailPath)
-					removed++
-					continue
-				}
 			}
 		}
 

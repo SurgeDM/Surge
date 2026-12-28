@@ -251,6 +251,11 @@ func (mgr *LifecycleManager) EnqueueWithID(ctx context.Context, req *DownloadReq
 	if mgr.pool == nil {
 		return "", "", types.ErrServiceUnavailable
 	}
+	if id := strings.TrimSpace(requestID); id != "" {
+		if err := store.ValidateDownloadID(id); err != nil {
+			return "", "", err
+		}
+	}
 
 	utils.Debug("Lifecycle: EnqueueWithID from host %s (%s)", utils.URLHostForLog(req.URL), requestID)
 	return mgr.enqueueResolved(ctx, req, requestID)
