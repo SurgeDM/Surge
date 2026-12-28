@@ -103,7 +103,12 @@ func TestEnqueue_SerializesExplicitRateWithPersistence(t *testing.T) {
 		enqueued <- err
 		close(enqueued)
 	}()
-	defer func() { releasePersistence(); <-enqueued }()
+	defer func() {
+		releasePersistence()
+		if err := <-enqueued; err != nil {
+			t.Errorf("enqueue during cleanup: %v", err)
+		}
+	}()
 	select {
 	case <-persisting:
 	case <-time.After(3 * time.Second):
@@ -111,7 +116,12 @@ func TestEnqueue_SerializesExplicitRateWithPersistence(t *testing.T) {
 	}
 	updated := make(chan error, 1)
 	go func() { updated <- mgr.SetRateLimit(id, rate); close(updated) }()
-	defer func() { releasePersistence(); <-updated }()
+	defer func() {
+		releasePersistence()
+		if err := <-updated; err != nil {
+			t.Errorf("rate edit during cleanup: %v", err)
+		}
+	}()
 	deadline := time.After(3 * time.Second)
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
