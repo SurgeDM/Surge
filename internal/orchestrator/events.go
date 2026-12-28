@@ -124,12 +124,17 @@ func (mgr *LifecycleManager) handleRemoval(event types.DownloadEvent, publish fu
 	publish(event)
 }
 
+type workingFileIdentity interface {
+	Stat() (os.FileInfo, error)
+	Close() error
+}
+
 type removalCleanup struct {
 	filename string
 	destPath string
 
 	mu   sync.Mutex // protects the handle during retries and shutdown
-	file *os.File
+	file workingFileIdentity
 }
 
 func persistRemoval(event types.DownloadEvent) (*removalCleanup, error) {
@@ -207,7 +212,9 @@ func (cleanup *removalCleanup) close() {
 	cleanup.mu.Lock()
 	defer cleanup.mu.Unlock()
 	if cleanup.file != nil {
-		_ = cleanup.file.Close()
+		if err := cleanup.file.Close(); err != nil {
+			utils.Debug("Lifecycle: failed to release cleanup identity for %s: %v", cleanup.destPath, err)
+		}
 		cleanup.file = nil
 	}
 }

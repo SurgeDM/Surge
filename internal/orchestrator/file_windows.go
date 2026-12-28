@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func openWorkingFile(path string) (*os.File, error) {
+func openWorkingFile(path string) (workingFileIdentity, error) {
 	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return nil, err

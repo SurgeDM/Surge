@@ -446,7 +446,10 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 			if !pending || cleanup == nil || cleanup.file == nil {
 				t.Fatal("failed removal did not retain an open file handle")
 			}
-			handle := cleanup.file
+			handle, ok := cleanup.file.(*os.File)
+			if !ok {
+				t.Skip("platform uses a hard-link identity")
+			}
 			if name == "shutdown" {
 				mgr.Shutdown()
 				if handle.Fd() != ^uintptr(0) {
@@ -457,7 +460,7 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 					t.Fatalf("open cleanup completing after shutdown: %v", err)
 				}
 				defer lateCleanup.close()
-				lateHandle := lateCleanup.file
+				lateHandle := lateCleanup.file.(*os.File)
 				mgr.finishRemoval(id, lateCleanup)
 				if lateHandle.Fd() != ^uintptr(0) {
 					t.Fatal("cleanup completing after shutdown left its file handle open")
@@ -555,5 +558,56 @@ func TestPartialCleanupRechecksIdentityOnEachAttempt(t *testing.T) {
 	}
 	if data, err := os.ReadFile(partial); err != nil || string(data) != "replacement" {
 		t.Fatalf("replacement after retry = %q, %v", data, err)
+	}
+}
+
+func TestCancelRemovesPartialWithoutReadingContents(t *testing.T) {
+	for _, kind := range []string{"unreadable", "symlink", "dangling symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("requires Unix permission bits and symlink creation")
+			}
+			root := setupEventStateDB(t)
+			mgr := NewLifecycleManager(nil, nil, nil)
+			defer mgr.Shutdown()
+
+			path := filepath.Join(root, "file")
+			partial := path + types.IncompleteSuffix
+			target := filepath.Join(root, "target")
+			switch kind {
+			case "unreadable":
+				if err := os.WriteFile(partial, []byte("partial"), 0000); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink", "dangling symlink":
+				if kind == "symlink" {
+					if err := os.WriteFile(target, []byte("keep"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(target, partial); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			const id = "cancel-without-read"
+			if err := store.AddToMasterList(types.DownloadRecord{ID: id, DestPath: path, Status: "paused"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Cancel(id); err != nil {
+				t.Fatalf("cancel %s partial: %v", kind, err)
+			}
+			if _, err := os.Lstat(partial); !os.IsNotExist(err) {
+				t.Fatalf("partial remains after cancel: %v", err)
+			}
+			if saved, err := store.GetDownload(id); err != nil || saved != nil {
+				t.Fatalf("download state after cancel: %+v, %v", saved, err)
+			}
+			if kind == "symlink" {
+				if data, err := os.ReadFile(target); err != nil || string(data) != "keep" {
+					t.Fatalf("symlink target = %q, %v", data, err)
+				}
+			}
+		})
 	}
 }
