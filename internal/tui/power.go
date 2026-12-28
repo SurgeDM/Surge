@@ -8,6 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/power"
+	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 )
 
@@ -21,9 +22,15 @@ func (m RootModel) isAutoShutdownEnabled() bool {
 }
 
 func (m RootModel) hasPendingDownloads() bool {
+	if len(m.pendingRemovals) != 0 {
+		return true
+	}
 	for _, d := range m.downloads {
 		if d == nil {
 			continue
+		}
+		if d.phase == types.PhasePurgeCleanup || d.phase == types.PhaseRemovalCleanup {
+			return true
 		}
 		if !d.moving && !d.processing && d.phase != "finalizing" && (d.done || d.err != nil) {
 			continue

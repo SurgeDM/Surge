@@ -177,7 +177,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Delete download + file from disk (purge)
 	if key.Matches(msg, m.keys.Dashboard.PurgeFile) {
 		if d := m.GetSelectedDownload(); d != nil {
-			if !d.done || d.err != nil {
+			if d.phase != types.PhasePurgeCleanup && (!d.done || d.err != nil) {
 				m.addStyledLogEntry(logError, "\u2717 Purge is only for successfully completed downloads")
 				return m, nil
 			}

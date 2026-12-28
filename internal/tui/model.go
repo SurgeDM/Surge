@@ -153,6 +153,7 @@ type RootModel struct {
 	hideMirrors       bool
 	purgeTargetID     string
 	removeTargetID    string
+	pendingRemovals   map[string]bool
 	// Service Interface
 	// Core
 	Service      downloadservice.DownloadService

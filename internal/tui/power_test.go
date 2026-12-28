@@ -164,6 +164,11 @@ func TestAutoShutdown_DeleteLastPendingDownloadReconciles(t *testing.T) {
 
 	updated, cmd := m2.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	m2 = updated.(RootModel)
+	if len(m2.downloads) != 1 || m2.autoShutdownTriggered || cmd == nil {
+		t.Fatal("shutdown advanced before delete settled")
+	}
+	updated, cmd = m2.Update(cmd())
+	m2 = updated.(RootModel)
 	if len(m2.downloads) != 0 {
 		t.Fatalf("expected delete to remove download, got %d", len(m2.downloads))
 	}
