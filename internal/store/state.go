@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
@@ -506,6 +507,10 @@ func sanitizeMasterDownload(download *types.DownloadRecord) {
 }
 
 func saveMasterListLocked(list *types.MasterList) error {
+	return saveMasterListContextLocked(context.Background(), list)
+}
+
+func saveMasterListContextLocked(ctx context.Context, list *types.MasterList) error {
 	if baseDir == "" {
 		return fmt.Errorf("state backend not configured")
 	}
@@ -521,7 +526,7 @@ func saveMasterListLocked(list *types.MasterList) error {
 		Version:   2,
 		Downloads: downloads,
 	}
-	return atomicWrite(getMasterPath(), ms)
+	return atomicWriteContext(ctx, getMasterPath(), ms)
 }
 
 func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
@@ -597,9 +602,13 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 }
 
 // InsertToMasterList saves a new download and its optional header snapshot.
-func InsertToMasterList(entry types.DownloadRecord) error {
+// Publishing the master file commits the insert.
+func InsertToMasterList(ctx context.Context, entry types.DownloadRecord) error {
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if entry.ID == "" {
 		entry.ID = uuid.New().String()
@@ -630,13 +639,13 @@ func InsertToMasterList(entry types.DownloadRecord) error {
 		detail := toPersistedDetail(&entry)
 		detail.CreatedAt = time.Now().Unix()
 		detail.PausedAt = detail.CreatedAt
-		if err := atomicWrite(detailPath, DetailState{Version: 2, State: detail}); err != nil {
+		if err := atomicWriteContext(ctx, detailPath, DetailState{Version: 2, State: detail}); err != nil {
 			return fmt.Errorf("persist queued download headers: %w", err)
 		}
 	}
 
 	list.Downloads = append(list.Downloads, entry)
-	if err := saveMasterListLocked(list); err != nil {
+	if err := saveMasterListContextLocked(ctx, list); err != nil {
 		if detailPath != "" {
 			if removeErr := os.Remove(detailPath); removeErr != nil {
 				return errors.Join(err, fmt.Errorf("remove uncommitted download detail: %w", removeErr))

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"encoding/gob"
 	"fmt"
 	"os"
@@ -82,6 +83,13 @@ func CloseDB() {
 }
 
 func atomicWrite(targetPath string, data interface{}) error {
+	return atomicWriteContext(context.Background(), targetPath, data)
+}
+
+func atomicWriteContext(ctx context.Context, targetPath string, data interface{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir := filepath.Dir(targetPath)
 	f, err := os.CreateTemp(dir, ".tmp-*.gob")
 	if err != nil {
@@ -99,6 +107,10 @@ func atomicWrite(targetPath string, data interface{}) error {
 		return err
 	}
 	if err := f.Close(); err != nil {
+		return err
+	}
+	// Honor cancellation up to the rename. Once it succeeds, the write is committed.
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return os.Rename(tmpName, targetPath)

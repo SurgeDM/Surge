@@ -41,6 +41,8 @@ type LifecycleManager struct {
 	// probeSem caps the number of simultaneous server probes so adding a
 	// large batch of downloads does not flood the network with HEAD requests.
 	probeSem        chan struct{}
+	shutdownCtx     context.Context
+	cancelAdmission context.CancelFunc
 	shutdownOnce    sync.Once
 	categoryMoves   atomic.Int64
 	inflightMu      sync.Mutex
@@ -126,13 +128,16 @@ func NewLifecycleManager(pool *scheduler.Scheduler, eventBus *EventBus, settings
 		aggregator = NewProgressAggregator(pool, eventBus, settings)
 	}
 
+	shutdownCtx, cancelAdmission := context.WithCancel(context.Background())
 	mgr := &LifecycleManager{
-		pool:         pool,
-		eventBus:     eventBus,
-		aggregator:   aggregator,
-		isNameActive: activeCheck,
-		probeSem:     sem,
-		inflight:     make(map[string]*inflightEnqueue),
+		pool:            pool,
+		eventBus:        eventBus,
+		aggregator:      aggregator,
+		isNameActive:    activeCheck,
+		probeSem:        sem,
+		inflight:        make(map[string]*inflightEnqueue),
+		shutdownCtx:     shutdownCtx,
+		cancelAdmission: cancelAdmission,
 	}
 	mgr.publishSettingsLocked(settings)
 	return mgr
@@ -150,6 +155,7 @@ func (mgr *LifecycleManager) GetEventBus() *EventBus {
 
 func (mgr *LifecycleManager) Shutdown() {
 	mgr.shutdownOnce.Do(func() {
+		mgr.cancelAdmission()
 		if mgr.eventBus != nil {
 			// Unblock publishers before waiting for scheduler reservations. Worker
 			// events can still reach ingress until the scheduler has stopped.
@@ -350,6 +356,14 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 	req.Artifact = req.Artifact.Normalized()
 	settings := mgr.GetSettings()
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(mgr.shutdownCtx, cancel)
+	defer stop()
+	if err := mgr.shutdownCtx.Err(); err != nil {
+		return "", "", err
+	}
+
 	if req.EnqueueTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, req.EnqueueTimeout)
@@ -442,6 +456,9 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return "", "", fmt.Errorf("enqueue aborted: %w", err)
+		}
 		// Reserve the working path before dispatch so a concurrent enqueue has to
 		// pick a different name instead of truncating this in-flight download.
 		if err := reserveWorkingFile(finalPath, finalFilename); err != nil {
@@ -480,12 +497,12 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		unlock := mgr.lockDownload(cfg.ID)
 		defer unlock()
 
-		var persisted bool
+		var committed bool
 		accepted, err := mgr.pool.AddWithBeforeStart(*cfg, func() error {
 			if mgr.beforeQueuedPersist != nil {
 				mgr.beforeQueuedPersist()
 			}
-			if err := store.InsertToMasterList(types.DownloadRecord{Artifact: cfg.Artifact,
+			if err := store.InsertToMasterList(ctx, types.DownloadRecord{Artifact: cfg.Artifact,
 				ID:           queuedEvent.DownloadID,
 				URL:          queuedEvent.URL,
 				URLHash:      store.URLHash(queuedEvent.URL),
@@ -503,7 +520,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 				utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
 				return fmt.Errorf("persist queued download: %w", err)
 			}
-			persisted = true
+			committed = true
 			if mgr.eventBus != nil {
 				if mgr.beforeQueuedPublish != nil {
 					mgr.beforeQueuedPublish()
@@ -512,7 +529,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			}
 			return nil
 		})
-		if persisted {
+		if committed {
 			// An unpublished job remains queued on disk for the next session.
 			if accepted && mgr.eventBus != nil && probeResult.Warning != "" {
 				_ = mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning})
@@ -522,6 +539,9 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		_ = os.Remove(surgePath)
 		if err != nil {
 			return "", "", err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", "", fmt.Errorf("enqueue aborted: %w", err)
 		}
 		return "", "", types.ErrIDExists
 	}
