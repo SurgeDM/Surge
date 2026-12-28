@@ -466,8 +466,8 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			Mirrors:      append([]string(nil), req.Mirrors...),
 			RateLimit:    cfg.RateLimit,
 			RateLimitSet: cfg.RateLimitSet,
-			Workers:      req.Workers,
-			MinChunkSize: req.MinChunkSize,
+			Workers:      cfg.Workers,
+			MinChunkSize: cfg.MinChunkSize,
 		}
 		// A removal of this download must follow its queued publication. This
 		// lock is per ID: event backpressure never holds the scheduler lock or
@@ -569,15 +569,14 @@ func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID
 	state.SetDestPath(filepath.Join(finalPath, finalFilename))
 
 	runtime := settings.ToRuntimeConfig()
-	if req.Workers > 0 {
-		maxConns := runtime.GetMaxConnectionsPerDownload()
-		if req.Workers > maxConns {
-			req.Workers = maxConns
-		}
-		runtime.Workers = req.Workers
+	workers := max(0, req.Workers)
+	if workers > 0 {
+		workers = min(workers, runtime.GetMaxConnectionsPerDownload())
+		runtime.Workers = workers
 	}
-	if req.MinChunkSize > 0 {
-		runtime.MinChunkSize = req.MinChunkSize
+	minChunkSize := max(0, req.MinChunkSize)
+	if minChunkSize > 0 {
+		runtime.MinChunkSize = minChunkSize
 	}
 
 	var rateLimit int64
@@ -603,6 +602,8 @@ func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID
 		SupportsRange:      probeResult.SupportsRange,
 		RateLimit:          rateLimit,
 		RateLimitSet:       rateLimitSet,
+		Workers:            workers,
+		MinChunkSize:       minChunkSize,
 	}
 
 	if mgr.eventBus != nil {
