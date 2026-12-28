@@ -90,3 +90,51 @@ func TestEnqueue_RejectsWhenQueuedRecordCannotBeSaved(t *testing.T) {
 	}
 
 }
+
+func TestEnqueue_RejectsIDAlreadyInStore(t *testing.T) {
+	testutil.SetupStateDB(t)
+	destdir := t.TempDir()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		_, _ = w.Write([]byte("x"))
+	}))
+	t.Cleanup(server.Close)
+
+	id := "saved-id"
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, nil)
+	t.Cleanup(mgr.Shutdown)
+
+	savedrecord := types.DownloadRecord{
+		ID:       id,
+		Filename: "old.bin",
+		DestPath: filepath.Join(destdir, "old.bin"),
+		Status:   "paused",
+	}
+	testutil.SeedMasterList(t, savedrecord)
+
+	_, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL:      server.URL,
+		Path:     destdir,
+		Filename: "new.bin",
+	}, id)
+
+	if !errors.Is(err, types.ErrIDExists) {
+		t.Errorf("EnqueueWithID error = %v, want ErrIDExists", err)
+	}
+
+	saved, err := store.GetDownload(id)
+	if err != nil {
+		t.Fatalf("GetDownload(%q): %v", id, err)
+	}
+	if saved == nil {
+		t.Fatalf("GetDownload(%q): saved record is missing", id)
+	}
+	if saved.Filename != "old.bin" || saved.Status != "paused" {
+		t.Errorf("saved record is %q with status %q, want %q with status %q",
+			saved.Filename, saved.Status, "old.bin", "paused")
+	}
+
+}
