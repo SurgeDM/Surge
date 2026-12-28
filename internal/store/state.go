@@ -421,15 +421,7 @@ func DeleteState(id string) error {
 	if movingDownloads[id] {
 		return types.ErrMoving
 	}
-
-	detailPath, invalidID := getDetailPath(baseDir, id)
-	if invalidID == nil {
-		if err := utils.RemoveFile(detailPath); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to remove detail state: %w", err)
-		}
-	}
-
-	// Also remove from the master list so LoadState won't find an orphaned index entry.
+	invalidID := ValidateDownloadID(id)
 	list, err := loadMasterListUnlocked()
 	if err != nil {
 		return err
@@ -448,7 +440,39 @@ func DeleteState(id string) error {
 	if err := saveMasterListLocked(list); err != nil {
 		return err
 	}
-	delete(hookStates, id)
+	return cleanupRemovedDownloads([]downloadRemoval{{id: id}})
+}
+
+// RemovalCleanupError reports a committed removal with files left to clean up.
+type RemovalCleanupError struct{ err error }
+
+func (e *RemovalCleanupError) Error() string { return e.err.Error() }
+func (e *RemovalCleanupError) Unwrap() error { return e.err }
+
+type downloadRemoval struct {
+	id      string
+	partial string
+}
+
+// Called with masterMu held after committing the new master list.
+func cleanupRemovedDownloads(removals []downloadRemoval) error {
+	var errs []error
+	for _, removal := range removals {
+		delete(hookStates, removal.id)
+		if path, err := getDetailPath(baseDir, removal.id); err == nil {
+			if err := utils.RemoveFile(path); err != nil {
+				errs = append(errs, fmt.Errorf("remove detail for %s: %w", removal.id, err))
+			}
+		}
+		if removal.partial != "" {
+			if err := utils.RemoveFile(removal.partial); err != nil {
+				errs = append(errs, fmt.Errorf("remove invalid partial for %s: %w", removal.id, err))
+			}
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return &RemovalCleanupError{err}
+	}
 	return nil
 }
 
@@ -638,13 +662,15 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 	}
 	entry.RateLimit, entry.RateLimitSet = readRate()
 
-	var detailPath string
+	if baseDir == "" {
+		return fmt.Errorf("state backend not configured")
+	}
+	detailPath, err := getDetailPath(baseDir, entry.ID)
+	if err != nil {
+		return err
+	}
 	if len(entry.Headers) > 0 {
 		if err := ensureDirsLocked(); err != nil {
-			return err
-		}
-		detailPath, err = getDetailPath(baseDir, entry.ID)
-		if err != nil {
 			return err
 		}
 		detail := toPersistedDetail(&entry)
@@ -653,11 +679,14 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 		if err := atomicWriteContext(ctx, detailPath, DetailState{Version: 2, State: detail}); err != nil {
 			return fmt.Errorf("persist queued download headers: %w", err)
 		}
+	} else if err := utils.RemoveFile(detailPath); err != nil {
+		// A prior removal may have committed without deleting the old checkpoint.
+		return fmt.Errorf("remove stale checkpoint before reusing download ID: %w", err)
 	}
 
 	list.Downloads = append(list.Downloads, entry)
 	if err := saveMasterListContextLocked(ctx, list); err != nil {
-		if detailPath != "" {
+		if len(entry.Headers) > 0 {
 			if removeErr := os.Remove(detailPath); removeErr != nil {
 				return errors.Join(err, fmt.Errorf("remove uncommitted download detail: %w", removeErr))
 			}
@@ -898,32 +927,27 @@ func removeDownloadsByStatus(statuses ...string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	var count int64
-	var removedIDs []string
+	var removals []downloadRemoval
 	out := []types.DownloadRecord{}
 	for _, e := range list.Downloads {
 		if slices.Contains(statuses, e.Status) && !movingDownloads[e.ID] {
-			count++
-			removedIDs = append(removedIDs, e.ID)
-			if path, err := getDetailPath(baseDir, e.ID); err == nil {
-				_ = utils.RemoveFile(path)
-			}
+			removals = append(removals, downloadRemoval{id: e.ID})
 		} else {
 			out = append(out, e)
 		}
 	}
 	list.Downloads = out
 	if err := saveMasterListLocked(list); err != nil {
-		return count, err
+		return 0, err
 	}
-	for _, id := range removedIDs {
-		if slices.Contains(statuses, "error") {
-			clearedFailures[id] = true
+	if slices.Contains(statuses, "error") {
+		for _, removal := range removals {
+			clearedFailures[removal.id] = true
 		}
-		delete(hookStates, id)
 	}
-	return count, nil
+	return int64(len(removals)), cleanupRemovedDownloads(removals)
 }
+
 func computeFileHash(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -1052,7 +1076,7 @@ func ValidateIntegrity() (int, error) {
 			finalPaths[filepath.Clean(entry.DestPath)] = struct{}{}
 		}
 	}
-	removed := 0
+	var removals []downloadRemoval
 
 	var out []types.DownloadRecord
 
@@ -1075,12 +1099,11 @@ func ValidateIntegrity() (int, error) {
 		if os.IsNotExist(statErr) {
 			// File missing - remove orphaned DB entry
 			utils.Debug("Integrity: .surge file missing for %s, removing entry %s", e.DestPath, e.ID)
-			_ = utils.RemoveFile(detailPath)
-			removed++
+			removals = append(removals, downloadRemoval{id: e.ID})
 			continue
 		}
 		if statErr != nil {
-			return removed, fmt.Errorf("failed to stat %s: %w", surgePath, statErr)
+			return 0, fmt.Errorf("failed to stat %s: %w", surgePath, statErr)
 		}
 
 		// If we have a stored hash, verify it
@@ -1088,16 +1111,16 @@ func ValidateIntegrity() (int, error) {
 		if err := loadGob(detailPath, &ds); err == nil && ds.State != nil && ds.State.FileHash != "" {
 			matches, err := compareAgainstStoredFileHash(surgePath, ds.State.FileHash)
 			if err != nil {
-				return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
+				return 0, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
 			}
 			if !matches {
 				// File has been tampered with - remove entry and corrupted file
 				utils.Debug("Integrity: hash mismatch for %s (expected %s), removing", surgePath, ds.State.FileHash)
+				removal := downloadRemoval{id: e.ID}
 				if _, isFinalPath := finalPaths[filepath.Clean(surgePath)]; !isFinalPath {
-					_ = utils.RemoveFile(surgePath)
+					removal.partial = surgePath
 				}
-				_ = utils.RemoveFile(detailPath)
-				removed++
+				removals = append(removals, removal)
 				continue
 			}
 		}
@@ -1105,14 +1128,14 @@ func ValidateIntegrity() (int, error) {
 		out = append(out, e)
 	}
 
-	list.Downloads = out
-	if removed > 0 {
-		if err := saveMasterListLocked(list); err != nil {
-			return removed, err
-		}
+	if len(removals) == 0 {
+		return 0, nil
 	}
-
-	return removed, nil
+	list.Downloads = out
+	if err := saveMasterListLocked(list); err != nil {
+		return 0, err
+	}
+	return len(removals), cleanupRemovedDownloads(removals)
 }
 
 // SetCategory persists an explicit assignment independently of engine snapshots.
