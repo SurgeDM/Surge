@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -1217,6 +1218,30 @@ func TestValidateIntegrity_SkipsLegacyInvalidID(t *testing.T) {
 	}
 	if saved, err := GetDownload("legacy/id"); err != nil || saved != nil {
 		t.Fatalf("legacy record after deletion = %v, err=%v", saved, err)
+	}
+}
+
+func TestInsertToMasterList_SerializesRateCaptureWithDefaultWrites(t *testing.T) {
+	dir := t.TempDir()
+	Configure(filepath.Join(dir, "surge.db"))
+	t.Cleanup(CloseDB)
+	const id = "reservation"
+	if err := UpdateDefaultRateLimit(id, 8192); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("update before admission returned %v, want ErrNotFound", err)
+	}
+	if err := InsertToMasterList(context.Background(), types.DownloadRecord{
+		ID: id, Status: "queued", RateLimit: 4096,
+	}, func() (int64, bool) {
+		if masterMu.TryLock() {
+			masterMu.Unlock()
+			t.Error("rate capture must use the same lock as default-rate updates")
+		}
+		return 8192, false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := GetDownload(id); err != nil || saved == nil || saved.RateLimitSet || saved.RateLimit != 8192 {
+		t.Fatalf("saved inherited rate = %+v, %v", saved, err)
 	}
 }
 

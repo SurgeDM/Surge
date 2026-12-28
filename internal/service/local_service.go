@@ -397,70 +397,17 @@ func (s *LocalDownloadService) ClearFailed() (int64, error) {
 }
 
 func (s *LocalDownloadService) SetRateLimit(id string, rate int64) error {
-	finish, changeErr := store.BeginDownloadChange(id)
-	if changeErr != nil {
-		return changeErr
-	}
-	defer finish()
-	if rate < 0 {
-		return fmt.Errorf("rate limit must be non-negative")
-	}
-	if s.lifecycle == nil || s.lifecycle.GetScheduler() == nil {
+	if s.lifecycle == nil {
 		return types.ErrPoolNotInit
 	}
-
-	entry, err := store.GetDownload(id)
-	if err != nil && !errors.Is(err, types.ErrNotFound) {
-		return err
-	}
-
-	poolStatus := s.lifecycle.GetScheduler().GetStatus(id)
-	if poolStatus == nil && (entry == nil || entry.Status == "completed") {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-
-	err = store.UpdateRateLimit(id, rate)
-	if err != nil && !errors.Is(err, types.ErrNotFound) {
-		return err
-	}
-
-	foundInPool := s.lifecycle.GetScheduler().SetDownloadRateLimit(id, rate)
-	if err != nil && !foundInPool {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-	return nil
+	return s.lifecycle.SetRateLimit(id, rate)
 }
 
 func (s *LocalDownloadService) ClearRateLimit(id string) error {
-	finish, changeErr := store.BeginDownloadChange(id)
-	if changeErr != nil {
-		return changeErr
-	}
-	defer finish()
-	if s.lifecycle == nil || s.lifecycle.GetScheduler() == nil {
+	if s.lifecycle == nil {
 		return types.ErrPoolNotInit
 	}
-
-	entry, err := store.GetDownload(id)
-	if err != nil && !errors.Is(err, types.ErrNotFound) {
-		return err
-	}
-
-	poolStatus := s.lifecycle.GetScheduler().GetStatus(id)
-	if poolStatus == nil && (entry == nil || entry.Status == "completed") {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-
-	err = store.ClearRateLimit(id)
-	if err != nil && !errors.Is(err, types.ErrNotFound) {
-		return err
-	}
-
-	foundInPool := s.lifecycle.GetScheduler().ClearDownloadRateLimit(id)
-	if err != nil && !foundInPool {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-	return nil
+	return s.lifecycle.ClearRateLimit(id)
 }
 
 func (s *LocalDownloadService) SetGlobalRateLimit(rate int64) error {

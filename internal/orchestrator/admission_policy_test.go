@@ -3,7 +3,9 @@ package orchestrator
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/SurgeDM/Surge/internal/store"
 )
@@ -86,5 +88,56 @@ func TestEnqueue_UsesOneSettingsSnapshot(t *testing.T) {
 	}
 	if got := mgr.aggregator.getSpeedEmaAlpha(); got != 0.8 {
 		t.Errorf("aggregator smoothing = %v, want 0.8 after reload", got)
+	}
+}
+
+func TestEnqueue_SerializesExplicitRateWithPersistence(t *testing.T) {
+	mgr, server, dir := setupPrecheckTest(t, 0)
+	const id, rate = "queued-rate-edit", 8192
+	persisting, release := make(chan struct{}), make(chan struct{})
+	releasePersistence := sync.OnceFunc(func() { close(release) })
+	mgr.beforeQueuedPersist = func() { close(persisting); <-release }
+	enqueued := make(chan error, 1)
+	go func() {
+		_, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{URL: server.URL, Path: dir}, id)
+		enqueued <- err
+		close(enqueued)
+	}()
+	defer func() { releasePersistence(); <-enqueued }()
+	select {
+	case <-persisting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("enqueue did not reach persistence")
+	}
+	updated := make(chan error, 1)
+	go func() { updated <- mgr.SetRateLimit(id, rate); close(updated) }()
+	defer func() { releasePersistence(); <-updated }()
+	deadline := time.After(3 * time.Second)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		mgr.downloadLocksMu.Lock()
+		waiting := mgr.downloadLocks[id].users == 2
+		mgr.downloadLocksMu.Unlock()
+		if waiting {
+			break
+		}
+		select {
+		case err := <-updated:
+			t.Fatalf("rate edit finished before admission: %v", err)
+		case <-deadline:
+			t.Fatal("rate edit never waited for admission")
+		case <-ticker.C:
+		}
+	}
+	releasePersistence()
+	if err := <-enqueued; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-updated; err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := store.GetDownload(id); err != nil || saved == nil || !saved.RateLimitSet || saved.RateLimit != rate {
+		t.Fatalf("explicit rate did not survive admission: %+v, %v", saved, err)
 	}
 }

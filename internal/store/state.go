@@ -612,8 +612,9 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 }
 
 // InsertToMasterList saves a new download and its optional header snapshot.
-// Publishing the master file commits the insert.
-func InsertToMasterList(ctx context.Context, entry types.DownloadRecord) error {
+// readRate must only read the reservation's rate. Capture it under the same
+// lock as default-rate writes so a reload can update the record after insertion.
+func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRate func() (int64, bool)) error {
 	masterMu.Lock()
 	defer masterMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -639,6 +640,7 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord) error {
 			return types.ErrIDExists
 		}
 	}
+	entry.RateLimit, entry.RateLimitSet = readRate()
 
 	var detailPath string
 	if len(entry.Headers) > 0 {

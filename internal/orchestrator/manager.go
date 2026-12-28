@@ -496,7 +496,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			if mgr.beforeQueuedPersist != nil {
 				mgr.beforeQueuedPersist()
 			}
-			queuedEvent.RateLimit, queuedEvent.RateLimitSet = progress.CfgProgress(cfg).GetRateLimit()
+			state := progress.CfgProgress(cfg)
 			if err := store.InsertToMasterList(ctx, types.DownloadRecord{Artifact: cfg.Artifact,
 				ID:           queuedEvent.DownloadID,
 				URL:          queuedEvent.URL,
@@ -506,12 +506,10 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 				Mirrors:      queuedEvent.Mirrors,
 				Status:       "queued",
 				TotalSize:    cfg.TotalSize,
-				RateLimit:    queuedEvent.RateLimit,
-				RateLimitSet: queuedEvent.RateLimitSet,
 				Workers:      queuedEvent.Workers,
 				MinChunkSize: queuedEvent.MinChunkSize,
 				Headers:      cfg.Headers,
-			}); err != nil {
+			}, state.GetRateLimit); err != nil {
 				utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
 				return fmt.Errorf("persist queued download: %w", err)
 			}
@@ -520,7 +518,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 				if mgr.beforeQueuedPublish != nil {
 					mgr.beforeQueuedPublish()
 				}
-				queuedEvent.RateLimit, queuedEvent.RateLimitSet = progress.CfgProgress(cfg).GetRateLimit()
+				queuedEvent.RateLimit, queuedEvent.RateLimitSet = state.GetRateLimit()
 				return mgr.eventBus.Publish(queuedEvent)
 			}
 			return nil
