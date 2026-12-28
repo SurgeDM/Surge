@@ -59,19 +59,85 @@ func (mgr *LifecycleManager) Pause(id string) error {
 	return types.ErrNotFound
 }
 
+type removalAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+type removalState struct {
+	attempt *removalAttempt
+	cleanup *removalCleanup
+	err     error
+}
+
+func (state removalState) failureStatus(id string) (types.DownloadStatus, bool) {
+	if state.cleanup == nil || state.err == nil {
+		return types.DownloadStatus{}, false
+	}
+	return types.DownloadStatus{
+		ID: id, Filename: state.cleanup.filename, DestPath: state.cleanup.destPath,
+		Status: "error", Phase: "removal_cleanup", Error: state.err.Error(),
+	}, true
+}
+
+// RemovalFailure describes an unfinished file cleanup after state was deleted.
+func (mgr *LifecycleManager) RemovalFailure(id string) (types.DownloadStatus, bool) {
+	state, _ := mgr.pendingRemoval(id)
+	return state.failureStatus(id)
+}
+
+// RemovalFailures returns the cleanup failures that can still be retried.
+func (mgr *LifecycleManager) RemovalFailures() map[string]types.DownloadStatus {
+	mgr.downloadLocksMu.Lock()
+	defer mgr.downloadLocksMu.Unlock()
+	if len(mgr.removals) == 0 {
+		return nil
+	}
+	failures := make(map[string]types.DownloadStatus)
+	for id, state := range mgr.removals {
+		if status, ok := state.failureStatus(id); ok {
+			failures[id] = status
+		}
+	}
+	return failures
+}
+
 // Cancel stops the transfer and requests removal of its persisted state.
 func (mgr *LifecycleManager) Cancel(id string) error {
+	_, err := mgr.requestRemoval(id)
+	return err
+}
+
+// CancelAndWait reports the result of removal after the lifecycle worker applies it.
+func (mgr *LifecycleManager) CancelAndWait(id string) error {
+	attempt, err := mgr.requestRemoval(id)
+	if err != nil || attempt == nil {
+		return err
+	}
+	select {
+	case <-attempt.done:
+		return attempt.err
+	case <-mgr.eventBus.ctx.Done():
+		return mgr.eventBus.ctx.Err()
+	case <-mgr.shutdownCtx.Done():
+		return mgr.shutdownCtx.Err()
+	}
+}
+
+func (mgr *LifecycleManager) requestRemoval(id string) (*removalAttempt, error) {
 	unlock := mgr.lockDownload(id)
 	defer unlock()
 	if err := mgr.shutdownCtx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	if cleanup, pending := mgr.pendingRemoval(id); pending {
-		if cleanup == nil {
-			return nil
+	if pending, ok := mgr.pendingRemoval(id); ok {
+		if pending.attempt != nil {
+			return pending.attempt, nil
 		}
+		cleanup := pending.cleanup
 		if err := cleanup.remove(retryFileRemoval); err != nil {
-			return err
+			mgr.finishRemoval(id, cleanup, err)
+			return nil, err
 		}
 		cleanup.close()
 		if mgr.eventBus != nil {
@@ -79,11 +145,11 @@ func (mgr *LifecycleManager) Cancel(id string) error {
 				Type: types.EventRemoved, DownloadID: id, Filename: cleanup.filename, DestPath: cleanup.destPath,
 			})
 		}
-		mgr.finishRemoval(id, nil)
-		return nil
+		mgr.finishRemoval(id, nil, nil)
+		return nil, nil
 	}
 	if store.IsMoving(id) {
-		return types.ErrMoving
+		return nil, types.ErrMoving
 	}
 
 	var result types.CancelResult
@@ -92,10 +158,10 @@ func (mgr *LifecycleManager) Cancel(id string) error {
 	}
 	entry, err := store.GetDownload(id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !result.Found && entry == nil {
-		return nil
+		return nil, nil
 	}
 	if entry != nil {
 		result.Filename = cmp.Or(result.Filename, entry.Filename)
@@ -111,18 +177,19 @@ func (mgr *LifecycleManager) Cancel(id string) error {
 	}
 	if mgr.eventBus == nil {
 		cleanup, err := persistRemoval(event)
-		mgr.finishRemoval(id, cleanup)
-		return err
+		mgr.finishRemoval(id, cleanup, err)
+		return nil, err
 	}
 
+	attempt := &removalAttempt{done: make(chan struct{})}
 	mgr.downloadLocksMu.Lock()
-	mgr.removals[id] = nil
+	mgr.removals[id] = removalState{attempt: attempt}
 	mgr.downloadLocksMu.Unlock()
 	if err := mgr.eventBus.Publish(event); err != nil {
-		mgr.finishRemoval(id, nil)
-		return fmt.Errorf("queue download removal: %w", err)
+		mgr.finishRemoval(id, nil, err)
+		return nil, fmt.Errorf("queue download removal: %w", err)
 	}
-	return nil
+	return attempt, nil
 }
 
 func (mgr *LifecycleManager) isRemoving(id string) bool {
@@ -130,23 +197,27 @@ func (mgr *LifecycleManager) isRemoving(id string) bool {
 	return pending
 }
 
-func (mgr *LifecycleManager) pendingRemoval(id string) (*removalCleanup, bool) {
+func (mgr *LifecycleManager) pendingRemoval(id string) (removalState, bool) {
 	mgr.downloadLocksMu.Lock()
 	defer mgr.downloadLocksMu.Unlock()
-	cleanup, pending := mgr.removals[id]
-	return cleanup, pending
+	state, pending := mgr.removals[id]
+	return state, pending
 }
 
-func (mgr *LifecycleManager) finishRemoval(id string, cleanup *removalCleanup) {
-	// The persistence worker can settle a removal without waiting on a command
-	// that holds the per-ID lock while publishing to the bus.
+func (mgr *LifecycleManager) finishRemoval(id string, cleanup *removalCleanup, err error) {
+	// The worker settles the request without acquiring a command's per-ID lock.
 	mgr.downloadLocksMu.Lock()
+	attempt := mgr.removals[id].attempt
 	mgr.removalVersion.Add(1)
 	retain := cleanup != nil && mgr.shutdownCtx.Err() == nil
 	if retain {
-		mgr.removals[id] = cleanup
+		mgr.removals[id] = removalState{cleanup: cleanup, err: err}
 	} else {
 		delete(mgr.removals, id)
+	}
+	if attempt != nil {
+		attempt.err = err
+		close(attempt.done)
 	}
 	mgr.downloadLocksMu.Unlock()
 	if cleanup != nil && !retain {

@@ -111,16 +111,16 @@ func (mgr *LifecycleManager) handleRemoval(event types.DownloadEvent, publish fu
 	cleanup, err := persistRemoval(event)
 	if err != nil {
 		// An observer can retry as soon as it receives the failure.
-		mgr.finishRemoval(event.DownloadID, cleanup)
+		mgr.finishRemoval(event.DownloadID, cleanup, err)
 		utils.Debug("Lifecycle: Failed to remove download %s: %v", event.DownloadID, err)
 		publish(types.DownloadEvent{
 			Type: types.EventSystem, DownloadID: event.DownloadID,
-			Message: err.Error(), ResyncRequired: true,
+			Message: err.Error(), Err: err, ResyncRequired: true,
 		})
 		return
 	}
 	// Publish the old job's removal before allowing its ID to be reused.
-	defer mgr.finishRemoval(event.DownloadID, nil)
+	defer mgr.finishRemoval(event.DownloadID, nil, nil)
 	publish(event)
 }
 

@@ -442,7 +442,8 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 			if saved, err := store.GetDownload(id); err != nil || saved != nil {
 				t.Fatalf("metadata survived the cleanup failure: %+v, %v", saved, err)
 			}
-			cleanup, pending := mgr.pendingRemoval(id)
+			state, pending := mgr.pendingRemoval(id)
+			cleanup := state.cleanup
 			if !pending || cleanup == nil || cleanup.file == nil {
 				t.Fatal("failed removal did not retain an open file handle")
 			}
@@ -461,7 +462,7 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 				}
 				defer lateCleanup.close()
 				lateHandle := lateCleanup.file.(*os.File)
-				mgr.finishRemoval(id, lateCleanup)
+				mgr.finishRemoval(id, lateCleanup, os.ErrPermission)
 				if lateHandle.Fd() != ^uintptr(0) {
 					t.Fatal("cleanup completing after shutdown left its file handle open")
 				}
@@ -609,5 +610,39 @@ func TestCancelRemovesPartialWithoutReadingContents(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCancelAndWaitUnblocksWhenEventBusCloses(t *testing.T) {
+	setupEventStateDB(t)
+	bus := NewEventBus()
+	mgr := NewLifecycleManager(nil, bus, nil)
+	defer mgr.Shutdown()
+	core, stopCore := bus.SubscribeLifecycle()
+	defer stopCore()
+	const id = "interrupted-removal"
+	if err := store.AddToMasterList(types.DownloadRecord{ID: id, Status: "paused"}); err != nil {
+		t.Fatal(err)
+	}
+
+	result := make(chan error, 1)
+	go func() { result <- mgr.CancelAndWait(id) }()
+	select {
+	case event := <-core:
+		if event.Type != types.EventRemoved || event.DownloadID != id {
+			t.Fatalf("unexpected queued removal: %+v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("removal request was not published")
+	}
+	// No worker can settle the request after the bus closes.
+	bus.Shutdown()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("interrupted removal returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiting caller was left blocked")
 	}
 }

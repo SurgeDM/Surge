@@ -34,7 +34,7 @@ type LifecycleManager struct {
 	inflight        map[string]*inflightEnqueue
 	downloadLocksMu sync.Mutex
 	downloadLocks   map[string]*downloadLock
-	removals        map[string]*removalCleanup // nil while in progress, cleanup target after a file removal failure
+	removals        map[string]removalState
 	removalVersion  atomic.Uint64
 	// Test hooks make concurrent enqueue tests deterministic without affecting
 	// production behavior.
@@ -78,7 +78,7 @@ func NewLifecycleManager(pool *scheduler.Scheduler, eventBus *EventBus, settings
 		isNameActive:    activeCheck,
 		probeSem:        sem,
 		inflight:        make(map[string]*inflightEnqueue),
-		removals:        make(map[string]*removalCleanup),
+		removals:        make(map[string]removalState),
 		shutdownCtx:     shutdownCtx,
 		cancelAdmission: cancelAdmission,
 	}
@@ -115,11 +115,11 @@ func (mgr *LifecycleManager) Shutdown() {
 		}
 		mgr.downloadLocksMu.Lock()
 		removals := mgr.removals
-		mgr.removals = make(map[string]*removalCleanup)
+		mgr.removals = make(map[string]removalState)
 		mgr.downloadLocksMu.Unlock()
-		for _, cleanup := range removals {
-			if cleanup != nil {
-				cleanup.close()
+		for _, state := range removals {
+			if state.cleanup != nil {
+				state.cleanup.close()
 			}
 		}
 	})
