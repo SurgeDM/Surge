@@ -18,6 +18,11 @@ var (
 	cleanupOnce sync.Once
 )
 
+// Failure events write history and resume details separately. Reject late
+// checkpoints after a clear until the ID is admitted again or the store closes.
+// Other IDs can still save a standalone checkpoint before a master record exists.
+var clearedFailures = make(map[string]bool)
+
 // Configure sets the base directory for the custom state backend.
 // It accepts a file path (e.g., legacy downloads.db) for backward compatibility,
 // avoiding a massive refactor of all startup paths that pass a database file path.
@@ -27,6 +32,7 @@ func Configure(path string) {
 	defer masterMu.Unlock()
 	dir := filepath.Dir(path)
 	if dir != baseDir {
+		clear(clearedFailures)
 		clear(hookStates)
 		clear(runningHooks)
 	}
@@ -78,6 +84,7 @@ func cleanupOrphans(dir string) {
 func CloseDB() {
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	clear(clearedFailures)
 	clear(hookStates)
 	clear(runningHooks)
 	baseDir = ""

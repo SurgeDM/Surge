@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -213,21 +214,16 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 		state.Tasks = []types.Task{}
 	}
 
-	ds := DetailState{
-		Version: 2,
-		State:   toPersistedDetail(state),
-	}
+	detail := DetailState{Version: 2, State: toPersistedDetail(state)}
 
-	if err := ensureDirs(); err != nil {
-		return err
-	}
-
-	// Acquire the write lock for both the detail write and the master list update.
-	// Snapshot baseDir here so both operations use the same directory — eliminating
-	// the race window that existed when baseDir was re-read under a separate RLock
-	// after ensureDirs() had already released its own RLock.
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	if clearedFailures[state.ID] {
+		return fmt.Errorf("%w: %s", types.ErrNotFound, state.ID)
+	}
+	if err := ensureDirsLocked(); err != nil {
+		return err
+	}
 	if movingDownloads[state.ID] {
 		return types.ErrMoving
 	}
@@ -241,7 +237,7 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(detailPath, ds); err != nil {
+	if err := atomicWrite(detailPath, detail); err != nil {
 		return fmt.Errorf("failed to write detail state: %w", err)
 	}
 
@@ -604,7 +600,11 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 	if !found {
 		list.Downloads = append(list.Downloads, entry)
 	}
-	return saveMasterListLocked(list)
+	if err := saveMasterListLocked(list); err != nil {
+		return err
+	}
+	delete(clearedFailures, entry.ID)
+	return nil
 }
 
 // InsertToMasterList saves a new download and its optional header snapshot.
@@ -664,6 +664,7 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 		}
 		return err
 	}
+	delete(clearedFailures, entry.ID)
 	return nil
 }
 
@@ -886,10 +887,10 @@ func RemoveCompletedDownloads() (int64, error) {
 }
 
 func RemoveFailedDownloads() (int64, error) {
-	return removeDownloadsByStatus("failed")
+	return removeDownloadsByStatus("error", "failed")
 }
 
-func removeDownloadsByStatus(status string) (int64, error) {
+func removeDownloadsByStatus(statuses ...string) (int64, error) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
 
@@ -898,14 +899,12 @@ func removeDownloadsByStatus(status string) (int64, error) {
 		return 0, err
 	}
 	var count int64
-	var removedHooks []string
+	var removedIDs []string
 	out := []types.DownloadRecord{}
 	for _, e := range list.Downloads {
-		if e.Status == status && !movingDownloads[e.ID] {
+		if slices.Contains(statuses, e.Status) && !movingDownloads[e.ID] {
 			count++
-			if hookStates[e.ID] != nil {
-				removedHooks = append(removedHooks, e.ID)
-			}
+			removedIDs = append(removedIDs, e.ID)
 			if path, err := getDetailPath(baseDir, e.ID); err == nil {
 				_ = utils.RemoveFile(path)
 			}
@@ -917,7 +916,10 @@ func removeDownloadsByStatus(status string) (int64, error) {
 	if err := saveMasterListLocked(list); err != nil {
 		return count, err
 	}
-	for _, id := range removedHooks {
+	for _, id := range removedIDs {
+		if slices.Contains(statuses, "error") {
+			clearedFailures[id] = true
+		}
 		delete(hookStates, id)
 	}
 	return count, nil

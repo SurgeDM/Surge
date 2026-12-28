@@ -839,6 +839,63 @@ func TestRemoveCompletedDownloads(t *testing.T) {
 	}
 }
 
+func TestRemoveFailedDownloadsClearsCurrentAndLegacyFailures(t *testing.T) {
+	dir := t.TempDir()
+	Configure(filepath.Join(dir, "surge.db"))
+	t.Cleanup(CloseDB)
+	entry := types.DownloadRecord{ID: "current", Status: "error", URL: "https://example.test/file", DestPath: filepath.Join(dir, "file")}
+	checkpoint := entry
+	checkpoint.Headers = map[string]string{"Authorization": "test"}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveStateWithOptions(entry.URL, entry.DestPath, &checkpoint, SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []types.DownloadRecord{{ID: "legacy", Status: "failed"}, {ID: "keep", Status: "paused"}} {
+		if err := AddToMasterList(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count, err := RemoveFailedDownloads(); err != nil || count != 2 {
+		t.Fatalf("cleared %d failures, want 2: %v", count, err)
+	}
+	if records, err := ListAllDownloads(); err != nil || len(records) != 1 || records[0].ID != "keep" {
+		t.Fatalf("remaining records = %+v, %v", records, err)
+	}
+	if _, err := LoadStateByID(entry.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failure detail survived clear: %v", err)
+	}
+}
+
+func TestClearFailedBeforeCheckpointDoesNotRecreateDetail(t *testing.T) {
+	setupTestDB(t)
+	entry := types.DownloadRecord{ID: "cleared", Status: "error"}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := RemoveFailedDownloads(); err != nil || count != 1 {
+		t.Fatalf("clear = %d, %v", count, err)
+	}
+	snapshot := types.DownloadRecord{ID: entry.ID, URL: "https://example.test/file", DestPath: "file"}
+	save := func() error {
+		return SaveStateWithOptions(snapshot.URL, snapshot.DestPath, &snapshot, SaveStateOptions{SkipFileHash: true})
+	}
+	if err := save(); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("late checkpoint = %v, want ErrNotFound", err)
+	}
+	if _, err := LoadStateByID(entry.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("late checkpoint recreated detail: %v", err)
+	}
+	entry.Status = "queued"
+	if err := InsertToMasterList(context.Background(), entry, func() (int64, bool) { return 0, false }); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(); err != nil {
+		t.Fatalf("checkpoint after ID reuse: %v", err)
+	}
+}
+
 func TestMirrorsPersistence(t *testing.T) {
 	tmpDir := setupTestDB(t)
 	defer func() { _ = os.RemoveAll(tmpDir) }()
