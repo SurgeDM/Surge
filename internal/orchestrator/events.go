@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/store"
@@ -105,9 +106,10 @@ func (mgr *LifecycleManager) handleError(event types.DownloadEvent) {
 }
 
 func (mgr *LifecycleManager) handleRemoval(event types.DownloadEvent, publish func(types.DownloadEvent)) {
-	if err := persistRemoval(event); err != nil {
+	cleanup, err := persistRemoval(event)
+	if err != nil {
 		// An observer can retry as soon as it receives the failure.
-		mgr.finishRemoval(event.DownloadID)
+		mgr.finishRemoval(event.DownloadID, cleanup)
 		utils.Debug("Lifecycle: Failed to remove download %s: %v", event.DownloadID, err)
 		publish(types.DownloadEvent{
 			Type: types.EventSystem, DownloadID: event.DownloadID,
@@ -116,19 +118,60 @@ func (mgr *LifecycleManager) handleRemoval(event types.DownloadEvent, publish fu
 		return
 	}
 	// Publish the old job's removal before allowing its ID to be reused.
-	defer mgr.finishRemoval(event.DownloadID)
+	defer mgr.finishRemoval(event.DownloadID, nil)
 	publish(event)
 }
 
-func persistRemoval(event types.DownloadEvent) error {
+type removalCleanup struct {
+	filename string
+	destPath string
+	file     os.FileInfo
+}
+
+func persistRemoval(event types.DownloadEvent) (*removalCleanup, error) {
+	var file os.FileInfo
+	if event.DestPath != "" && !event.Completed {
+		var err error
+		file, err = incompleteFileInfo(event.DestPath)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Retain the working file if deleting its resume metadata fails.
 	if err := store.DeleteState(event.DownloadID); err != nil {
-		return fmt.Errorf("delete download state: %w", err)
+		return nil, fmt.Errorf("delete download state: %w", err)
 	}
-	if event.DestPath != "" && !event.Completed {
-		if err := RemoveIncompleteFile(event.DestPath); err != nil {
-			return fmt.Errorf("remove incomplete file: %w", err)
+	if file != nil {
+		cleanup := &removalCleanup{filename: event.Filename, destPath: event.DestPath, file: file}
+		if err := cleanup.remove(); err != nil {
+			return cleanup, err
 		}
+	}
+	return nil, nil
+}
+
+func incompleteFileInfo(destPath string) (os.FileInfo, error) {
+	path := destPath + types.IncompleteSuffix
+	info, err := fileIdentity(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("inspect incomplete file: %w", err)
+	}
+	return info, nil
+}
+
+func (cleanup *removalCleanup) remove() error {
+	current, err := incompleteFileInfo(cleanup.destPath)
+	if err != nil {
+		return err
+	}
+	if current == nil || !os.SameFile(cleanup.file, current) {
+		return nil
+	}
+	if err := RemoveIncompleteFile(cleanup.destPath); err != nil {
+		return fmt.Errorf("remove incomplete file: %w", err)
 	}
 	return nil
 }

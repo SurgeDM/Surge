@@ -397,3 +397,84 @@ func TestCancelStopsQueuedTransferWhenStoreReadFails(t *testing.T) {
 		t.Fatalf("accepted = %t, error = %v; want a store read error", accepted, err)
 	}
 }
+
+func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
+	for _, name := range []string{"original", "replacement"} {
+		t.Run(name, func(t *testing.T) {
+			root := setupEventStateDB(t)
+			bus := NewEventBus()
+			mgr := NewLifecycleManager(nil, bus, nil)
+			defer mgr.Shutdown()
+			core, stopCore := bus.SubscribeLifecycle()
+			defer stopCore()
+			observer, stopObserver := bus.Subscribe()
+			defer stopObserver()
+
+			const id = "retry-partial-cleanup"
+			path := filepath.Join(root, "file.bin")
+			partial := path + types.IncompleteSuffix
+			// Removing a nonempty directory fails even when tests run as root.
+			if err := os.Mkdir(partial, 0700); err != nil {
+				t.Fatal(err)
+			}
+			child := filepath.Join(partial, "blocker")
+			if err := os.WriteFile(child, []byte("blocker"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			entry := types.DownloadRecord{ID: id, DestPath: path, Filename: "file.bin", Status: "paused"}
+			if err := store.AddToMasterList(entry); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Cancel(id); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case event := <-core:
+				mgr.handleRemoval(event, func(result types.DownloadEvent) {
+					if result.Type != types.EventSystem || !strings.Contains(result.Message, "remove incomplete file") {
+						t.Fatalf("unexpected cleanup result: %+v", result)
+					}
+				})
+			case <-time.After(3 * time.Second):
+				t.Fatal("removal request was not delivered")
+			}
+			if saved, err := store.GetDownload(id); err != nil || saved != nil {
+				t.Fatalf("metadata survived the cleanup failure: %+v, %v", saved, err)
+			}
+			if err := mgr.Cancel(id); err == nil || !strings.Contains(err.Error(), "remove incomplete file") {
+				t.Fatalf("retry with the blocker still present = %v", err)
+			}
+			if name == "replacement" {
+				if err := os.Rename(partial, filepath.Join(root, "old-partial")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(partial, []byte("replacement"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Remove(child); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Cancel(id); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case result := <-observer:
+				if result.Type != types.EventRemoved || result.DownloadID != id || result.DestPath != path {
+					t.Fatalf("unexpected retry result: %+v", result)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("successful retry did not publish removal")
+			}
+			if mgr.isRemoving(id) {
+				t.Fatal("successful retry retained its cleanup target")
+			}
+			if name == "replacement" {
+				if data, err := os.ReadFile(partial); err != nil || string(data) != "replacement" {
+					t.Fatalf("replacement file = %q, %v", data, err)
+				}
+			} else if _, err := os.Stat(partial); !os.IsNotExist(err) {
+				t.Fatalf("partial file survived retry: %v", err)
+			}
+		})
+	}
+}

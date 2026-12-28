@@ -63,7 +63,19 @@ func (mgr *LifecycleManager) Pause(id string) error {
 func (mgr *LifecycleManager) Cancel(id string) error {
 	unlock := mgr.lockDownload(id)
 	defer unlock()
-	if mgr.isRemoving(id) {
+	if cleanup, pending := mgr.pendingRemoval(id); pending {
+		if cleanup == nil {
+			return nil
+		}
+		if err := cleanup.remove(); err != nil {
+			return err
+		}
+		if mgr.eventBus != nil {
+			mgr.eventBus.publishLifecycleResult(types.DownloadEvent{
+				Type: types.EventRemoved, DownloadID: id, Filename: cleanup.filename, DestPath: cleanup.destPath,
+			})
+		}
+		mgr.finishRemoval(id, nil)
 		return nil
 	}
 	if store.IsMoving(id) {
@@ -94,36 +106,44 @@ func (mgr *LifecycleManager) Cancel(id string) error {
 		Completed:  result.Completed,
 	}
 	if mgr.eventBus == nil {
-		defer mgr.finishRemoval(id)
-		return persistRemoval(event)
+		cleanup, err := persistRemoval(event)
+		mgr.finishRemoval(id, cleanup)
+		return err
 	}
 
 	mgr.downloadLocksMu.Lock()
-	if mgr.removing == nil {
-		mgr.removing = make(map[string]bool)
-	}
-	mgr.removing[id] = true
+	mgr.removals[id] = nil
 	mgr.downloadLocksMu.Unlock()
 	if err := mgr.eventBus.Publish(event); err != nil {
-		mgr.finishRemoval(id)
+		mgr.finishRemoval(id, nil)
 		return fmt.Errorf("queue download removal: %w", err)
 	}
 	return nil
 }
 
 func (mgr *LifecycleManager) isRemoving(id string) bool {
-	mgr.downloadLocksMu.Lock()
-	defer mgr.downloadLocksMu.Unlock()
-	return mgr.removing[id]
+	_, pending := mgr.pendingRemoval(id)
+	return pending
 }
 
-func (mgr *LifecycleManager) finishRemoval(id string) {
+func (mgr *LifecycleManager) pendingRemoval(id string) (*removalCleanup, bool) {
+	mgr.downloadLocksMu.Lock()
+	defer mgr.downloadLocksMu.Unlock()
+	cleanup, pending := mgr.removals[id]
+	return cleanup, pending
+}
+
+func (mgr *LifecycleManager) finishRemoval(id string, cleanup *removalCleanup) {
 	// The persistence worker can settle a removal without waiting on a command
 	// that holds the per-ID lock while publishing to the bus.
 	mgr.downloadLocksMu.Lock()
 	defer mgr.downloadLocksMu.Unlock()
 	mgr.removalVersion.Add(1)
-	delete(mgr.removing, id)
+	if cleanup != nil {
+		mgr.removals[id] = cleanup
+	} else {
+		delete(mgr.removals, id)
+	}
 }
 
 // UpdateURL updates the URL of a download in both the pool (in-memory) and the DB.
