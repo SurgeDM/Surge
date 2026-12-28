@@ -1959,3 +1959,49 @@ func TestCategoryCopyDiscardsDestinationIfRecordChanged(t *testing.T) {
 		t.Fatal("reservation leaked after conflict")
 	}
 }
+
+func TestHookCompletionCannotUpdateReplacement(t *testing.T) {
+	for _, reconfigure := range []bool{false, true} {
+		name := "delete"
+		if reconfigure {
+			name = "reconfigure"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			Configure(filepath.Join(dir, "surge.db"))
+			t.Cleanup(CloseDB)
+			entry := types.DownloadRecord{ID: "hook-ownership", Status: "completed", DestPath: filepath.Join(dir, "file")}
+			if err := AddToMasterList(entry); err != nil {
+				t.Fatal(err)
+			}
+			finish, err := BeginHook(entry.ID, entry.DestPath)
+			if err != nil || finish == nil || !HasPendingPostDownloadWork() {
+				t.Fatalf("hook was not registered: %v", err)
+			}
+			if reconfigure {
+				Configure(filepath.Join(t.TempDir(), "surge.db"))
+			} else if err := DeleteState(entry.ID); err != nil {
+				t.Fatal(err)
+			}
+			if got := GetHookState(entry.ID); got != (HookState{}) {
+				t.Fatalf("stale hook state = %+v", got)
+			}
+			if err := AddToMasterList(entry); err != nil {
+				t.Fatal(err)
+			}
+			finishReplacement, err := BeginHook(entry.ID, entry.DestPath)
+			if err != nil || finishReplacement == nil {
+				t.Fatalf("replacement hook was not registered: %v", err)
+			}
+			if finish("old error") {
+				t.Fatal("old hook completed into a replacement")
+			}
+			if !finishReplacement("") || GetHookState(entry.ID) != (HookState{Processed: true}) {
+				t.Fatalf("replacement hook state = %+v", GetHookState(entry.ID))
+			}
+			if HasPendingPostDownloadWork() {
+				t.Fatal("settled hooks still marked pending")
+			}
+		})
+	}
+}

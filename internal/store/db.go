@@ -25,7 +25,12 @@ var (
 func Configure(path string) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
-	baseDir = filepath.Dir(path)
+	dir := filepath.Dir(path)
+	if dir != baseDir {
+		clear(hookStates)
+		clear(runningHooks)
+	}
+	baseDir = dir
 	configured = true
 }
 
@@ -73,6 +78,8 @@ func cleanupOrphans(dir string) {
 func CloseDB() {
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	clear(hookStates)
+	clear(runningHooks)
 	baseDir = ""
 	configured = false
 	// Reset cleanupOnce under its own dedicated mutex so it is safe to call
