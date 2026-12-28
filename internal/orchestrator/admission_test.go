@@ -8,7 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/SurgeDM/Surge/internal/config"
+	"github.com/SurgeDM/Surge/internal/progress"
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/testutil"
@@ -137,4 +140,82 @@ func TestEnqueue_RejectsIDAlreadyInStore(t *testing.T) {
 			saved.Filename, saved.Status, "old.bin", "paused")
 	}
 
+}
+
+func TestEnqueue_PersistsOverridesWithHeaders(t *testing.T) {
+	testutil.SetupStateDB(t)
+	destDir := t.TempDir()
+	workerStarted := make(chan struct{}, 1)
+	releaseWorker := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/blocker" {
+			workerStarted <- struct{}{}
+			<-releaseWorker
+		}
+		w.Header().Set("Content-Length", "1")
+		_, _ = w.Write([]byte("x"))
+	}))
+	t.Cleanup(server.Close)
+
+	const wantWorkers = 2
+	const wantChunkSize int64 = 1 << 20
+	settings := config.DefaultSettings()
+	settings.Network.MaxConnectionsPerDownload.Value = wantWorkers
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, settings)
+	t.Cleanup(mgr.Shutdown)
+	t.Cleanup(func() { close(releaseWorker) })
+
+	// Occupy the only worker so the queued job cannot change its saved state.
+	if err := os.WriteFile(filepath.Join(destDir, "blocker.bin")+types.IncompleteSuffix, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !pool.Add(types.DownloadRecord{
+		ID:            "blocker",
+		URL:           server.URL + "/blocker",
+		OutputPath:    destDir,
+		Filename:      "blocker.bin",
+		ProgressState: progress.New("blocker", 1),
+		Runtime:       types.DefaultRuntimeConfig(),
+	}) {
+		t.Fatal("scheduler refused blocker download")
+	}
+	select {
+	case <-workerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocker download did not start")
+	}
+
+	url := server.URL + "/queued"
+	id, filename, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL:          url,
+		Path:         destDir,
+		Filename:     "queued.bin",
+		Headers:      map[string]string{"Authorization": "test"},
+		Workers:      wantWorkers + 1,
+		MinChunkSize: wantChunkSize,
+	}, "queued-overrides")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	master, err := store.GetDownload(id)
+	if err != nil || master == nil {
+		t.Fatalf("load master record for %q: record=%v, err=%v", id, master, err)
+	}
+	if master.Status != "queued" {
+		t.Fatalf("master record status = %q, want queued", master.Status)
+	}
+	if master.Workers != wantWorkers || master.MinChunkSize != wantChunkSize {
+		t.Errorf("master record overrides = (%d, %d), want (%d, %d)", master.Workers, master.MinChunkSize, wantWorkers, wantChunkSize)
+	}
+
+	detail, err := store.LoadState(url, filepath.Join(destDir, filename))
+	if err != nil || detail == nil {
+		t.Fatalf("load detail record for %q: record=%v, err=%v", id, detail, err)
+	}
+	if detail.Workers != wantWorkers || detail.MinChunkSize != wantChunkSize {
+		t.Errorf("detail record overrides = (%d, %d), want (%d, %d)", detail.Workers, detail.MinChunkSize, wantWorkers, wantChunkSize)
+	}
 }
