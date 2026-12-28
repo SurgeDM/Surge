@@ -257,7 +257,7 @@ func applyFinalFetchResults(items []fetchItem, positions map[string]int, statuse
 }
 
 func downloadRequestForEngine(request DownloadRequest, path string) *orchestrator.DownloadRequest {
-	return &orchestrator.DownloadRequest{URL: request.URL, Path: path, Filename: request.Filename, Mirrors: request.Mirrors, Headers: request.Headers, IsExplicitCategory: true, SkipApproval: true, Workers: request.Workers, MinChunkSize: request.MinChunkSize, Artifact: request.Artifact}
+	return &orchestrator.DownloadRequest{URL: request.URL, Path: path, Filename: request.Filename, Mirrors: request.Mirrors, Headers: request.Headers, IsExplicitCategory: true, Workers: request.Workers, MinChunkSize: request.MinChunkSize, Artifact: request.Artifact}
 }
 func fetchFailure(err error) clioutput.Failure {
 	if errors.Is(err, service.ErrArtifactUnavailable) {

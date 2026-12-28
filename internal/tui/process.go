@@ -134,7 +134,6 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 		Mirrors:            mirrors,
 		Headers:            headers,
 		IsExplicitCategory: !isDefaultPath,
-		SkipApproval:       true,
 		Workers:            workers,
 		MinChunkSize:       minChunkSize,
 	}

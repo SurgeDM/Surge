@@ -30,13 +30,12 @@ import (
 type IsNameActiveFunc func(dir, name string) bool
 
 type LifecycleManager struct {
-	settings            *config.Settings
-	settingsMu          sync.RWMutex
-	settingsRefreshedAt time.Time
-	pool                *scheduler.Scheduler
-	eventBus            *EventBus
-	aggregator          *ProgressAggregator
-	isNameActive        IsNameActiveFunc
+	settings     *config.Settings
+	settingsMu   sync.RWMutex
+	pool         *scheduler.Scheduler
+	eventBus     *EventBus
+	aggregator   *ProgressAggregator
+	isNameActive IsNameActiveFunc
 
 	// probeSem caps the number of simultaneous server probes.
 	probeSem        chan struct{}
@@ -224,7 +223,6 @@ func (m *LifecycleManager) publishSettingsLocked(next *config.Settings) {
 		m.aggregator.SetSettings(next)
 	}
 	m.settings = next
-	m.settingsRefreshedAt = time.Now()
 	if rateChanged {
 		m.pool.SetGlobalRateLimit(nextRate)
 	}
@@ -239,7 +237,6 @@ type DownloadRequest struct {
 	Mirrors            []string
 	Headers            map[string]string
 	IsExplicitCategory bool
-	SkipApproval       bool
 	Workers            int
 	MinChunkSize       int64
 	EnqueueTimeout     time.Duration
@@ -346,7 +343,7 @@ func enqueueCoalescingKey(req *DownloadRequest) string {
 		writeString(req.Headers[name])
 	}
 
-	fmt.Fprintf(&key, "%t:%t:%d:%d:%d", req.IsExplicitCategory, req.SkipApproval, req.Workers, req.MinChunkSize, req.EnqueueTimeout)
+	fmt.Fprintf(&key, "%t:%d:%d:%d", req.IsExplicitCategory, req.Workers, req.MinChunkSize, req.EnqueueTimeout)
 	return key.String()
 }
 
@@ -364,10 +361,6 @@ func (err *probeTimeoutError) Unwrap() error {
 }
 
 func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadRequest, requestID string) (string, string, error) {
-	if err := req.Artifact.Validate(); err != nil {
-		return "", "", err
-	}
-	req.Artifact = req.Artifact.Normalized()
 	settings := mgr.GetSettings()
 	runtime := settings.ToRuntimeConfig()
 
