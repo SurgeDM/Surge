@@ -355,43 +355,43 @@ func parseStoredHash(storedHash string) (algo, value string) {
 	}
 }
 
-func LoadState(url string, destPath string) (*types.DownloadRecord, error) {
-	masterList, err := LoadMasterList()
+func LoadState(url, destPath string) (*types.DownloadRecord, error) {
+	downloads, err := ListAllDownloads()
 	if err != nil {
 		return nil, err
 	}
-
-	var foundID string
-
-	for _, e := range masterList.Downloads {
-		if e.URL == url && e.DestPath == destPath && e.Status != "completed" {
-			foundID = e.ID
-			break
+	for _, entry := range downloads {
+		if entry.URL == url && entry.DestPath == destPath && entry.Status != "completed" {
+			return LoadStateByID(entry.ID)
 		}
 	}
+	return nil, fmt.Errorf("state not found: %w", os.ErrNotExist)
+}
 
-	if foundID == "" {
-		return nil, fmt.Errorf("state not found: %w", os.ErrNotExist)
-	}
-
+// LoadStateByID reads a detail snapshot without scanning or writing history.
+func LoadStateByID(id string) (*types.DownloadRecord, error) {
 	masterMu.RLock()
 	dir := baseDir
 	masterMu.RUnlock()
+	return loadStateByID(dir, id)
+}
 
-	var ds DetailState
-	detailPath, err := getDetailPath(dir, foundID)
+func loadStateByID(dir, id string) (*types.DownloadRecord, error) {
+	if dir == "" {
+		return nil, os.ErrNotExist
+	}
+	path, err := getDetailPath(dir, id)
 	if err != nil {
 		return nil, err
 	}
-	if err := loadGob(detailPath, &ds); err != nil {
+	var detail DetailState
+	if err := loadGob(path, &detail); err != nil {
 		return nil, fmt.Errorf("failed to load detail state: %w", err)
 	}
-
-	state := fromPersistedDetail(ds.State)
+	state := fromPersistedDetail(detail.State)
 	if state != nil && state.ChunkBitmap == nil {
 		state.ChunkBitmap = []byte{}
 	}
-
 	return state, nil
 }
 
@@ -404,23 +404,15 @@ func LoadStates(ids []string) (map[string]*types.DownloadRecord, error) {
 	masterMu.RUnlock()
 
 	for _, id := range ids {
-		detailPath, err := getDetailPath(dir, id)
+		state, err := loadStateByID(dir, id)
 		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		var ds DetailState
-		if err := loadGob(detailPath, &ds); err != nil {
-			if !os.IsNotExist(err) {
+			if !errors.Is(err, os.ErrNotExist) {
 				utils.Debug("LoadStates: failed to load state for %s: %v", id, err)
 				errs = append(errs, fmt.Errorf("id %s: %w", id, err))
 			}
 			continue
 		}
-		if state := fromPersistedDetail(ds.State); state != nil {
-			if state.ChunkBitmap == nil {
-				state.ChunkBitmap = []byte{}
-			}
+		if state != nil {
 			states[id] = state
 		}
 	}

@@ -83,7 +83,7 @@ func persistPausedWithoutSnapshot(event types.DownloadEvent) {
 	if existing.URL == "" || existing.DestPath == "" {
 		return
 	}
-	saved, err := store.LoadState(existing.URL, existing.DestPath)
+	saved, err := store.LoadStateByID(event.DownloadID)
 	if err != nil || saved == nil {
 		return
 	}

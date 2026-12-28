@@ -2005,3 +2005,34 @@ func TestHookCompletionCannotUpdateReplacement(t *testing.T) {
 		})
 	}
 }
+
+func TestStateLookupsLeaveHistoryUntouched(t *testing.T) {
+	dir := t.TempDir()
+	Configure(filepath.Join(dir, "surge.db"))
+	t.Cleanup(CloseDB)
+	entry := types.DownloadRecord{ID: "read-only-resume", URL: "https://example.test/file", DestPath: filepath.Join(dir, "file"), Status: "paused"}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveStateWithOptions(entry.URL, entry.DestPath, &entry, SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	master := getMasterPath()
+	wantTime := time.Unix(1600000000, 0)
+	if err := os.Chtimes(master, wantTime, wantTime); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := LoadState(entry.URL, entry.DestPath); err != nil || state == nil || state.ID != entry.ID {
+		t.Fatalf("saved state = %+v, %v", state, err)
+	}
+	if state, err := LoadStateByID(entry.ID); err != nil || state == nil || state.ID != entry.ID {
+		t.Fatalf("saved state by ID = %+v, %v", state, err)
+	}
+	info, err := os.Stat(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(wantTime) {
+		t.Fatalf("read rewrote history: mtime %v", info.ModTime())
+	}
+}

@@ -16,10 +16,10 @@ import (
 // and merges it into cfg so the download resumes at the correct byte offset
 // and task list even when the pool's in-memory state is stale.
 func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
-	if cfg.URL == "" || cfg.DestPath == "" {
+	if cfg.ID == "" {
 		return
 	}
-	saved, err := store.LoadState(cfg.URL, cfg.DestPath)
+	saved, err := store.LoadStateByID(cfg.ID)
 	if err != nil || saved == nil {
 		return
 	}
@@ -72,7 +72,7 @@ func (mgr *LifecycleManager) resumeFromStore(id string, settings *config.Setting
 		return types.ErrCompleted
 	}
 
-	savedState, _ := store.LoadState(entry.URL, entry.DestPath)
+	savedState, _ := store.LoadStateByID(id)
 	return mgr.resumeFromRecords(id, entry, savedState, settings)
 }
 
@@ -195,12 +195,12 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 	removalVersion := mgr.removalVersion.Load()
 	states, _ := store.LoadStates(coldIDs)
 
-	masterList, mErr := store.LoadMasterList()
+	downloads, mErr := store.ListAllDownloads()
 	var masterMap map[string]*types.DownloadRecord
-	if mErr == nil && masterList != nil {
-		masterMap = make(map[string]*types.DownloadRecord, len(masterList.Downloads))
-		for i := range masterList.Downloads {
-			e := &masterList.Downloads[i]
+	if mErr == nil {
+		masterMap = make(map[string]*types.DownloadRecord, len(downloads))
+		for i := range downloads {
+			e := &downloads[i]
 			masterMap[e.ID] = e
 		}
 	}
