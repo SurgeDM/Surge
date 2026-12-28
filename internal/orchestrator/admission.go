@@ -31,11 +31,8 @@ type inflightEnqueue struct {
 	err      error
 }
 
-// Admission tests replace these operations to simulate filesystem failures.
-var (
-	reserveWorkingFile = precreateWorkingFile
-	freeDiskBytes      = utils.FreeDiskBytes
-)
+// Admission tests replace the disk space query to exercise the precheck.
+var freeDiskBytes = utils.FreeDiskBytes
 
 func precreateWorkingFile(destPath, filename string) error {
 	if err := os.MkdirAll(destPath, 0o755); err != nil {
@@ -224,7 +221,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 
 		// Known-size disk precheck before reservation so a reject leaves no
 		// exclusive .surge orphan. Resume bypasses enqueueResolved by design.
-		if probeResult != nil && probeResult.FileSize > 0 {
+		if probeResult.FileSize > 0 {
 			free, freeErr := freeDiskBytes(finalPath)
 			if freeErr != nil {
 				utils.Debug("Lifecycle: free-space query failed for %s: %v (fail-open)", finalPath, freeErr)
@@ -242,7 +239,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		}
 		// Reserve the working path before dispatch so a concurrent enqueue has to
 		// pick a different name instead of truncating this in-flight download.
-		if err := reserveWorkingFile(finalPath, finalFilename); err != nil {
+		if err := precreateWorkingFile(finalPath, finalFilename); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				if req.Artifact.OnExists == "fail" {
 					return "", "", types.ErrDestinationExists
@@ -290,10 +287,6 @@ func (mgr *LifecycleManager) probeDownload(ctx context.Context, req *DownloadReq
 		// similar responses: some servers reject lightweight probe requests but
 		// still serve the actual download correctly.
 		probeResult = &probing.ProbeResult{SupportsRange: true}
-		if req.Filename != "" {
-			probeResult.Filename = req.Filename
-			probeResult.DetectedFilename = req.Filename
-		}
 	}
 	return probeResult, nil
 }

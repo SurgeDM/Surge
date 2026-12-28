@@ -12,15 +12,15 @@ import (
 func persistPaused(event types.DownloadEvent) {
 	// Completion wins over a late pause acknowledgment, including the
 	// fallback emitted for a download no longer tracked by the pool.
-	if existing, _ := store.GetDownload(event.DownloadID); existing != nil && existing.Status == "completed" {
+	existing, _ := store.GetDownload(event.DownloadID)
+	if existing != nil && existing.Status == "completed" {
 		return
 	}
 	if event.State == nil {
-		persistPausedWithoutSnapshot(event)
+		persistPausedWithoutSnapshot(event, existing)
 		return
 	}
 
-	existing, _ := store.GetDownload(event.DownloadID)
 	snapshot := mergeResumeSnapshot(event, existing)
 	snapshot.RateLimit = event.RateLimit
 	snapshot.RateLimitSet = event.RateLimitSet
@@ -64,8 +64,7 @@ func persistPaused(event types.DownloadEvent) {
 	}
 }
 
-func persistPausedWithoutSnapshot(event types.DownloadEvent) {
-	existing, _ := store.GetDownload(event.DownloadID)
+func persistPausedWithoutSnapshot(event types.DownloadEvent, existing *types.DownloadRecord) {
 	if existing == nil {
 		utils.Debug("Lifecycle: Skipping paused fallback for %s: no persisted entry yet", event.DownloadID)
 		return

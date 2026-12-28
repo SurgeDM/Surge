@@ -19,7 +19,9 @@ var (
 )
 
 func (mgr *LifecycleManager) finalizeDownload(event types.DownloadEvent) *types.DownloadEvent {
-	if existing, _ := store.GetDownload(event.DownloadID); existing != nil && existing.Status == "completed" {
+	// Recover the final destination from the record persisted before completion.
+	existing, _ := store.GetDownload(event.DownloadID)
+	if existing != nil && existing.Status == "completed" {
 		return nil
 	}
 	var avgSpeed float64
@@ -28,8 +30,6 @@ func (mgr *LifecycleManager) finalizeDownload(event types.DownloadEvent) *types.
 	}
 
 	destPath := ""
-	// Recover the final destination from the record persisted before completion.
-	existing, _ := store.GetDownload(event.DownloadID)
 	var url, urlHash string
 	filename := event.Filename
 	if existing != nil {
