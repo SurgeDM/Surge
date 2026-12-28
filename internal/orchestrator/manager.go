@@ -52,6 +52,7 @@ type LifecycleManager struct {
 	// production behavior.
 	inflightJoinHook    func()
 	inflightStartHook   func()
+	beforeQueuedPersist func()
 	beforeQueuedPublish func()
 }
 
@@ -480,6 +481,9 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		// published only after AddWithPreparation returns so Publish
 		// backpressure cannot stall the lock, and EventStarted may arrive first.
 		accepted, err := mgr.pool.AddWithPreparation(*cfg, func() error {
+			if mgr.beforeQueuedPersist != nil {
+				mgr.beforeQueuedPersist()
+			}
 			if err := store.InsertToMasterList(types.DownloadRecord{Artifact: cfg.Artifact,
 				ID:           queuedEvent.DownloadID,
 				URL:          queuedEvent.URL,

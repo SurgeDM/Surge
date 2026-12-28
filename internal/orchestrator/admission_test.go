@@ -219,3 +219,37 @@ func TestEnqueue_PersistsOverridesWithHeaders(t *testing.T) {
 		t.Errorf("detail record overrides = (%d, %d), want (%d, %d)", detail.Workers, detail.MinChunkSize, wantWorkers, wantChunkSize)
 	}
 }
+
+func TestEnqueue_PersistenceDoesNotHoldSchedulerLock(t *testing.T) {
+	mgr, server, destDir := setupPrecheckTest(t, 0)
+	persisting, release := make(chan struct{}), make(chan struct{})
+	mgr.beforeQueuedPersist = func() { close(persisting); <-release }
+	finished := make(chan struct{})
+	var enqueueErr error
+	go func() {
+		defer close(finished)
+		_, _, enqueueErr = mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL: server.URL, Path: destDir, Filename: "queued.bin",
+			Headers: map[string]string{"Authorization": "test"},
+		}, "queued-id")
+	}()
+	defer func() {
+		close(release)
+		<-finished
+		if enqueueErr != nil {
+			t.Errorf("enqueue failed: %v", enqueueErr)
+		}
+	}()
+	select {
+	case <-persisting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("enqueue did not reach persistence")
+	}
+	read := make(chan struct{})
+	go func() { mgr.pool.GetStatus("unrelated-id"); close(read) }()
+	select {
+	case <-read:
+	case <-time.After(time.Second):
+		t.Fatal("queued persistence blocked an unrelated scheduler read")
+	}
+}
