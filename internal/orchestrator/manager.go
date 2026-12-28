@@ -150,6 +150,11 @@ func (mgr *LifecycleManager) GetEventBus() *EventBus {
 
 func (mgr *LifecycleManager) Shutdown() {
 	mgr.shutdownOnce.Do(func() {
+		if mgr.eventBus != nil {
+			// Unblock publishers before waiting for scheduler reservations. Worker
+			// events can still reach ingress until the scheduler has stopped.
+			mgr.eventBus.cancel()
+		}
 		if mgr.aggregator != nil {
 			mgr.aggregator.Shutdown()
 		}
@@ -499,31 +504,26 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 				return fmt.Errorf("persist queued download: %w", err)
 			}
 			persisted = true
+			if mgr.eventBus != nil {
+				if mgr.beforeQueuedPublish != nil {
+					mgr.beforeQueuedPublish()
+				}
+				return mgr.eventBus.Publish(queuedEvent)
+			}
 			return nil
 		})
-		if err != nil {
-			_ = os.Remove(surgePath)
-			return "", "", err
-		}
-		if !accepted {
-			if persisted {
-				// Shutdown removed the reservation. The saved job can start next session.
-				return cfg.ID, finalFilename, nil
-			}
-			_ = os.Remove(surgePath)
-			return "", "", types.ErrIDExists
-		}
-		if mgr.eventBus != nil {
-			if mgr.beforeQueuedPublish != nil {
-				mgr.beforeQueuedPublish()
-			}
-			_ = mgr.eventBus.Publish(queuedEvent)
-			if probeResult.Warning != "" {
+		if persisted {
+			// An unpublished job remains queued on disk for the next session.
+			if accepted && mgr.eventBus != nil && probeResult.Warning != "" {
 				_ = mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning})
 			}
+			return cfg.ID, finalFilename, nil
 		}
-
-		return cfg.ID, finalFilename, nil
+		_ = os.Remove(surgePath)
+		if err != nil {
+			return "", "", err
+		}
+		return "", "", types.ErrIDExists
 	}
 
 	return "", "", fmt.Errorf("failed to reserve unique working file for %q after %d attempts", req.URL, maxWorkingFileReservationAttempts)

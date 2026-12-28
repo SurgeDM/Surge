@@ -489,10 +489,8 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
 			}
 
 		case types.EventQueued:
-			// enqueueResolved already persisted this record synchronously (status="queued")
-			// before pool.Add, so the entry normally exists by the time we arrive here.
-			// Only write if absent to avoid regressing an already-advanced status
-			// (e.g. "downloading") when EventStarted races ahead of this event.
+			// Admission persists queued state before publishing. Keep the fallback
+			// for other producers without replacing an existing record.
 			if existing, _ := store.GetDownload(m.DownloadID); existing == nil {
 				if err := store.AddToMasterList(types.DownloadRecord{
 					ID:           m.DownloadID,
