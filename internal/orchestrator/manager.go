@@ -198,7 +198,7 @@ func (m *LifecycleManager) ApplySettings(s *config.Settings) {
 	m.settingsMu.Unlock()
 }
 
-// publishSettingsLocked updates the live snapshot and its global speed limit.
+// publishSettingsLocked updates the live snapshot and runtime settings consumers.
 // Callers hold settingsMu, except during construction before the manager is shared.
 func (m *LifecycleManager) publishSettingsLocked(next *config.Settings) {
 	var nextRate int64
@@ -212,6 +212,16 @@ func (m *LifecycleManager) publishSettingsLocked(next *config.Settings) {
 				rateChanged = err != nil || previousRate != nextRate
 			}
 		}
+	}
+	if m.pool != nil && next.Network.DefaultDownloadRateLimit != nil {
+		value := next.Network.DefaultDownloadRateLimit.Value
+		if rate, err := utils.ParseRateLimitValue(value); err == nil &&
+			(m.settings == nil || m.settings.Network.DefaultDownloadRateLimit == nil || m.settings.Network.DefaultDownloadRateLimit.Value != value) {
+			m.pool.SetDefaultDownloadRateLimit(rate)
+		}
+	}
+	if m.aggregator != nil {
+		m.aggregator.SetSettings(next)
 	}
 	m.settings = next
 	m.settingsRefreshedAt = time.Now()
@@ -359,6 +369,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 	}
 	req.Artifact = req.Artifact.Normalized()
 	settings := mgr.GetSettings()
+	runtime := settings.ToRuntimeConfig()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -374,7 +385,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		defer cancel()
 	}
 
-	probeResult, probeErr := probing.ProbeServerWithLimit(ctx, req.URL, req.Filename, req.Headers, settings.ToRuntimeConfig(), mgr.probeSem)
+	probeResult, probeErr := probing.ProbeServerWithLimit(ctx, req.URL, req.Filename, req.Headers, runtime, mgr.probeSem)
 	if probeErr != nil {
 		if err := ctx.Err(); err != nil {
 			probeErr = err
@@ -440,7 +451,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			if freeErr != nil {
 				utils.Debug("Lifecycle: free-space query failed for %s: %v (fail-open)", finalPath, freeErr)
 			} else {
-				buffer := settings.ToRuntimeConfig().GetPrecheckSafetyBuffer()
+				buffer := runtime.GetPrecheckSafetyBuffer()
 				if !utils.HasSufficientDiskSpace(probeResult.FileSize, free, buffer) {
 					utils.Debug("Lifecycle: insufficient disk for %s (size=%d free=%d buffer=%d)", finalPath, probeResult.FileSize, free, buffer)
 					return "", "", types.ErrInsufficientDiskSpace
@@ -465,7 +476,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 
 		surgePath := filepath.Join(finalPath, finalFilename) + types.IncompleteSuffix
 
-		cfg, err := mgr.buildDownloadRecord(req, requestID, finalPath, finalFilename, probeResult)
+		cfg, err := mgr.buildDownloadRecord(req, requestID, finalPath, finalFilename, probeResult, runtime)
 		if err != nil {
 			_ = os.Remove(surgePath)
 			return "", "", err
@@ -478,8 +489,6 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			URL:          req.URL,
 			DestPath:     filepath.Join(finalPath, finalFilename),
 			Mirrors:      append([]string(nil), req.Mirrors...),
-			RateLimit:    cfg.RateLimit,
-			RateLimitSet: cfg.RateLimitSet,
 			Workers:      cfg.Workers,
 			MinChunkSize: cfg.MinChunkSize,
 		}
@@ -494,6 +503,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			if mgr.beforeQueuedPersist != nil {
 				mgr.beforeQueuedPersist()
 			}
+			queuedEvent.RateLimit, queuedEvent.RateLimitSet = progress.CfgProgress(cfg).GetRateLimit()
 			if err := store.InsertToMasterList(ctx, types.DownloadRecord{Artifact: cfg.Artifact,
 				ID:           queuedEvent.DownloadID,
 				URL:          queuedEvent.URL,
@@ -517,6 +527,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 				if mgr.beforeQueuedPublish != nil {
 					mgr.beforeQueuedPublish()
 				}
+				queuedEvent.RateLimit, queuedEvent.RateLimitSet = progress.CfgProgress(cfg).GetRateLimit()
 				return mgr.eventBus.Publish(queuedEvent)
 			}
 			return nil
@@ -547,12 +558,11 @@ func (mgr *LifecycleManager) IsNameActive(dir, name string) bool {
 	return mgr.buildIsNameActive()(dir, name)
 }
 
-func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID string, finalPath string, finalFilename string, probeResult *probing.ProbeResult) (*types.DownloadRecord, error) {
+func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID string, finalPath string, finalFilename string, probeResult *probing.ProbeResult, runtime *types.RuntimeConfig) (*types.DownloadRecord, error) {
 	if mgr.pool == nil {
 		return nil, types.ErrPoolNotInit
 	}
 
-	settings := mgr.GetSettings()
 	id := strings.TrimSpace(requestID)
 	if id == "" {
 		id = uuid.New().String()
@@ -565,7 +575,6 @@ func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID
 	state := progress.New(id, 0)
 	state.SetDestPath(filepath.Join(finalPath, finalFilename))
 
-	runtime := settings.ToRuntimeConfig()
 	workers := max(0, req.Workers)
 	if workers > 0 {
 		workers = min(workers, runtime.GetMaxConnectionsPerDownload())
@@ -574,15 +583,6 @@ func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID
 	minChunkSize := max(0, req.MinChunkSize)
 	if minChunkSize > 0 {
 		runtime.MinChunkSize = minChunkSize
-	}
-
-	var rateLimit int64
-	var rateLimitSet bool
-	if settings.Network.DefaultDownloadRateLimit != nil {
-		if parsed, err := utils.ParseRateLimitValue(settings.Network.DefaultDownloadRateLimit.Value); err == nil {
-			rateLimit = parsed
-			rateLimitSet = true
-		}
 	}
 
 	cfg := types.DownloadRecord{Artifact: req.Artifact,
@@ -597,8 +597,6 @@ func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID
 		IsExplicitCategory: req.IsExplicitCategory,
 		TotalSize:          probeResult.FileSize,
 		SupportsRange:      probeResult.SupportsRange,
-		RateLimit:          rateLimit,
-		RateLimitSet:       rateLimitSet,
 		Workers:            workers,
 		MinChunkSize:       minChunkSize,
 	}

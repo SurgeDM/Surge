@@ -86,11 +86,11 @@ func (s *LocalDownloadService) reloadSettings(settings *config.Settings) error {
 	if settings.Network.DefaultDownloadRateLimit.Value == previous.Network.DefaultDownloadRateLimit.Value {
 		return nil
 	}
-	pool.SetDefaultDownloadRateLimit(defaultRate)
 	var dbErrs []string
 	for _, cfg := range pool.GetAll() {
 		if !cfg.RateLimitSet {
-			if err := store.UpdateDefaultRateLimit(cfg.ID, defaultRate); err != nil {
+			// A reservation may still be in admission, or may have been removed.
+			if err := store.UpdateDefaultRateLimit(cfg.ID, defaultRate); err != nil && !errors.Is(err, types.ErrNotFound) {
 				dbErrs = append(dbErrs, fmt.Sprintf("%s: %v", cfg.ID, err))
 			}
 		}
