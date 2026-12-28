@@ -234,12 +234,7 @@ func saveStateLocked(state *types.DownloadRecord, detail DetailState) error {
 		return types.ErrMoving
 	}
 
-	dir := baseDir
-	if dir == "" {
-		return fmt.Errorf("state backend not configured")
-	}
-
-	detailPath, err := getDetailPath(dir, state.ID)
+	detailPath, err := getDetailPath(baseDir, state.ID)
 	if err != nil {
 		return err
 	}
@@ -547,9 +542,6 @@ func saveMasterListLocked(list *types.MasterList) error {
 }
 
 func saveMasterListContextLocked(ctx context.Context, list *types.MasterList) error {
-	if baseDir == "" {
-		return fmt.Errorf("state backend not configured")
-	}
 	if err := ensureDirsLocked(); err != nil {
 		return err
 	}
@@ -760,31 +752,6 @@ func readMasterListLocked(cleanupUnsupported bool) (*types.MasterList, bool, err
 	return &types.MasterList{Downloads: ms.Downloads}, needsScrub, nil
 }
 
-func RemoveFromMasterList(id string) error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return types.ErrMoving
-	}
-
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	out := []types.DownloadRecord{}
-	for _, e := range list.Downloads {
-		if e.ID != id {
-			out = append(out, e)
-		}
-	}
-	list.Downloads = out
-	if err := saveMasterListLocked(list); err != nil {
-		return err
-	}
-	delete(hookStates, id)
-	return nil
-}
-
 func GetDownload(id string) (*types.DownloadRecord, error) {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
@@ -842,31 +809,6 @@ func CheckDownloadExists(url string) (bool, error) {
 	return false, nil
 }
 
-func UpdateStatus(id string, status string) error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return types.ErrMoving
-	}
-
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	found := false
-	for i, e := range list.Downloads {
-		if e.ID == id {
-			list.Downloads[i].Status = status
-			found = true
-			break
-		}
-	}
-	if !found {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-	return saveMasterListLocked(list)
-}
-
 func UpdateURL(id string, newURL string) error {
 	masterMu.Lock()
 	defer masterMu.Unlock()
@@ -889,38 +831,6 @@ func UpdateURL(id string, newURL string) error {
 	}
 	if !found {
 		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-	return saveMasterListLocked(list)
-}
-
-func PauseAllDownloads() error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	for i, e := range list.Downloads {
-		if e.Status != "completed" {
-			list.Downloads[i].Status = "paused"
-		}
-	}
-	return saveMasterListLocked(list)
-}
-
-func ResumeAllDownloads() error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	for i, e := range list.Downloads {
-		if e.Status == "paused" {
-			list.Downloads[i].Status = "queued"
-		}
 	}
 	return saveMasterListLocked(list)
 }
