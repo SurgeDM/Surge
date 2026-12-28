@@ -63,13 +63,17 @@ func (mgr *LifecycleManager) Pause(id string) error {
 func (mgr *LifecycleManager) Cancel(id string) error {
 	unlock := mgr.lockDownload(id)
 	defer unlock()
+	if err := mgr.shutdownCtx.Err(); err != nil {
+		return err
+	}
 	if cleanup, pending := mgr.pendingRemoval(id); pending {
 		if cleanup == nil {
 			return nil
 		}
-		if err := cleanup.remove(); err != nil {
+		if err := cleanup.remove(retryFileRemoval); err != nil {
 			return err
 		}
+		cleanup.close()
 		if mgr.eventBus != nil {
 			mgr.eventBus.publishLifecycleResult(types.DownloadEvent{
 				Type: types.EventRemoved, DownloadID: id, Filename: cleanup.filename, DestPath: cleanup.destPath,
@@ -137,12 +141,16 @@ func (mgr *LifecycleManager) finishRemoval(id string, cleanup *removalCleanup) {
 	// The persistence worker can settle a removal without waiting on a command
 	// that holds the per-ID lock while publishing to the bus.
 	mgr.downloadLocksMu.Lock()
-	defer mgr.downloadLocksMu.Unlock()
 	mgr.removalVersion.Add(1)
-	if cleanup != nil {
+	retain := cleanup != nil && mgr.shutdownCtx.Err() == nil
+	if retain {
 		mgr.removals[id] = cleanup
 	} else {
 		delete(mgr.removals, id)
+	}
+	mgr.downloadLocksMu.Unlock()
+	if cleanup != nil && !retain {
+		cleanup.close()
 	}
 }
 

@@ -218,15 +218,6 @@ func resolveDestinationWithPolicy(url, candidateFilename, defaultDir string, rou
 	return destPath, finalFilename, nil
 }
 
-// RemoveIncompleteFile drops only the reserved working file, leaving any
-// promoted final file untouched.
-func RemoveIncompleteFile(destPath string) error {
-	if destPath == "" {
-		return nil
-	}
-	surgePath := destPath + types.IncompleteSuffix
-	if err := retryRemove(surgePath); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
+func retryRemove(path string) error {
+	return retryFileRemoval(path, os.Remove)
 }

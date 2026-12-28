@@ -113,6 +113,15 @@ func (mgr *LifecycleManager) Shutdown() {
 		if mgr.eventBus != nil {
 			mgr.eventBus.Shutdown()
 		}
+		mgr.downloadLocksMu.Lock()
+		removals := mgr.removals
+		mgr.removals = make(map[string]*removalCleanup)
+		mgr.downloadLocksMu.Unlock()
+		for _, cleanup := range removals {
+			if cleanup != nil {
+				cleanup.close()
+			}
+		}
 	})
 }
 

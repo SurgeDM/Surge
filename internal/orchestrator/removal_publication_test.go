@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -399,7 +400,7 @@ func TestCancelStopsQueuedTransferWhenStoreReadFails(t *testing.T) {
 }
 
 func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
-	for _, name := range []string{"original", "replacement"} {
+	for _, name := range []string{"original", "replacement", "shutdown"} {
 		t.Run(name, func(t *testing.T) {
 			root := setupEventStateDB(t)
 			bus := NewEventBus()
@@ -441,12 +442,50 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 			if saved, err := store.GetDownload(id); err != nil || saved != nil {
 				t.Fatalf("metadata survived the cleanup failure: %+v, %v", saved, err)
 			}
+			cleanup, pending := mgr.pendingRemoval(id)
+			if !pending || cleanup == nil || cleanup.file == nil {
+				t.Fatal("failed removal did not retain an open file handle")
+			}
+			handle := cleanup.file
+			if name == "shutdown" {
+				mgr.Shutdown()
+				if handle.Fd() != ^uintptr(0) {
+					t.Fatal("file handle remained open after shutdown")
+				}
+				lateCleanup, err := openRemovalCleanup(types.DownloadEvent{DestPath: path})
+				if err != nil || lateCleanup == nil {
+					t.Fatalf("open cleanup completing after shutdown: %v", err)
+				}
+				defer lateCleanup.close()
+				lateHandle := lateCleanup.file
+				mgr.finishRemoval(id, lateCleanup)
+				if lateHandle.Fd() != ^uintptr(0) {
+					t.Fatal("cleanup completing after shutdown left its file handle open")
+				}
+				if mgr.isRemoving(id) {
+					t.Fatal("late cleanup was retained after shutdown")
+				}
+				return
+			}
 			if err := mgr.Cancel(id); err == nil || !strings.Contains(err.Error(), "remove incomplete file") {
 				t.Fatalf("retry with the blocker still present = %v", err)
 			}
 			if name == "replacement" {
-				if err := os.Rename(partial, filepath.Join(root, "old-partial")); err != nil {
-					t.Fatal(err)
+				if runtime.GOOS == "windows" {
+					// Windows can keep a deleted name reserved while its handle is open.
+					if err := os.Rename(partial, filepath.Join(root, "old-partial")); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.Remove(child); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(partial); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := handle.Stat(); err != nil {
+					t.Fatalf("original file identity was lost: %v", err)
 				}
 				if err := os.WriteFile(partial, []byte("replacement"), 0600); err != nil {
 					t.Fatal(err)
@@ -468,6 +507,9 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 			if mgr.isRemoving(id) {
 				t.Fatal("successful retry retained its cleanup target")
 			}
+			if handle.Fd() != ^uintptr(0) {
+				t.Fatal("file handle remained open after successful cleanup")
+			}
 			if name == "replacement" {
 				if data, err := os.ReadFile(partial); err != nil || string(data) != "replacement" {
 					t.Fatalf("replacement file = %q, %v", data, err)
@@ -476,5 +518,42 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 				t.Fatalf("partial file survived retry: %v", err)
 			}
 		})
+	}
+}
+
+func TestPartialCleanupRechecksIdentityOnEachAttempt(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "file")
+	partial := path + types.IncompleteSuffix
+	if err := os.Mkdir(partial, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partial, "blocker"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cleanup, err := openRemovalCleanup(types.DownloadEvent{DestPath: path})
+	if err != nil || cleanup == nil {
+		t.Fatalf("open cleanup target: %v", err)
+	}
+	defer cleanup.close()
+
+	err = cleanup.remove(func(path string, attempt func(string) error) error {
+		if err := attempt(path); err == nil {
+			t.Fatal("first attempt removed a nonempty directory")
+		}
+		// Replace the path while the remover is between attempts.
+		if err := os.Rename(path, filepath.Join(root, "old-partial")); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+			return err
+		}
+		return attempt(path)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(partial); err != nil || string(data) != "replacement" {
+		t.Fatalf("replacement after retry = %q, %v", data, err)
 	}
 }

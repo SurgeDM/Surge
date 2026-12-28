@@ -2,14 +2,19 @@
 
 package orchestrator
 
-import "os"
+import (
+	"os"
+	"syscall"
+)
+
+func openWorkingFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+}
 
 func fileIdentity(path string) (os.FileInfo, error) {
 	return os.Lstat(path)
 }
 
-// retryRemove is a no-op wrapper on non-Windows platforms where file locking
-// does not prevent deletion of open files.
-func retryRemove(path string) error {
-	return os.Remove(path)
+func retryFileRemoval(path string, remove func(string) error) error {
+	return remove(path)
 }
