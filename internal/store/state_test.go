@@ -411,6 +411,75 @@ func TestDeleteState(t *testing.T) {
 	}
 }
 
+func TestRemovalKeepsCheckpointWhenMasterWriteFails(t *testing.T) {
+	for _, bulk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bulk=%t", bulk), func(t *testing.T) {
+			dir := t.TempDir()
+			Configure(filepath.Join(dir, "surge.db"))
+			t.Cleanup(CloseDB)
+			entry := types.DownloadRecord{ID: "failed", Status: "error", URL: "https://example.test/file"}
+			checkpoint := entry
+			if err := SaveDownloadFailure(entry, &checkpoint); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Skipf("cannot restrict master directory: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			if probe, err := os.CreateTemp(dir, "write-probe"); err == nil {
+				_ = probe.Close()
+				t.Skip("filesystem permits writing in the restricted master directory")
+			}
+			var err error
+			if bulk {
+				var count int64
+				count, err = RemoveFailedDownloads()
+				if count != 0 {
+					t.Fatalf("reported %d uncommitted removals", count)
+				}
+			} else {
+				err = DeleteState(entry.ID)
+			}
+			if err == nil {
+				t.Fatal("expected master write failure")
+			}
+			if state, err := LoadStateByID(entry.ID); err != nil || state == nil {
+				t.Fatalf("checkpoint lost after failed removal: %+v, %v", state, err)
+			}
+		})
+	}
+}
+
+func TestCommittedRemovalReportsCleanupFailureAndBlocksStaleIDReuse(t *testing.T) {
+	dir := t.TempDir()
+	Configure(filepath.Join(dir, "surge.db"))
+	t.Cleanup(CloseDB)
+	entry := types.DownloadRecord{ID: "reused", Status: "error"}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	detail := mustDetailPath(t, dir, entry.ID)
+	if err := os.Mkdir(detail, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(detail, "blocked"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	count, err := RemoveFailedDownloads()
+	var cleanupErr *RemovalCleanupError
+	if count != 1 || !errors.As(err, &cleanupErr) {
+		t.Fatalf("clear = %d, %v, want a committed removal and cleanup error", count, err)
+	}
+	if record, err := GetDownload(entry.ID); err != nil || record != nil {
+		t.Fatalf("removed record = %+v, %v", record, err)
+	}
+	entry.Status = "queued"
+	readRate := func() (int64, bool) { return 0, false }
+	if err := InsertToMasterList(context.Background(), entry, readRate); err == nil {
+		t.Fatal("admitted an ID whose stale detail could not be removed")
+	}
+}
+
 func TestStateOverwrite(t *testing.T) {
 	tmpDir := setupTestDB(t)
 	defer func() { _ = os.RemoveAll(tmpDir) }()
@@ -995,6 +1064,28 @@ func TestValidateIntegrity_MissingFile(t *testing.T) {
 	// Check if detail file was deleted
 	if _, err := os.Stat(mustDetailPath(t, tmpDir, entry.ID)); !os.IsNotExist(err) {
 		t.Errorf("Expected detail file to be removed, got: %v", err)
+	}
+}
+
+func TestValidateIntegrityKeepsCheckpointsWhenScanFails(t *testing.T) {
+	dir := t.TempDir()
+	Configure(filepath.Join(dir, "surge.db"))
+	t.Cleanup(CloseDB)
+	entry := types.DownloadRecord{ID: "missing", Status: "paused", DestPath: filepath.Join(dir, "missing")}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveStateWithOptions("", entry.DestPath, &entry, SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddToMasterList(types.DownloadRecord{ID: "invalid-stat", Status: "paused", DestPath: filepath.Join(dir, strings.Repeat("x", 300))}); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := ValidateIntegrity(); err == nil || count != 0 {
+		t.Fatalf("integrity scan = %d, %v, want zero committed removals and a stat error", count, err)
+	}
+	if state, err := LoadStateByID(entry.ID); err != nil || state == nil {
+		t.Fatalf("checkpoint lost after failed scan: %+v, %v", state, err)
 	}
 }
 
