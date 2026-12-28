@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -177,6 +178,13 @@ func SaveState(url string, destPath string, state *types.DownloadRecord) error {
 }
 
 func SaveStateWithOptions(url string, destPath string, state *types.DownloadRecord, opts SaveStateOptions) error {
+	detail := prepareDetail(url, state, opts)
+	masterMu.Lock()
+	defer masterMu.Unlock()
+	return saveStateLocked(state, detail)
+}
+
+func prepareDetail(url string, state *types.DownloadRecord, opts SaveStateOptions) DetailState {
 	if state.ID == "" {
 		state.ID = uuid.New().String()
 	}
@@ -213,21 +221,16 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 		state.Tasks = []types.Task{}
 	}
 
-	ds := DetailState{
+	return DetailState{
 		Version: 2,
 		State:   toPersistedDetail(state),
 	}
+}
 
-	if err := ensureDirs(); err != nil {
+func saveStateLocked(state *types.DownloadRecord, detail DetailState) error {
+	if err := ensureDirsLocked(); err != nil {
 		return err
 	}
-
-	// Acquire the write lock for both the detail write and the master list update.
-	// Snapshot baseDir here so both operations use the same directory — eliminating
-	// the race window that existed when baseDir was re-read under a separate RLock
-	// after ensureDirs() had already released its own RLock.
-	masterMu.Lock()
-	defer masterMu.Unlock()
 	if movingDownloads[state.ID] {
 		return types.ErrMoving
 	}
@@ -241,7 +244,7 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(detailPath, ds); err != nil {
+	if err := atomicWrite(detailPath, detail); err != nil {
 		return fmt.Errorf("failed to write detail state: %w", err)
 	}
 
@@ -540,6 +543,28 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 	defer notify(false)
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	return addToMasterListLocked(entry, notify)
+}
+
+// SaveDownloadFailure serializes the error row and its optional checkpoint
+// with history clearing. A checkpoint error leaves the error row available.
+func SaveDownloadFailure(entry types.DownloadRecord, snapshot *types.DownloadRecord) error {
+	var detail DetailState
+	if snapshot != nil {
+		detail = prepareDetail(snapshot.URL, snapshot, SaveStateOptions{SkipFileHash: true})
+	}
+	masterMu.Lock()
+	defer masterMu.Unlock()
+	if err := addToMasterListLocked(entry, func(bool) {}); err != nil {
+		return err
+	}
+	if snapshot != nil {
+		return saveStateLocked(snapshot, detail)
+	}
+	return nil
+}
+
+func addToMasterListLocked(entry types.DownloadRecord, notify func(bool)) error {
 	if movingDownloads[entry.ID] {
 		return types.ErrMoving
 	}
@@ -886,10 +911,10 @@ func RemoveCompletedDownloads() (int64, error) {
 }
 
 func RemoveFailedDownloads() (int64, error) {
-	return removeDownloadsByStatus("failed")
+	return removeDownloadsByStatus("error", "failed")
 }
 
-func removeDownloadsByStatus(status string) (int64, error) {
+func removeDownloadsByStatus(statuses ...string) (int64, error) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
 
@@ -901,7 +926,7 @@ func removeDownloadsByStatus(status string) (int64, error) {
 	var removedHooks []string
 	out := []types.DownloadRecord{}
 	for _, e := range list.Downloads {
-		if e.Status == status && !movingDownloads[e.ID] {
+		if slices.Contains(statuses, e.Status) && !movingDownloads[e.ID] {
 			count++
 			if hookStates[e.ID] != nil {
 				removedHooks = append(removedHooks, e.ID)

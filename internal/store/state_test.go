@@ -839,6 +839,32 @@ func TestRemoveCompletedDownloads(t *testing.T) {
 	}
 }
 
+func TestRemoveFailedDownloadsClearsCurrentAndLegacyFailures(t *testing.T) {
+	dir := t.TempDir()
+	Configure(filepath.Join(dir, "surge.db"))
+	t.Cleanup(CloseDB)
+	entry := types.DownloadRecord{ID: "current", Status: "error", URL: "https://example.test/file", DestPath: filepath.Join(dir, "file")}
+	checkpoint := entry
+	checkpoint.Headers = map[string]string{"Authorization": "test"}
+	if err := SaveDownloadFailure(entry, &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []types.DownloadRecord{{ID: "legacy", Status: "failed"}, {ID: "keep", Status: "paused"}} {
+		if err := AddToMasterList(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count, err := RemoveFailedDownloads(); err != nil || count != 2 {
+		t.Fatalf("cleared %d failures, want 2: %v", count, err)
+	}
+	if records, err := ListAllDownloads(); err != nil || len(records) != 1 || records[0].ID != "keep" {
+		t.Fatalf("remaining records = %+v, %v", records, err)
+	}
+	if _, err := LoadStateByID(entry.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failure detail survived clear: %v", err)
+	}
+}
+
 func TestMirrorsPersistence(t *testing.T) {
 	tmpDir := setupTestDB(t)
 	defer func() { _ = os.RemoveAll(tmpDir) }()

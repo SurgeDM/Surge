@@ -139,15 +139,12 @@ func persistErrorSnapshot(event types.DownloadEvent, existing *types.DownloadRec
 	} else {
 		entry.URLHash = store.URLHash(snapshot.URL)
 	}
-	if err := store.AddToMasterList(entry); err != nil {
-		utils.Debug("Lifecycle: Failed to persist error state: %v", err)
-	}
+	var checkpoint *types.DownloadRecord
 	if snapshot.DestPath != "" && snapshot.URL != "" {
-		if err := store.SaveStateWithOptions(snapshot.URL, snapshot.DestPath, &snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
-			utils.Debug("Lifecycle: Failed to persist error detail state: %v", err)
-		}
-	} else {
-		utils.Debug("Lifecycle: Skipping SaveState on error for %s: destPath=%q host=%q", event.DownloadID, snapshot.DestPath, utils.URLHostForLog(snapshot.URL))
+		checkpoint = &snapshot
+	}
+	if err := store.SaveDownloadFailure(entry, checkpoint); err != nil {
+		utils.Debug("Lifecycle: Failed to persist error state for %s: %v", event.DownloadID, err)
 	}
 }
 
