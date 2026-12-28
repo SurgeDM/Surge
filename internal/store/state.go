@@ -596,6 +596,7 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 	return saveMasterListLocked(list)
 }
 
+// InsertToMasterList saves a new download and its optional header snapshot.
 func InsertToMasterList(entry types.DownloadRecord) error {
 	masterMu.Lock()
 	defer masterMu.Unlock()
@@ -616,8 +617,34 @@ func InsertToMasterList(entry types.DownloadRecord) error {
 			return types.ErrIDExists
 		}
 	}
+
+	var detailPath string
+	if len(entry.Headers) > 0 {
+		if err := ensureDirsLocked(); err != nil {
+			return err
+		}
+		detailPath, err = getDetailPath(baseDir, entry.ID)
+		if err != nil {
+			return err
+		}
+		detail := toPersistedDetail(&entry)
+		detail.CreatedAt = time.Now().Unix()
+		detail.PausedAt = detail.CreatedAt
+		if err := atomicWrite(detailPath, DetailState{Version: 2, State: detail}); err != nil {
+			return fmt.Errorf("persist queued download headers: %w", err)
+		}
+	}
+
 	list.Downloads = append(list.Downloads, entry)
-	return saveMasterListLocked(list)
+	if err := saveMasterListLocked(list); err != nil {
+		if detailPath != "" {
+			if removeErr := os.Remove(detailPath); removeErr != nil {
+				return errors.Join(err, fmt.Errorf("remove uncommitted download detail: %w", removeErr))
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func loadMasterListUnlocked() (*types.MasterList, error) {

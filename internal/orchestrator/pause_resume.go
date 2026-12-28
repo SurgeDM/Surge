@@ -15,6 +15,9 @@ import (
 
 // Pause pauses an active download.
 func (mgr *LifecycleManager) Pause(id string) error {
+	unlock := mgr.lockDownload(id)
+	defer unlock()
+
 	if store.IsMoving(id) {
 		return types.ErrMoving
 	}

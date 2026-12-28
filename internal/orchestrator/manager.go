@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	neturl "net/url"
 	"os"
@@ -476,11 +475,8 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		unlock := mgr.lockDownload(cfg.ID)
 		defer unlock()
 
-		// Reject duplicates and shutdown before touching persistence or publishing.
-		// Persistence runs under the scheduler lock; the queued event is
-		// published only after AddWithPreparation returns so Publish
-		// backpressure cannot stall the lock, and EventStarted may arrive first.
-		accepted, err := mgr.pool.AddWithPreparation(*cfg, func() error {
+		var persisted bool
+		accepted, err := mgr.pool.AddWithBeforeStart(*cfg, func() error {
 			if mgr.beforeQueuedPersist != nil {
 				mgr.beforeQueuedPersist()
 			}
@@ -490,38 +486,19 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 				URLHash:      store.URLHash(queuedEvent.URL),
 				DestPath:     queuedEvent.DestPath,
 				Filename:     queuedEvent.Filename,
-				Mirrors:      append([]string(nil), queuedEvent.Mirrors...),
+				Mirrors:      queuedEvent.Mirrors,
 				Status:       "queued",
+				TotalSize:    cfg.TotalSize,
 				RateLimit:    queuedEvent.RateLimit,
 				RateLimitSet: queuedEvent.RateLimitSet,
 				Workers:      queuedEvent.Workers,
 				MinChunkSize: queuedEvent.MinChunkSize,
+				Headers:      cfg.Headers,
 			}); err != nil {
 				utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
 				return fmt.Errorf("persist queued download: %w", err)
 			}
-			if len(cfg.Headers) > 0 {
-				snapshot := &types.DownloadRecord{Artifact: cfg.Artifact,
-					ID:           cfg.ID,
-					URL:          cfg.URL,
-					DestPath:     queuedEvent.DestPath,
-					Filename:     cfg.Filename,
-					TotalSize:    cfg.TotalSize,
-					Status:       "queued",
-					Mirrors:      append([]string(nil), cfg.Mirrors...),
-					RateLimit:    cfg.RateLimit,
-					RateLimitSet: cfg.RateLimitSet,
-					Workers:      cfg.Workers,
-					MinChunkSize: cfg.MinChunkSize,
-					Headers:      maps.Clone(cfg.Headers),
-				}
-				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
-					if rollbackErr := store.DeleteState(cfg.ID); rollbackErr != nil {
-						utils.Debug("Lifecycle: Failed to roll back queued download after header persistence failure: %v", rollbackErr)
-					}
-					return fmt.Errorf("persist queued download headers: %w", err)
-				}
-			}
+			persisted = true
 			return nil
 		})
 		if err != nil {
@@ -529,6 +506,10 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 			return "", "", err
 		}
 		if !accepted {
+			if persisted {
+				// Shutdown removed the reservation. The saved job can start next session.
+				return cfg.ID, finalFilename, nil
+			}
 			_ = os.Remove(surgePath)
 			return "", "", types.ErrIDExists
 		}
