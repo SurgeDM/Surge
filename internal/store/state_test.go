@@ -828,6 +828,44 @@ func TestListAllDownloadsDoesNotRewriteMasterState(t *testing.T) {
 	}
 }
 
+func TestCleanMasterReadsAndUnchangedSummaryDoNotRewriteHistory(t *testing.T) {
+	dir := t.TempDir()
+	Configure(filepath.Join(dir, "surge.db"))
+	t.Cleanup(CloseDB)
+	entry := types.DownloadRecord{ID: "unchanged", Status: "paused", URL: "https://example.test/file"}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	wantTime := time.Unix(1600000000, 0)
+	master := getMasterPath()
+	if err := os.Chtimes(master, wantTime, wantTime); err != nil {
+		t.Fatal(err)
+	}
+	if paused, err := LoadPausedDownloads(); err != nil || len(paused) != 1 {
+		t.Fatalf("paused history = %+v, %v", paused, err)
+	}
+	if _, err := LoadCompletedDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := CheckDownloadExists(entry.URL); err != nil || !exists {
+		t.Fatalf("duplicate lookup = %v, %v", exists, err)
+	}
+	entry.ChunkBitmap = []byte{1}
+	if err := SaveStateWithOptions(entry.URL, entry.DestPath, &entry, SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(wantTime) {
+		t.Fatalf("clean master history was rewritten: mtime %v", info.ModTime())
+	}
+	if state, err := LoadStateByID(entry.ID); err != nil || state == nil || !bytes.Equal(state.ChunkBitmap, entry.ChunkBitmap) {
+		t.Fatalf("detail update = %+v, %v", state, err)
+	}
+}
+
 func TestListAllDownloadsUnsupportedVersionPreservesMasterState(t *testing.T) {
 	tmpDir := setupTestDB(t)
 	defer func() { _ = os.RemoveAll(tmpDir) }()
