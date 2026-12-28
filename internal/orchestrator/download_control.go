@@ -70,13 +70,13 @@ func (mgr *LifecycleManager) Cancel(id string) error {
 		return types.ErrMoving
 	}
 
-	entry, err := store.GetDownload(id)
-	if err != nil {
-		return err
-	}
 	var result types.CancelResult
 	if mgr.pool != nil {
 		result = mgr.pool.Cancel(id)
+	}
+	entry, err := store.GetDownload(id)
+	if err != nil {
+		return err
 	}
 	if !result.Found && entry == nil {
 		return nil

@@ -372,3 +372,26 @@ func TestCancelReportsPublicationFailure(t *testing.T) {
 		t.Fatal("failed publication left the removal pending")
 	}
 }
+
+func TestCancelStopsQueuedTransferWhenStoreReadFails(t *testing.T) {
+	root := setupEventStateDB(t)
+	if err := os.WriteFile(filepath.Join(root, "master.gob"), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pool := scheduler.New(nil, 1)
+	mgr := NewLifecycleManager(pool, nil, nil)
+	defer mgr.Shutdown()
+
+	const id = "cancel-corrupt-store"
+	// Keep the transfer reserved but unrunnable until Cancel has been checked.
+	accepted, err := pool.AddWithBeforeStart(types.DownloadRecord{ID: id}, func() error {
+		cancelErr := mgr.Cancel(id)
+		if status := pool.GetStatus(id); status != nil {
+			t.Errorf("transfer survived failed store read: %+v", status)
+		}
+		return cancelErr
+	})
+	if accepted || err == nil {
+		t.Fatalf("accepted = %t, error = %v; want a store read error", accepted, err)
+	}
+}
