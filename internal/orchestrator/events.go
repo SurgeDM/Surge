@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"syscall"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/config"
@@ -16,8 +15,6 @@ import (
 var (
 	renameArtifactNoReplace    = utils.RenameNoReplace
 	removeCompletedWorkingFile = retryRemove
-	renameCompletedFile        = retryRename
-	copyCompletedFile          = utils.CopyFile
 	notify                     = utils.Notify
 )
 
@@ -65,31 +62,6 @@ func isTaskBackedResumeSnapshot(rec types.DownloadRecord) bool {
 		}
 	}
 	return true
-}
-
-func finalizeCompletedFile(finalPath string) error {
-	if finalPath == "" {
-		return fmt.Errorf("missing destination path for completed download")
-	}
-
-	surgePath := finalPath + types.IncompleteSuffix
-	if err := renameCompletedFile(surgePath, finalPath); err != nil {
-		if errors.Is(err, syscall.EXDEV) {
-			if err := copyCompletedFile(surgePath, finalPath); err != nil {
-				_ = os.Remove(finalPath)
-				return fmt.Errorf("copy completed file: %w", err)
-			}
-			if err := retryRemove(surgePath); err != nil {
-				return fmt.Errorf("remove copied working file: %w", err)
-			}
-			return nil
-		}
-		if _, statErr := os.Stat(finalPath); statErr == nil {
-			return nil
-		}
-		return err
-	}
-	return nil
 }
 
 // StartEventWorker listens to engine events and handles database persistence
@@ -675,9 +647,6 @@ func artifactErrorCode(err error) string {
 func finalizeArtifact(path string, policy types.ArtifactPolicy) error {
 	if policy.ExpectedSHA256 != "" && (policy.Verification != "verified" || policy.SHA256 != policy.ExpectedSHA256) {
 		return types.ErrIntegrityMismatch
-	}
-	if policy.OnExists == "" && policy.ExpectedSHA256 == "" {
-		return finalizeCompletedFile(path)
 	}
 	if path == "" {
 		return fmt.Errorf("missing artifact path")

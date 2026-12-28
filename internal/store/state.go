@@ -1036,9 +1036,13 @@ func ValidateIntegrity() (int, error) {
 		}
 	}
 
+	finalPaths := make(map[string]struct{})
+	for _, entry := range list.Downloads {
+		if entry.DestPath != "" {
+			finalPaths[filepath.Clean(entry.DestPath)] = struct{}{}
+		}
+	}
 	removed := 0
-	expectedSurgePaths := make(map[string]struct{})
-	candidateDirs := make(map[string]struct{})
 
 	var out []types.DownloadRecord
 
@@ -1047,11 +1051,6 @@ func ValidateIntegrity() (int, error) {
 		if e.DestPath == "" {
 			out = append(out, e)
 			continue
-		}
-
-		candidateDirs[filepath.Dir(e.DestPath)] = struct{}{}
-		if e.Status != "completed" {
-			expectedSurgePaths[e.DestPath+types.IncompleteSuffix] = struct{}{}
 		}
 
 		if e.Status == "paused" || e.Status == "queued" {
@@ -1080,7 +1079,9 @@ func ValidateIntegrity() (int, error) {
 				if !matches {
 					// File has been tampered with - remove entry and corrupted file
 					utils.Debug("Integrity: hash mismatch for %s (expected %s), removing", surgePath, ds.State.FileHash)
-					_ = utils.RemoveFile(surgePath)
+					if _, isFinalPath := finalPaths[filepath.Clean(surgePath)]; !isFinalPath {
+						_ = utils.RemoveFile(surgePath)
+					}
 					_ = utils.RemoveFile(detailPath)
 					removed++
 					continue
@@ -1095,32 +1096,6 @@ func ValidateIntegrity() (int, error) {
 	if removed > 0 {
 		if err := saveMasterListLocked(list); err != nil {
 			return removed, err
-		}
-	}
-
-	// Remove orphan .surge files that no longer have matching entries.
-	for dir := range candidateDirs {
-		files, err := os.ReadDir(dir)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return removed, fmt.Errorf("failed to read directory %s: %w", dir, err)
-		}
-		for _, f := range files {
-			if f.IsDir() {
-				continue
-			}
-			name := f.Name()
-			if !strings.HasSuffix(name, types.IncompleteSuffix) {
-				continue
-			}
-			surgePath := filepath.Join(dir, name)
-			if _, ok := expectedSurgePaths[surgePath]; ok {
-				continue
-			}
-			_ = utils.RemoveFile(surgePath)
-			utils.Debug("Integrity: removed orphan .surge file %s", surgePath)
 		}
 	}
 
