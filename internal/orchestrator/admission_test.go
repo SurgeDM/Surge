@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,5 +252,83 @@ func TestEnqueue_PersistenceDoesNotHoldSchedulerLock(t *testing.T) {
 	case <-read:
 	case <-time.After(time.Second):
 		t.Fatal("queued persistence blocked an unrelated scheduler read")
+	}
+}
+
+func TestEnqueue_PublishesQueuedBeforeStarted(t *testing.T) {
+	mgr, server, destDir := setupPrecheckTest(t, 0)
+	events, unsubscribe := mgr.eventBus.Subscribe()
+	t.Cleanup(unsubscribe)
+
+	publishing, release := make(chan struct{}), make(chan struct{})
+	releasePublication := sync.OnceFunc(func() { close(release) })
+	mgr.beforeQueuedPublish = func() { close(publishing); <-release }
+	const id = "queued-first"
+	const otherID = "other-job"
+	finished := make(chan struct{})
+	var enqueueErr error
+	go func() {
+		defer close(finished)
+		_, _, enqueueErr = mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL: server.URL, Path: destDir, Filename: "queued.bin",
+		}, id)
+	}()
+	defer func() {
+		releasePublication()
+		<-finished
+		if enqueueErr != nil {
+			t.Errorf("enqueue failed: %v", enqueueErr)
+		}
+	}()
+	deadline := time.After(5 * time.Second)
+	select {
+	case <-publishing:
+	case <-deadline:
+		t.Fatal("enqueue did not reach queued publication")
+	}
+
+	// The single worker can start this later job while the first publication is gated.
+	if err := precreateWorkingFile(destDir, "other.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.pool.Add(types.DownloadRecord{
+		ID: otherID, URL: server.URL + "/other", OutputPath: destDir, Filename: "other.bin",
+		ProgressCh: mgr.eventBus.InputCh, ProgressState: progress.New(otherID, 0),
+	}) {
+		t.Fatal("scheduler refused the unrelated job")
+	}
+	nextEvent := func() types.DownloadEvent {
+		select {
+		case event, ok := <-events:
+			if !ok {
+				t.Fatal("event subscription closed")
+			}
+			return event
+		case <-deadline:
+			t.Fatal("timed out waiting for download events")
+			return types.DownloadEvent{}
+		}
+	}
+	for {
+		event := nextEvent()
+		if event.DownloadID == id && event.Type == types.EventStarted {
+			t.Fatal("download started while its queued publication was blocked")
+		}
+		if event.DownloadID == otherID && event.Type == types.EventStarted {
+			break
+		}
+	}
+	releasePublication()
+	for _, want := range []types.EventType{types.EventQueued, types.EventStarted} {
+		for {
+			event := nextEvent()
+			if event.DownloadID != id || (event.Type != types.EventQueued && event.Type != types.EventStarted) {
+				continue
+			}
+			if event.Type != want {
+				t.Fatalf("got %v, want %v", event.Type, want)
+			}
+			break
+		}
 	}
 }
