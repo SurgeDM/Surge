@@ -54,14 +54,6 @@ func postDownloadProcess(command, destPath string) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
-func runPostDownload(command, destPath string) error {
-	cmd, err := postDownloadProcess(command, destPath)
-	if err != nil {
-		return err
-	}
-	return cmd.Run()
-}
-
 func (mgr *LifecycleManager) startPostDownload(command, path, id string) {
 	if command == "" || path == "" {
 		return

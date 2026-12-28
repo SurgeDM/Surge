@@ -63,12 +63,16 @@ func (pa *ProgressAggregator) getSpeedEmaAlpha() float64 {
 	return alpha
 }
 
+type progressSample struct {
+	speed         float64
+	chunkSnapshot time.Time
+	downloaded    int64
+	updatedAt     time.Time
+}
+
 func (pa *ProgressAggregator) reportProgressLoop() {
 	defer pa.wg.Done()
-	lastSpeeds := make(map[string]float64)
-	lastChunkSnapshot := make(map[string]time.Time)
-	lastDownloaded := make(map[string]int64)
-	lastUpdateTime := make(map[string]time.Time)
+	samples := make(map[string]progressSample)
 	ticker := time.NewTicker(ReportInterval)
 	defer ticker.Stop()
 
@@ -83,10 +87,7 @@ func (pa *ProgressAggregator) reportProgressLoop() {
 			continue
 		}
 		if !pa.eventBus.HasObservers() {
-			clear(lastSpeeds)
-			clear(lastChunkSnapshot)
-			clear(lastDownloaded)
-			clear(lastUpdateTime)
+			clear(samples)
 			continue
 		}
 		alpha := pa.getSpeedEmaAlpha()
@@ -95,43 +96,38 @@ func (pa *ProgressAggregator) reportProgressLoop() {
 		activeConfigs := pa.pool.GetAll()
 
 		for _, cfg := range activeConfigs {
-			if cfg.ProgressState == nil || progress.CfgProgress(&cfg).IsPaused() || progress.CfgProgress(&cfg).Done.Load() {
-				delete(lastSpeeds, cfg.ID)
-				delete(lastChunkSnapshot, cfg.ID)
-				delete(lastDownloaded, cfg.ID)
-				delete(lastUpdateTime, cfg.ID)
+			state := progress.CfgProgress(&cfg)
+			if cfg.ProgressState == nil || state.IsPaused() || state.Done.Load() {
+				delete(samples, cfg.ID)
 				continue
 			}
 
-			downloaded, total, totalElapsed, _, connections, sessionStart := progress.CfgProgress(&cfg).GetProgress()
+			downloaded, total, totalElapsed, _, connections, sessionStart := state.GetProgress()
 			sessionDownloaded := downloaded - sessionStart
 
 			var instantSpeed float64
-			prevDownloaded, hasPrev := lastDownloaded[cfg.ID]
-			prevUpdate := lastUpdateTime[cfg.ID]
-
-			if hasPrev && !prevUpdate.IsZero() {
-				deltaDownloaded := sessionDownloaded - prevDownloaded
-				deltaElapsed := time.Since(prevUpdate).Seconds()
+			sample := samples[cfg.ID]
+			if !sample.updatedAt.IsZero() {
+				deltaDownloaded := sessionDownloaded - sample.downloaded
+				deltaElapsed := time.Since(sample.updatedAt).Seconds()
 				if deltaElapsed > 0 && deltaDownloaded >= 0 {
 					instantSpeed = float64(deltaDownloaded) / deltaElapsed
 				}
 			}
+			sample.downloaded = sessionDownloaded
+			sample.updatedAt = time.Now()
 
-			lastDownloaded[cfg.ID] = sessionDownloaded
-			lastUpdateTime[cfg.ID] = time.Now()
-
-			lastSpeed := lastSpeeds[cfg.ID]
+			lastSpeed := sample.speed
 			var currentSpeed float64
 			if lastSpeed == 0 && instantSpeed > 0 {
 				currentSpeed = instantSpeed
 			} else if lastSpeed > 0 {
 				currentSpeed = alpha*instantSpeed + (1-alpha)*lastSpeed
 			}
-			lastSpeeds[cfg.ID] = currentSpeed
+			sample.speed = currentSpeed
 
 			phase := "downloading"
-			if progress.CfgProgress(&cfg).Verifying.Load() {
+			if state.Verifying.Load() {
 				phase = "verifying"
 				currentSpeed = 0
 			}
@@ -143,21 +139,22 @@ func (pa *ProgressAggregator) reportProgressLoop() {
 				Speed:       currentSpeed,
 				Elapsed:     totalElapsed,
 				Connections: int(connections),
-				RateLimited: progress.CfgProgress(&cfg).RateLimited.Load(),
+				RateLimited: state.RateLimited.Load(),
 			}
 
-			if time.Since(lastChunkSnapshot[cfg.ID]) >= 500*time.Millisecond {
-				bitmap, width, _, chunkSize, chunkProgress := progress.CfgProgress(&cfg).GetBitmapSnapshot(true)
+			if time.Since(sample.chunkSnapshot) >= 500*time.Millisecond {
+				bitmap, width, _, chunkSize, chunkProgress := state.GetBitmapSnapshot(true)
 				if width > 0 && len(bitmap) > 0 {
 					msg.ChunkBitmap = bitmap
 					msg.BitmapWidth = width
 					msg.ChunkSize = chunkSize
 					msg.ChunkProgress = chunkProgress
-					msg.CompletedRanges = progress.CfgProgress(&cfg).Bitmap.GetCompletedRanges()
-					lastChunkSnapshot[cfg.ID] = time.Now()
+					msg.CompletedRanges = state.Bitmap.GetCompletedRanges()
+					sample.chunkSnapshot = time.Now()
 				}
 			}
 
+			samples[cfg.ID] = sample
 			batch = append(batch, msg)
 		}
 
