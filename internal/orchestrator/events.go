@@ -22,7 +22,11 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
 		case types.EventError:
 			mgr.handleError(event)
 		case types.EventRemoved:
-			mgr.handleRemoval(event)
+			mgr.handleRemoval(event, func(result types.DownloadEvent) {
+				if mgr.eventBus != nil {
+					mgr.eventBus.publishLifecycleResult(result)
+				}
+			})
 		case types.EventQueued:
 			persistQueued(event)
 		}
@@ -100,18 +104,20 @@ func (mgr *LifecycleManager) handleError(event types.DownloadEvent) {
 	}
 }
 
-func (mgr *LifecycleManager) handleRemoval(event types.DownloadEvent) {
-	defer mgr.finishRemoval(event.DownloadID)
+func (mgr *LifecycleManager) handleRemoval(event types.DownloadEvent, publish func(types.DownloadEvent)) {
 	if err := persistRemoval(event); err != nil {
+		// An observer can retry as soon as it receives the failure.
+		mgr.finishRemoval(event.DownloadID)
 		utils.Debug("Lifecycle: Failed to remove download %s: %v", event.DownloadID, err)
-		event = types.DownloadEvent{
+		publish(types.DownloadEvent{
 			Type: types.EventSystem, DownloadID: event.DownloadID,
 			Message: err.Error(), ResyncRequired: true,
-		}
+		})
+		return
 	}
-	if mgr.eventBus != nil {
-		mgr.eventBus.publishLifecycleResult(event)
-	}
+	// Publish the old job's removal before allowing its ID to be reused.
+	defer mgr.finishRemoval(event.DownloadID)
+	publish(event)
 }
 
 func persistRemoval(event types.DownloadEvent) error {

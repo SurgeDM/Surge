@@ -324,10 +324,12 @@ func TestRemovalSettlesBeforeObserverNotification(t *testing.T) {
 			if fail {
 				store.CloseDB()
 			}
-			events := make(chan types.DownloadEvent, 1)
-			events <- event
-			close(events)
-			mgr.StartEventWorker(events)
+			mgr.handleRemoval(event, func(result types.DownloadEvent) {
+				if pending := mgr.isRemoving(id); pending != !fail {
+					t.Errorf("removal pending at publication = %t, want %t", pending, !fail)
+				}
+				bus.publishLifecycleResult(result)
+			})
 			result := receive(observer)
 			if fail {
 				if result.Type != types.EventSystem || !result.ResyncRequired || !strings.Contains(result.Message, "delete download state") {
