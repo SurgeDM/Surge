@@ -249,13 +249,19 @@ func saveStateLocked(state *types.DownloadRecord, detail DetailState) error {
 	}
 
 	// Update the lightweight index (MasterList)
-	list, err := loadMasterListUnlocked()
+	list, needsScrub, err := readMasterListLocked(true)
 	if err != nil {
 		return fmt.Errorf("failed to load master list: %w", err)
 	}
 	found := false
 	for i, e := range list.Downloads {
 		if e.ID == state.ID {
+			if !needsScrub && e.URL == state.URL && e.DestPath == state.DestPath &&
+				e.Filename == state.Filename && e.TotalSize == state.TotalSize &&
+				e.Downloaded == state.Downloaded && e.TimeTaken == state.Elapsed/int64(time.Millisecond) &&
+				e.Workers == state.Workers && e.MinChunkSize == state.MinChunkSize {
+				return nil
+			}
 			list.Downloads[i].URL = state.URL
 			list.Downloads[i].DestPath = state.DestPath
 			list.Downloads[i].Filename = state.Filename
@@ -511,24 +517,21 @@ func LoadMasterList() (*types.MasterList, error) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
 
-	list, err := loadMasterListUnlocked()
+	list, needsScrub, err := readMasterListLocked(true)
 	if err != nil {
 		return nil, err
 	}
-	if baseDir == "" {
-		return list, nil
-	}
-	if _, err := os.Stat(getMasterPath()); err == nil {
+	if needsScrub {
 		if err := saveMasterListLocked(list); err != nil {
 			return nil, err
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
 	}
 	return list, nil
 }
 
-func sanitizeMasterDownload(download *types.DownloadRecord) {
+func sanitizeMasterDownload(download *types.DownloadRecord) bool {
+	needsScrub := download.Headers != nil || download.ProgressState != nil || download.Runtime != nil ||
+		download.IsResume || download.IsExplicitCategory || download.SupportsRange
 	download.Headers = nil
 	download.ProgressCh = nil
 	download.ProgressState = nil
@@ -537,6 +540,7 @@ func sanitizeMasterDownload(download *types.DownloadRecord) {
 	download.IsResume = false
 	download.IsExplicitCategory = false
 	download.SupportsRange = false
+	return needsScrub
 }
 
 func saveMasterListLocked(list *types.MasterList) error {
@@ -722,41 +726,46 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 }
 
 func loadMasterListUnlocked() (*types.MasterList, error) {
-	return loadMasterListWithUnsupportedVersionCleanupUnlocked(true)
+	list, _, err := readMasterListLocked(true)
+	return list, err
 }
 
 func loadMasterListReadOnlyUnlocked() (*types.MasterList, error) {
-	return loadMasterListWithUnsupportedVersionCleanupUnlocked(false)
+	list, _, err := readMasterListLocked(false)
+	return list, err
 }
 
-func loadMasterListWithUnsupportedVersionCleanupUnlocked(cleanupUnsupported bool) (*types.MasterList, error) {
+func readMasterListLocked(cleanupUnsupported bool) (*types.MasterList, bool, error) {
 	if baseDir == "" {
-		return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
+		return &types.MasterList{Downloads: []types.DownloadRecord{}}, false, nil
 	}
 	var ms MasterState
 	if err := loadGob(getMasterPath(), &ms); err != nil {
 		if os.IsNotExist(err) {
-			return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
+			return &types.MasterList{Downloads: []types.DownloadRecord{}}, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if ms.Version != 2 {
+		list := &types.MasterList{Downloads: []types.DownloadRecord{}}
 		if cleanupUnsupported {
 			utils.Debug("Master list has unsupported version %d (expected 2), deleting to start fresh", ms.Version)
-			_ = os.Remove(getMasterPath())
-		} else {
-			utils.Debug("Master list has unsupported version %d (expected 2), leaving it untouched during read-only access", ms.Version)
+			err := os.Remove(getMasterPath())
+			// A migrating load falls back to replacing a file it could not remove.
+			return list, err != nil && !os.IsNotExist(err), nil
 		}
-		return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
+		utils.Debug("Master list has unsupported version %d (expected 2), leaving it untouched during read-only access", ms.Version)
+		return list, false, nil
 	}
+	needsScrub := false
 	for index := range ms.Downloads {
-		sanitizeMasterDownload(&ms.Downloads[index])
+		needsScrub = sanitizeMasterDownload(&ms.Downloads[index]) || needsScrub
 		if ms.Downloads[index].CategoryAssigned && ms.Downloads[index].CategoryOverride == nil {
 			empty := ""
 			ms.Downloads[index].CategoryOverride = &empty
 		}
 	}
-	return &types.MasterList{Downloads: ms.Downloads}, nil
+	return &types.MasterList{Downloads: ms.Downloads}, needsScrub, nil
 }
 
 func RemoveFromMasterList(id string) error {
