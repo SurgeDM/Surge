@@ -390,6 +390,28 @@ func (p *Scheduler) GetAll() []types.DownloadRecord {
 	return configs
 }
 
+// RunningTransfer is the state needed for progress reporting.
+type RunningTransfer struct {
+	ID       string
+	Progress *progress.DownloadProgress
+}
+
+// RunningTransfers snapshots progress sources without copying queued records.
+func (p *Scheduler) RunningTransfers() []RunningTransfer {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	transfers := make([]RunningTransfer, 0, min(len(p.downloads), p.maxDownloads))
+	for id, active := range p.downloads {
+		if active.running.Load() {
+			if state := progress.CfgProgress(&active.config); state != nil {
+				transfers = append(transfers, RunningTransfer{ID: id, Progress: state})
+			}
+		}
+	}
+	return transfers
+}
+
 // Pause pauses a specific download by ID. A queued download is removed before a
 // worker can start it; an in-flight worker will observe its removal and balance
 // the wait group itself. No lifecycle events are emitted by the scheduler.

@@ -2,11 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/config"
-	"github.com/SurgeDM/Surge/internal/progress"
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/types"
 )
@@ -92,13 +92,13 @@ func (pa *ProgressAggregator) reportProgressLoop() {
 		}
 		alpha := pa.getSpeedEmaAlpha()
 
-		var batch []types.DownloadEvent
-		activeConfigs := pa.pool.GetAll()
+		tickStarted := time.Now()
+		transfers := pa.pool.RunningTransfers()
+		batch := make([]types.DownloadEvent, 0, len(transfers))
 
-		for _, cfg := range activeConfigs {
-			state := progress.CfgProgress(&cfg)
-			if cfg.ProgressState == nil || state.IsPaused() || state.Done.Load() {
-				delete(samples, cfg.ID)
+		for _, transfer := range transfers {
+			state := transfer.Progress
+			if state.IsPaused() || state.Done.Load() {
 				continue
 			}
 
@@ -106,7 +106,7 @@ func (pa *ProgressAggregator) reportProgressLoop() {
 			sessionDownloaded := downloaded - sessionStart
 
 			var instantSpeed float64
-			sample := samples[cfg.ID]
+			sample := samples[transfer.ID]
 			if !sample.updatedAt.IsZero() {
 				deltaDownloaded := sessionDownloaded - sample.downloaded
 				deltaElapsed := time.Since(sample.updatedAt).Seconds()
@@ -133,7 +133,7 @@ func (pa *ProgressAggregator) reportProgressLoop() {
 			}
 			msg := types.DownloadEvent{Phase: phase,
 				Type:        types.EventProgress,
-				DownloadID:  cfg.ID,
+				DownloadID:  transfer.ID,
 				Downloaded:  downloaded,
 				Total:       total,
 				Speed:       currentSpeed,
@@ -154,9 +154,13 @@ func (pa *ProgressAggregator) reportProgressLoop() {
 				}
 			}
 
-			samples[cfg.ID] = sample
+			samples[transfer.ID] = sample
 			batch = append(batch, msg)
 		}
+
+		maps.DeleteFunc(samples, func(_ string, sample progressSample) bool {
+			return sample.updatedAt.Before(tickStarted)
+		})
 
 		if len(batch) > 0 {
 			_ = pa.eventBus.Publish(types.DownloadEvent{Type: types.EventBatchProgress, BatchEvents: batch})
