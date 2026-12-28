@@ -1158,26 +1158,28 @@ func TestValidateIntegrity_QueuedWithoutPartialFileRemoved(t *testing.T) {
 	}
 }
 
-func TestValidateIntegrity_DeletesOrphanSurgeFile(t *testing.T) {
+func TestValidateIntegrity_PreservesCompletedAndUntrackedSurgeFiles(t *testing.T) {
 	tmpDir := setupTestDB(t)
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	defer CloseDB()
 
-	// Seed one normal completed entry so tmpDir is a known download directory.
+	completedPath := filepath.Join(tmpDir, "completed.surge")
 	if err := AddToMasterList(types.DownloadRecord{
 		ID:          "integrity-known-dir",
-		URL:         "https://example.com/known.zip",
-		DestPath:    filepath.Join(tmpDir, "known.zip"),
-		Filename:    "known.zip",
+		URL:         "https://example.com/completed.surge",
+		DestPath:    completedPath,
+		Filename:    "completed.surge",
 		Status:      "completed",
 		CompletedAt: time.Now().Unix(),
 	}); err != nil {
 		t.Fatalf("AddToMasterList failed: %v", err)
 	}
 
-	orphanPath := filepath.Join(tmpDir, "orphan.bin"+types.IncompleteSuffix)
-	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o644); err != nil {
-		t.Fatalf("failed to create orphan .surge file: %v", err)
+	untrackedPath := filepath.Join(tmpDir, "untracked.surge")
+	for _, path := range []string{completedPath, untrackedPath} {
+		if err := os.WriteFile(path, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	removed, err := ValidateIntegrity()
@@ -1188,8 +1190,33 @@ func TestValidateIntegrity_DeletesOrphanSurgeFile(t *testing.T) {
 		t.Errorf("ValidateIntegrity removed = %d, want 0 (no paused/queued DB entries removed)", removed)
 	}
 
-	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
-		t.Errorf("orphan .surge file should be removed, stat err: %v", err)
+	for _, path := range []string{completedPath, untrackedPath} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+			t.Errorf("%s: got %q, %v; want original contents", path, data, err)
+		}
+	}
+}
+
+func TestValidateIntegrity_SkipsLegacyInvalidID(t *testing.T) {
+	dir := setupTestDB(t)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(CloseDB)
+	for _, id := range []string{"legacy/id", "missing-partial"} {
+		if err := AddToMasterList(types.DownloadRecord{ID: id, Status: "queued", DestPath: filepath.Join(dir, "missing.bin")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed, err := ValidateIntegrity(); err != nil || removed != 1 {
+		t.Fatalf("ValidateIntegrity removed %d, err=%v; want the valid ID with a missing working file removed", removed, err)
+	}
+	if jobs, err := LoadPausedDownloads(); err != nil || len(jobs) != 0 {
+		t.Fatalf("recovery jobs = %v, err=%v; want none", jobs, err)
+	}
+	if err := DeleteState("legacy/id"); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := GetDownload("legacy/id"); err != nil || saved != nil {
+		t.Fatalf("legacy record after deletion = %v, err=%v", saved, err)
 	}
 }
 

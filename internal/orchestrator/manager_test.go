@@ -182,6 +182,9 @@ func TestLifecycleManager_EnqueueCoalescesConcurrentRequests(t *testing.T) {
 	mgr.inflightJoinHook = func() { joined <- struct{}{} }
 
 	req := &DownloadRequest{URL: ts.URL + "/duplicate.bin", Filename: "duplicate.bin", Path: t.TempDir()}
+	req.Artifact.ExpectedSHA256 = strings.Repeat("a", 64)
+	matchingReq := *req
+	matchingReq.Artifact.ExpectedSHA256 = strings.ToUpper(req.Artifact.ExpectedSHA256)
 	type result struct {
 		id  string
 		err error
@@ -193,7 +196,7 @@ func TestLifecycleManager_EnqueueCoalescesConcurrentRequests(t *testing.T) {
 	}()
 	<-started
 	go func() {
-		id, _, err := mgr.Enqueue(context.Background(), req)
+		id, _, err := mgr.Enqueue(context.Background(), &matchingReq)
 		results <- result{id, err}
 	}()
 	<-joined
