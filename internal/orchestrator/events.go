@@ -1,10 +1,7 @@
 package orchestrator
 
 import (
-	"context"
 	"fmt"
-	"os"
-	"sync"
 
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/store"
@@ -122,101 +119,6 @@ func (mgr *LifecycleManager) handleRemoval(event types.DownloadEvent, publish fu
 	// Publish the old job's removal before allowing its ID to be reused.
 	defer mgr.finishRemoval(event.DownloadID, nil, nil)
 	publish(event)
-}
-
-type workingFileIdentity interface {
-	Stat() (os.FileInfo, error)
-	Close() error
-}
-
-type removalCleanup struct {
-	filename string
-	destPath string
-
-	mu   sync.Mutex // protects the handle during retries and shutdown
-	file workingFileIdentity
-}
-
-func persistRemoval(event types.DownloadEvent) (*removalCleanup, error) {
-	var cleanup *removalCleanup
-	if event.DestPath != "" && !event.Completed {
-		var err error
-		cleanup, err = openRemovalCleanup(event)
-		if err != nil {
-			return nil, err
-		}
-	}
-	// Retain the working file if deleting its resume metadata fails.
-	if err := store.DeleteState(event.DownloadID); err != nil {
-		if cleanup != nil {
-			cleanup.close()
-		}
-		return nil, fmt.Errorf("delete download state: %w", err)
-	}
-	if cleanup != nil {
-		if err := cleanup.remove(retryFileRemoval); err != nil {
-			return cleanup, err
-		}
-		cleanup.close()
-	}
-	return nil, nil
-}
-
-func openRemovalCleanup(event types.DownloadEvent) (*removalCleanup, error) {
-	path := event.DestPath + types.IncompleteSuffix
-	file, err := openWorkingFile(path)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("open incomplete file for removal: %w", err)
-	}
-	// Keep the handle open so an unlinked file's identity cannot be recycled.
-	return &removalCleanup{filename: event.Filename, destPath: event.DestPath, file: file}, nil
-}
-
-func (cleanup *removalCleanup) remove(retry func(string, func(string) error) error) error {
-	cleanup.mu.Lock()
-	defer cleanup.mu.Unlock()
-	if cleanup.file == nil {
-		return context.Canceled
-	}
-	path := cleanup.destPath + types.IncompleteSuffix
-	if err := retry(path, func(path string) error {
-		current, err := fileIdentity(path)
-		if os.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		original, err := cleanup.file.Stat()
-		if err != nil {
-			return err
-		}
-		if !os.SameFile(original, current) {
-			return nil
-		}
-		err = os.Remove(path)
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}); err != nil {
-		return fmt.Errorf("remove incomplete file: %w", err)
-	}
-	return nil
-}
-
-func (cleanup *removalCleanup) close() {
-	cleanup.mu.Lock()
-	defer cleanup.mu.Unlock()
-	if cleanup.file != nil {
-		if err := cleanup.file.Close(); err != nil {
-			utils.Debug("Lifecycle: failed to release cleanup identity for %s: %v", cleanup.destPath, err)
-		}
-		cleanup.file = nil
-	}
 }
 
 func persistQueued(event types.DownloadEvent) {

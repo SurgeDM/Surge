@@ -444,10 +444,10 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 			}
 			state, pending := mgr.pendingRemoval(id)
 			cleanup := state.cleanup
-			if !pending || cleanup == nil || cleanup.file == nil {
+			if !pending || cleanup == nil || len(cleanup.files) != 1 || cleanup.files[0].identity == nil {
 				t.Fatal("failed removal did not retain an open file handle")
 			}
-			handle, ok := cleanup.file.(*os.File)
+			handle, ok := cleanup.files[0].identity.(*os.File)
 			if !ok {
 				t.Skip("platform uses a hard-link identity")
 			}
@@ -456,12 +456,8 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 				if handle.Fd() != ^uintptr(0) {
 					t.Fatal("file handle remained open after shutdown")
 				}
-				lateCleanup, err := openRemovalCleanup(types.DownloadEvent{DestPath: path})
-				if err != nil || lateCleanup == nil {
-					t.Fatalf("open cleanup completing after shutdown: %v", err)
-				}
-				defer lateCleanup.close()
-				lateHandle := lateCleanup.file.(*os.File)
+				lateCleanup := prepareTestPartialCleanup(t, path)
+				lateHandle := lateCleanup.files[0].identity.(*os.File)
 				mgr.finishRemoval(id, lateCleanup, os.ErrPermission)
 				if lateHandle.Fd() != ^uintptr(0) {
 					t.Fatal("cleanup completing after shutdown left its file handle open")
@@ -525,6 +521,19 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 	}
 }
 
+func prepareTestPartialCleanup(t *testing.T, destPath string) *removalCleanup {
+	t.Helper()
+	cleanup := &removalCleanup{event: types.DownloadEvent{DestPath: destPath}, metadataDeleted: true}
+	t.Cleanup(cleanup.close)
+	if err := cleanup.prepare(); err != nil {
+		t.Fatalf("open cleanup target: %v", err)
+	}
+	if len(cleanup.files) != 1 {
+		t.Fatalf("expected one cleanup file, got %d", len(cleanup.files))
+	}
+	return cleanup
+}
+
 func TestPartialCleanupRechecksIdentityOnEachAttempt(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "file")
@@ -535,13 +544,8 @@ func TestPartialCleanupRechecksIdentityOnEachAttempt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(partial, "blocker"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cleanup, err := openRemovalCleanup(types.DownloadEvent{DestPath: path})
-	if err != nil || cleanup == nil {
-		t.Fatalf("open cleanup target: %v", err)
-	}
-	defer cleanup.close()
-
-	err = cleanup.remove(func(path string, attempt func(string) error) error {
+	cleanup := prepareTestPartialCleanup(t, path)
+	err := cleanup.remove(func(path string, attempt func(string) error) error {
 		if err := attempt(path); err == nil {
 			t.Fatal("first attempt removed a nonempty directory")
 		}

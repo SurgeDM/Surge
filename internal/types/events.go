@@ -55,6 +55,9 @@ type DownloadEvent struct {
 	AvgSpeed  float64       `json:"avg_speed,omitempty"`
 	Completed bool          `json:"completed,omitempty"`
 
+	// Only local, ownership-checked purge requests can delete a completed file.
+	PurgeArtifact bool `json:"-"`
+
 	// Error
 	Err error `json:"-"`
 
