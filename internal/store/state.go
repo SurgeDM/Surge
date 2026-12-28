@@ -596,6 +596,30 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 	return saveMasterListLocked(list)
 }
 
+func InsertToMasterList(entry types.DownloadRecord) error {
+	masterMu.Lock()
+	defer masterMu.Unlock()
+
+	if entry.ID == "" {
+		entry.ID = uuid.New().String()
+	}
+	if entry.Mirrors == nil {
+		entry.Mirrors = []string{}
+	}
+
+	list, err := loadMasterListUnlocked()
+	if err != nil {
+		return err
+	}
+	for _, e := range list.Downloads {
+		if e.ID == entry.ID {
+			return types.ErrIDExists
+		}
+	}
+	list.Downloads = append(list.Downloads, entry)
+	return saveMasterListLocked(list)
+}
+
 func loadMasterListUnlocked() (*types.MasterList, error) {
 	return loadMasterListWithUnsupportedVersionCleanupUnlocked(true)
 }

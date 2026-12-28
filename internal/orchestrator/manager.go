@@ -480,7 +480,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		// published only after AddWithPreparation returns so Publish
 		// backpressure cannot stall the lock, and EventStarted may arrive first.
 		accepted, err := mgr.pool.AddWithPreparation(*cfg, func() error {
-			if err := store.AddToMasterList(types.DownloadRecord{Artifact: cfg.Artifact,
+			if err := store.InsertToMasterList(types.DownloadRecord{Artifact: cfg.Artifact,
 				ID:           queuedEvent.DownloadID,
 				URL:          queuedEvent.URL,
 				URLHash:      store.URLHash(queuedEvent.URL),
