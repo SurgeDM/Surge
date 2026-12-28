@@ -1,9 +1,11 @@
 package orchestrator
 
 import (
+	"cmp"
+	"fmt"
+
 	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/types"
-	"github.com/SurgeDM/Surge/internal/utils"
 )
 
 // Pause pauses an active download.
@@ -11,6 +13,9 @@ func (mgr *LifecycleManager) Pause(id string) error {
 	unlock := mgr.lockDownload(id)
 	defer unlock()
 
+	if mgr.isRemoving(id) {
+		return types.ErrRemoving
+	}
 	if store.IsMoving(id) {
 		return types.ErrMoving
 	}
@@ -54,67 +59,80 @@ func (mgr *LifecycleManager) Pause(id string) error {
 	return types.ErrNotFound
 }
 
-// Cancel stops a download (both pool in-memory and DB) and emits a removal event.
-// The event worker handles file cleanup and DB removal via DownloadRemovedMsg.
+// Cancel stops the transfer and requests removal of its persisted state.
 func (mgr *LifecycleManager) Cancel(id string) error {
 	unlock := mgr.lockDownload(id)
 	defer unlock()
-
+	if mgr.isRemoving(id) {
+		return nil
+	}
 	if store.IsMoving(id) {
 		return types.ErrMoving
 	}
-	var filename, destPath string
-	var completed bool
-	var found bool
 
-	// Mechanical cancel via pool
+	entry, err := store.GetDownload(id)
+	if err != nil {
+		return err
+	}
+	var result types.CancelResult
 	if mgr.pool != nil {
-		result := mgr.pool.Cancel(id)
-		if result.Found {
-			found = true
-			filename = result.Filename
-			destPath = result.DestPath
-			completed = result.Completed
-		}
+		result = mgr.pool.Cancel(id)
 	}
-
-	// Supplement with DB info (covers DB-only / completed entries)
-	if entry, err := store.GetDownload(id); err == nil && entry != nil {
-		found = true
-		if filename == "" {
-			filename = entry.Filename
-		}
-		if destPath == "" {
-			destPath = entry.DestPath
-		}
-		if entry.Status == "completed" {
-			completed = true
-		}
-	}
-
-	if !found {
-		// It's safe to treat a missing download as success during cancellation
-		// because it may have been deleted in a prior session or removed
-		// during a race condition (e.g. TUI refresh vs engine deletion).
-		utils.Debug("Cancel: download %s not found in pool or DB, treating as success", id)
+	if !result.Found && entry == nil {
 		return nil
 	}
+	if entry != nil {
+		result.Filename = cmp.Or(result.Filename, entry.Filename)
+		result.DestPath = cmp.Or(result.DestPath, entry.DestPath)
+		result.Completed = result.Completed || entry.Status == "completed"
+	}
+	event := types.DownloadEvent{
+		Type:       types.EventRemoved,
+		DownloadID: id,
+		Filename:   result.Filename,
+		DestPath:   result.DestPath,
+		Completed:  result.Completed,
+	}
+	if mgr.eventBus == nil {
+		defer mgr.finishRemoval(id)
+		return persistRemoval(event)
+	}
 
-	// Emit removal event - event worker handles DB deletion and file cleanup.
-	if mgr.eventBus != nil {
-		_ = mgr.eventBus.Publish(types.DownloadEvent{
-			Type:       types.EventRemoved,
-			DownloadID: id,
-			Filename:   filename,
-			DestPath:   destPath,
-			Completed:  completed,
-		})
+	mgr.downloadLocksMu.Lock()
+	if mgr.removing == nil {
+		mgr.removing = make(map[string]bool)
+	}
+	mgr.removing[id] = true
+	mgr.downloadLocksMu.Unlock()
+	if err := mgr.eventBus.Publish(event); err != nil {
+		mgr.finishRemoval(id)
+		return fmt.Errorf("queue download removal: %w", err)
 	}
 	return nil
 }
 
+func (mgr *LifecycleManager) isRemoving(id string) bool {
+	mgr.downloadLocksMu.Lock()
+	defer mgr.downloadLocksMu.Unlock()
+	return mgr.removing[id]
+}
+
+func (mgr *LifecycleManager) finishRemoval(id string) {
+	// The persistence worker can settle a removal without waiting on a command
+	// that holds the per-ID lock while publishing to the bus.
+	mgr.downloadLocksMu.Lock()
+	defer mgr.downloadLocksMu.Unlock()
+	mgr.removalVersion.Add(1)
+	delete(mgr.removing, id)
+}
+
 // UpdateURL updates the URL of a download in both the pool (in-memory) and the DB.
 func (mgr *LifecycleManager) UpdateURL(id string, newURL string) error {
+	unlock := mgr.lockDownload(id)
+	defer unlock()
+	if mgr.isRemoving(id) {
+		return types.ErrRemoving
+	}
 	if store.IsMoving(id) {
 		return types.ErrMoving
 	}

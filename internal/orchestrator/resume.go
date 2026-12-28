@@ -52,34 +52,53 @@ func (mgr *LifecycleManager) Resume(id string) error {
 		return types.ErrEngineNotInit
 	}
 
-	if err := mgr.checkResumeStatus(id); err != nil {
+	unlock := mgr.lockDownload(id)
+	defer unlock()
+	if handled, err := mgr.resumeInMemory(id); handled {
 		return err
 	}
-	if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
-		return mgr.resumePausedConfig(id, cfg)
-	}
+	return mgr.resumeFromStore(id, mgr.GetSettings())
+}
 
-	// Cold path: download from a prior session (only in DB).
+func (mgr *LifecycleManager) resumeFromStore(id string, settings *config.Settings) error {
 	entry, err := store.GetDownload(id)
-	if err != nil || entry == nil {
+	if err != nil {
+		return err
+	}
+	if entry == nil {
 		return types.ErrNotFound
 	}
-
 	if entry.Status == "completed" {
 		return types.ErrCompleted
 	}
 
-	settings := mgr.GetSettings()
+	savedState, _ := store.LoadState(entry.URL, entry.DestPath)
+	return mgr.resumeFromRecords(id, entry, savedState, settings)
+}
 
-	outputPath := cmp.Or(config.Resolve[string](settings.General.DefaultDownloadDir), ".")
-
-	savedState, stateErr := store.LoadState(entry.URL, entry.DestPath)
-	if stateErr != nil {
-		savedState = nil
+// The caller holds the per-download lock through scheduling.
+func (mgr *LifecycleManager) resumeInMemory(id string) (bool, error) {
+	if mgr.isRemoving(id) {
+		return true, types.ErrRemoving
 	}
+	if err := mgr.checkResumeStatus(id); err != nil {
+		return true, err
+	}
+	if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
+		return true, mgr.resumePausedConfig(id, cfg)
+	}
+	return false, nil
+}
 
-	cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
-
+func (mgr *LifecycleManager) resumeFromRecords(id string, entry, snapshot *types.DownloadRecord, settings *config.Settings) error {
+	if entry == nil && snapshot == nil {
+		return types.ErrNotFound
+	}
+	if entry != nil && entry.Status == "completed" {
+		return types.ErrCompleted
+	}
+	outputPath := cmp.Or(config.Resolve[string](settings.General.DefaultDownloadDir), ".")
+	cfg := buildResumeConfig(id, outputPath, entry, snapshot, settings)
 	return mgr.scheduleResume(id, cfg)
 }
 
@@ -136,11 +155,10 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 	}
 
 	settings := mgr.GetSettings()
-	outputPath := cmp.Or(config.Resolve[string](settings.General.DefaultDownloadDir), ".")
 
 	// Partition: downloads still in pool memory (hot) vs cold (DB-only).
 	var coldIDs []string
-	coldIdx := make(map[string]int)
+	var coldIndices []int
 
 	// Only the first occurrence of a duplicated ID goes through resume.
 	seen := make(map[string]struct{}, len(ids))
@@ -159,24 +177,22 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 		}
 		seen[id] = struct{}{}
 
-		if err := mgr.checkResumeStatus(id); err != nil {
+		unlock := mgr.lockDownload(id)
+		handled, err := mgr.resumeInMemory(id)
+		unlock()
+		if handled {
 			errs[i] = err
 			continue
 		}
-		if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
-			errs[i] = mgr.resumePausedConfig(id, cfg)
-			continue
-		}
-
-		// Tag for cold-path batch load
 		coldIDs = append(coldIDs, id)
-		coldIdx[id] = i
+		coldIndices = append(coldIndices, i)
 	}
 
 	if len(coldIDs) == 0 {
 		return errs
 	}
 
+	removalVersion := mgr.removalVersion.Load()
 	states, _ := store.LoadStates(coldIDs)
 
 	masterList, mErr := store.LoadMasterList()
@@ -189,25 +205,19 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 		}
 	}
 
-	for _, id := range coldIDs {
-		idx := coldIdx[id]
-		savedState := states[id]
-
-		entry := masterMap[id]
-
-		if savedState == nil && entry == nil {
-			errs[idx] = types.ErrNotFound
-			continue
+	for i, id := range coldIDs {
+		unlock := mgr.lockDownload(id)
+		handled, err := mgr.resumeInMemory(id)
+		if !handled {
+			// A removal may have finished since the batch snapshot was loaded.
+			if removalVersion != mgr.removalVersion.Load() {
+				err = mgr.resumeFromStore(id, settings)
+			} else {
+				err = mgr.resumeFromRecords(id, masterMap[id], states[id], settings)
+			}
 		}
-
-		if entry != nil && entry.Status == "completed" {
-			errs[idx] = types.ErrCompleted
-			continue
-		}
-
-		cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
-
-		errs[idx] = mgr.scheduleResume(id, cfg)
+		unlock()
+		errs[coldIndices[i]] = err
 	}
 
 	return errs

@@ -91,6 +91,9 @@ func (mgr *LifecycleManager) MoveCompletedCategory(id, category, directory strin
 	defer mgr.categoryMoves.Add(-1)
 	unlock := mgr.lockDownload(id)
 	defer unlock()
+	if mgr.isRemoving(id) {
+		return types.ErrRemoving
+	}
 
 	if mgr.pool != nil && mgr.pool.IsFinalizing(id) {
 		return fmt.Errorf("download is still finalizing; retry category move")

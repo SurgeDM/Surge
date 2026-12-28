@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -265,5 +266,109 @@ func TestEnqueuePublicationBackpressureDoesNotHoldSchedulerLock(t *testing.T) {
 	case <-read:
 	case <-time.After(3 * time.Second):
 		t.Fatal("scheduler read did not unblock")
+	}
+}
+
+func TestRemovalSettlesBeforeObserverNotification(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		name := "committed"
+		if fail {
+			name = "store failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := setupEventStateDB(t)
+			bus := NewEventBus()
+			pool := scheduler.New(bus.InputCh, 1)
+			mgr := NewLifecycleManager(pool, bus, nil)
+			core, stopCore := bus.SubscribeLifecycle()
+			defer mgr.Shutdown()
+			defer stopCore()
+			observer, stopObserver := bus.Subscribe()
+			defer stopObserver()
+
+			const id = "removal-pending"
+			path := filepath.Join(root, "partial")
+			partial := path + types.IncompleteSuffix
+			if err := os.WriteFile(partial, []byte("partial"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AddToMasterList(types.DownloadRecord{ID: id, URL: "https://example.test/file", DestPath: path, Status: "paused"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Cancel(id); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Resume(id); !errors.Is(err, types.ErrRemoving) {
+				t.Fatalf("resume during removal = %v", err)
+			}
+			if errs := mgr.ResumeBatch([]string{id}); len(errs) != 1 || !errors.Is(errs[0], types.ErrRemoving) {
+				t.Fatalf("batch resume during removal = %v", errs)
+			}
+			if err := bus.Publish(types.DownloadEvent{Type: types.EventSystem, Message: "barrier"}); err != nil {
+				t.Fatal(err)
+			}
+			receive := func(ch <-chan types.DownloadEvent) types.DownloadEvent {
+				t.Helper()
+				select {
+				case event := <-ch:
+					return event
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for event")
+					return types.DownloadEvent{}
+				}
+			}
+			if event := receive(observer); event.Message != "barrier" {
+				t.Fatalf("observer received an unsettled removal: %+v", event)
+			}
+			event := receive(core)
+			if fail {
+				store.CloseDB()
+			}
+			events := make(chan types.DownloadEvent, 1)
+			events <- event
+			close(events)
+			mgr.StartEventWorker(events)
+			result := receive(observer)
+			if fail {
+				if result.Type != types.EventSystem || !result.ResyncRequired || !strings.Contains(result.Message, "delete download state") {
+					t.Fatalf("unexpected removal failure: %+v", result)
+				}
+				if _, err := os.Stat(partial); err != nil {
+					t.Fatalf("working file lost after failed removal: %v", err)
+				}
+			} else {
+				if result.Type != types.EventRemoved || result.DownloadID != id {
+					t.Fatalf("unexpected removal result: %+v", result)
+				}
+				if _, err := os.Stat(partial); !os.IsNotExist(err) {
+					t.Fatalf("working file survived removal: %v", err)
+				}
+				if err := mgr.Resume(id); !errors.Is(err, types.ErrNotFound) {
+					t.Fatalf("resume after removal = %v", err)
+				}
+			}
+			if mgr.isRemoving(id) {
+				t.Fatal("removal guard was retained")
+			}
+		})
+	}
+}
+
+func TestCancelReportsPublicationFailure(t *testing.T) {
+	setupEventStateDB(t)
+	bus := NewEventBus()
+	mgr := NewLifecycleManager(nil, bus, nil)
+	defer mgr.Shutdown()
+
+	const id = "closed-removal-bus"
+	if err := store.AddToMasterList(types.DownloadRecord{ID: id, Status: "paused"}); err != nil {
+		t.Fatal(err)
+	}
+	bus.Shutdown()
+	if err := mgr.Cancel(id); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel with a closed bus = %v", err)
+	}
+	if mgr.isRemoving(id) {
+		t.Fatal("failed publication left the removal pending")
 	}
 }

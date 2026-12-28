@@ -34,6 +34,8 @@ type LifecycleManager struct {
 	inflight        map[string]*inflightEnqueue
 	downloadLocksMu sync.Mutex
 	downloadLocks   map[string]*downloadLock
+	removing        map[string]bool
+	removalVersion  atomic.Uint64
 	// Test hooks make concurrent enqueue tests deterministic without affecting
 	// production behavior.
 	inflightJoinHook    func()

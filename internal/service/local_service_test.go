@@ -42,13 +42,24 @@ func setupTestService(t *testing.T) (*LocalDownloadService, *httptest.Server, st
 
 	svc := NewLocalDownloadService(mgr)
 
-	// Mock event worker to handle EventRemoved
+	core, stopCore := eb.SubscribeLifecycle()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+	t.Cleanup(func() {
+		stopCore()
+		mgr.Shutdown()
+		<-workerDone
+	})
+
+	// Observe removal after the lifecycle worker applies it.
 	ch, cleanup := eb.Subscribe()
 	removed := make(chan string, 10)
 	go func() {
 		for e := range ch {
 			if e.Type == types.EventRemoved {
-				_ = store.DeleteState(e.DownloadID)
 				removed <- e.DownloadID
 			}
 		}

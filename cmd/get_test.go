@@ -56,7 +56,7 @@ func TestCLI_DeleteEndpoint_CleansPausedStateAndPartialFile(t *testing.T) {
 	lifecycle := orchestrator.NewLifecycleManager(GlobalPool, eventBus, nil, buildActiveDownloadChecker(getAll))
 	svc := service.NewLocalDownloadService(lifecycle)
 	t.Cleanup(func() { _ = svc.Shutdown() })
-	stream, streamCleanup, err := svc.StreamEvents(context.Background())
+	stream, streamCleanup, err := svc.StreamLifecycleEvents(context.Background())
 	if err != nil {
 		t.Fatalf("failed to open event stream: %v", err)
 	}

@@ -322,6 +322,10 @@ func (mgr *LifecycleManager) admitDownload(ctx context.Context, req *DownloadReq
 	// prevents operations on other downloads. All paths below return.
 	unlock := mgr.lockDownload(cfg.ID)
 	defer unlock()
+	if mgr.isRemoving(cfg.ID) {
+		_ = os.Remove(surgePath)
+		return "", "", types.ErrRemoving
+	}
 
 	var committed bool
 	accepted, err := mgr.pool.AddWithBeforeStart(*cfg, func() error {

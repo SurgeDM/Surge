@@ -22,7 +22,7 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
 		case types.EventError:
 			mgr.handleError(event)
 		case types.EventRemoved:
-			persistRemoval(event)
+			mgr.handleRemoval(event)
 		case types.EventQueued:
 			persistQueued(event)
 		}
@@ -100,22 +100,31 @@ func (mgr *LifecycleManager) handleError(event types.DownloadEvent) {
 	}
 }
 
-func persistRemoval(event types.DownloadEvent) {
-	// Remove resume metadata before touching files so a deleted download does not
-	// come back during startup recovery. DeleteState atomically removes both the
-	// detail gob and the master list entry, so no separate RemoveFromMasterList call
-	// is needed.
-	if err := store.DeleteState(event.DownloadID); err != nil {
-		utils.Debug("Lifecycle: Failed to delete state: %v", err)
-	}
-
-	// Only incomplete working files should be removed here; completed files have
-	// already been promoted to their final name by the completion path.
-	if event.DestPath != "" && !event.Completed {
-		if err := RemoveIncompleteFile(event.DestPath); err != nil {
-			utils.Debug("Lifecycle: Failed to remove incomplete file: %v", err)
+func (mgr *LifecycleManager) handleRemoval(event types.DownloadEvent) {
+	defer mgr.finishRemoval(event.DownloadID)
+	if err := persistRemoval(event); err != nil {
+		utils.Debug("Lifecycle: Failed to remove download %s: %v", event.DownloadID, err)
+		event = types.DownloadEvent{
+			Type: types.EventSystem, DownloadID: event.DownloadID,
+			Message: err.Error(), ResyncRequired: true,
 		}
 	}
+	if mgr.eventBus != nil {
+		mgr.eventBus.publishLifecycleResult(event)
+	}
+}
+
+func persistRemoval(event types.DownloadEvent) error {
+	// Retain the working file if deleting its resume metadata fails.
+	if err := store.DeleteState(event.DownloadID); err != nil {
+		return fmt.Errorf("delete download state: %w", err)
+	}
+	if event.DestPath != "" && !event.Completed {
+		if err := RemoveIncompleteFile(event.DestPath); err != nil {
+			return fmt.Errorf("remove incomplete file: %w", err)
+		}
+	}
+	return nil
 }
 
 func persistQueued(event types.DownloadEvent) {
