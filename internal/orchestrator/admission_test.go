@@ -332,3 +332,91 @@ func TestEnqueue_PublishesQueuedBeforeStarted(t *testing.T) {
 		}
 	}
 }
+
+func TestEnqueue_CancellationAtAdmissionBoundary(t *testing.T) {
+	for _, stage := range []string{"disk precheck", "before persistence", "after persistence"} {
+		t.Run(stage, func(t *testing.T) {
+			mgr, server, destDir := setupPrecheckTest(t, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			originalFreeDiskBytes := freeDiskBytes
+			t.Cleanup(func() { freeDiskBytes = originalFreeDiskBytes })
+			freeDiskBytes = func(string) (int64, error) {
+				if stage == "disk precheck" {
+					cancel()
+				}
+				return 10 << 30, nil
+			}
+			switch stage {
+			case "before persistence":
+				mgr.beforeQueuedPersist = cancel
+			case "after persistence":
+				mgr.beforeQueuedPublish = cancel
+			}
+
+			const id = "cancel-at-admission"
+			gotID, _, err := mgr.EnqueueWithID(ctx, &DownloadRequest{
+				URL: server.URL, Path: destDir, Filename: "cancel.bin",
+				Headers: map[string]string{"Authorization": "test"},
+			}, id)
+			saved, storeErr := store.GetDownload(id)
+			if storeErr != nil {
+				t.Fatal(storeErr)
+			}
+			if stage == "after persistence" {
+				if err != nil || gotID != id || saved == nil {
+					t.Fatalf("committed enqueue: id=%q err=%v saved=%v", gotID, err, saved != nil)
+				}
+				return
+			}
+			if !errors.Is(err, context.Canceled) || gotID != "" {
+				t.Errorf("uncommitted enqueue: id=%q err=%v, want cancellation", gotID, err)
+			}
+			if saved != nil || mgr.pool.GetStatus(id) != nil {
+				t.Error("canceled admission left a download in the store or scheduler")
+			}
+			if _, err := os.Stat(filepath.Join(destDir, "cancel.bin") + types.IncompleteSuffix); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("canceled admission left its working file: stat error = %v", err)
+			}
+		})
+	}
+}
+
+func TestEnqueue_ShutdownCancelsBlockedProbe(t *testing.T) {
+	probeStarted, release := make(chan struct{}, 1), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probeStarted <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+
+	mgr := NewLifecycleManager(scheduler.New(nil, 1), nil, nil)
+	t.Cleanup(mgr.Shutdown)
+	ctx, cancel := context.WithCancel(context.Background())
+	finished := make(chan struct{})
+	var enqueueErr error
+	destDir := t.TempDir()
+	go func() {
+		defer close(finished)
+		_, _, enqueueErr = mgr.Enqueue(ctx, &DownloadRequest{URL: server.URL, Path: destDir})
+	}()
+	defer func() { cancel(); <-finished }()
+	select {
+	case <-probeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("probe never reached the server")
+	}
+	mgr.Shutdown()
+	select {
+	case <-finished:
+		if !errors.Is(enqueueErr, context.Canceled) {
+			t.Fatalf("enqueue error = %v, want cancellation", enqueueErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown left the probe blocked")
+	}
+}
