@@ -38,8 +38,7 @@ type LifecycleManager struct {
 	aggregator          *ProgressAggregator
 	isNameActive        IsNameActiveFunc
 
-	// probeSem caps the number of simultaneous server probes so adding a
-	// large batch of downloads does not flood the network with HEAD requests.
+	// probeSem caps the number of simultaneous server probes.
 	probeSem        chan struct{}
 	shutdownCtx     context.Context
 	cancelAdmission context.CancelFunc
@@ -375,19 +374,7 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 		defer cancel()
 	}
 
-	// Throttle concurrent probes — acquire a semaphore slot before probing.
-	// If the context is cancelled (e.g., shutdown) we abort immediately.
-	if mgr.probeSem != nil {
-		select {
-		case <-mgr.probeSem:
-			// acquired
-		case <-ctx.Done():
-			return "", "", fmt.Errorf("enqueue aborted before probe: %w", ctx.Err())
-		}
-		defer func() { mgr.probeSem <- struct{}{} }()
-	}
-
-	probeResult, probeErr := probing.ProbeServerWithProxy(ctx, req.URL, req.Filename, req.Headers, settings.ToRuntimeConfig())
+	probeResult, probeErr := probing.ProbeServerWithLimit(ctx, req.URL, req.Filename, req.Headers, settings.ToRuntimeConfig(), mgr.probeSem)
 	if probeErr != nil {
 		if err := ctx.Err(); err != nil {
 			probeErr = err
