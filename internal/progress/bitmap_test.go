@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/SurgeDM/Surge/internal/types"
 )
@@ -83,7 +82,7 @@ func TestBitmapTracker_ConcurrentUpdates(t *testing.T) {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(workerID)))
+			rng := rand.New(rand.NewSource(int64(workerID)))
 			for j := 0; j < 1000; j++ {
 				offset := rng.Int63n(totalSize)
 				length := int64(1024) // 1 KB writes
@@ -93,12 +92,20 @@ func TestBitmapTracker_ConcurrentUpdates(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Ensure we didn't panic and that the max bytes per chunk are strictly enforced
+	// Each covered byte contributes once, regardless of worker order.
 	_, _, _, _, prog := bt.GetBitmapSnapshot(true)
+	var counted, covered int64
 	for i, p := range prog {
 		if p > chunkSize {
 			t.Errorf("chunk %d has progress %d exceeding chunk size %d", i, p, chunkSize)
 		}
+		counted += p
+	}
+	for _, span := range bt.GetCompletedRanges() {
+		covered += span.Length
+	}
+	if counted != covered {
+		t.Fatalf("chunks counted %d bytes, exact ranges cover %d", counted, covered)
 	}
 }
 
@@ -175,6 +182,56 @@ func TestBitmapTracker_RecalculateProgress_RestoredCompletedStaysFull(t *testing
 	}
 	if prog[2] != 125 {
 		t.Errorf("chunk 2 progress = %d, want 125 (partial not zeroed)", prog[2])
+	}
+}
+
+func TestLegacyBitmapCapsProgressWithoutInferringRanges(t *testing.T) {
+	var b BitmapTracker
+	b.RestoreBitmap(150, []byte{0}, 100)
+	b.SetChunkProgress([]int64{90, 25})
+	if got := b.UpdateChunkStatus(50, 100, types.ChunkCompleted); got != 35 {
+		t.Fatalf("increment = %d, want 35", got)
+	}
+	if b.GetCompletedRanges() != nil {
+		t.Fatal("legacy counts cannot identify exact file positions")
+	}
+}
+
+func TestReplayCreditsOnlyNewBytes(t *testing.T) {
+	state := New("replay", 550)
+	state.InitBitmap(550, 200)
+	state.UpdateChunkStatus(50, 100, types.ChunkCompleted)
+	state.UpdateChunkStatus(50, 100, types.ChunkCompleted)
+	if got := state.Bytes.VerifiedProgress.Load(); got != 100 {
+		t.Fatalf("verified after replay = %d, want 100", got)
+	}
+
+	// Bridge disjoint writes across chunks, including the short final chunk.
+	state.UpdateChunkStatus(250, 50, types.ChunkCompleted)
+	state.UpdateChunkStatus(425, 50, types.ChunkCompleted)
+	state.UpdateChunkStatus(100, 400, types.ChunkCompleted)
+	if got := state.Bytes.VerifiedProgress.Load(); got != 450 {
+		t.Fatalf("verified after overlap = %d, want 450", got)
+	}
+	_, _, _, _, counts := state.GetBitmap()
+	if !reflect.DeepEqual(counts, []int64{150, 200, 100}) {
+		t.Fatalf("counts = %v, want [150 200 100]", counts)
+	}
+}
+
+func TestResumeWithOverlappingTasks(t *testing.T) {
+	state := New("resume", 1000)
+	state.InitBitmap(1000, 250)
+	state.RecalculateProgress([]types.Task{{Offset: 200, Length: 300}, {Offset: 100, Length: 300}})
+	if got := state.Bytes.VerifiedProgress.Load(); got != 600 {
+		t.Fatalf("verified on resume = %d, want 600", got)
+	}
+	state.UpdateChunkStatus(0, 400, types.ChunkCompleted)
+	if got := state.Bytes.VerifiedProgress.Load(); got != 900 {
+		t.Fatalf("verified after replay = %d, want 900", got)
+	}
+	if state.GetChunkState(1) != types.ChunkDownloading {
+		t.Fatal("bytes 400 through 499 are still missing")
 	}
 }
 

@@ -106,197 +106,99 @@ func (b *BitmapTracker) GetChunkState(index int) types.ChunkStatus {
 	return b.chunkStatus[index]
 }
 
-// UpdateChunkStatus updates the bitmap based on byte range and returns the incremented progress.
-func (b *BitmapTracker) UpdateChunkStatus(offset, length int64, status types.ChunkStatus) (increment int64) {
+// UpdateChunkStatus returns the number of newly verified bytes.
+func (b *BitmapTracker) UpdateChunkStatus(offset, length int64, status types.ChunkStatus) int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	totalSize := b.totalSize
-	if len(b.chunkStatus) == 0 {
+	start, end := max(0, offset), min(b.totalSize, offset+length)
+	if start >= end {
 		return 0
 	}
-
-	if status == types.ChunkCompleted && b.completedRanges != nil {
-		b.addCompletedRange(max(0, offset), min(totalSize, offset+length))
-	}
-
-	startIdx := int(offset / b.actualChunkSize)
-	endIdx := int((offset + length - 1) / b.actualChunkSize)
-
-	if startIdx < 0 {
-		startIdx = 0
-	}
-	if endIdx >= len(b.chunkStatus) {
-		endIdx = len(b.chunkStatus) - 1
-	}
-
-	var totalIncrement int64
-
-	for i := startIdx; i <= endIdx; i++ {
-		chunkStart := int64(i) * b.actualChunkSize
-		chunkEnd := chunkStart + b.actualChunkSize
-		if chunkEnd > totalSize {
-			chunkEnd = totalSize
+	switch status {
+	case types.ChunkCompleted:
+		if b.completedRanges == nil {
+			// Legacy snapshots have counts but no byte positions.
+			return b.credit(start, end)
 		}
-
-		updateStart := offset
-		if updateStart < chunkStart {
-			updateStart = chunkStart
-		}
-
-		updateEnd := offset + length
-		if updateEnd > chunkEnd {
-			updateEnd = chunkEnd
-		}
-
-		overlap := updateEnd - updateStart
-		if overlap < 0 {
-			overlap = 0
-		}
-
-		if status == types.ChunkCompleted {
-			size := chunkEnd - chunkStart
-			inc := min(overlap, max(0, size-b.chunkProgress[i]))
-			b.chunkProgress[i] += inc
-			totalIncrement += inc
-			if b.chunkProgress[i] >= size {
-				b.chunkStatus[i] = types.ChunkCompleted
+		return b.addCompletedRange(start, end)
+	case types.ChunkDownloading:
+		for i := start / b.actualChunkSize; i <= (end-1)/b.actualChunkSize; i++ {
+			if b.chunkStatus[i] == types.ChunkPending {
+				b.chunkStatus[i] = types.ChunkDownloading
 			}
 		}
-		if b.chunkStatus[i] == types.ChunkPending && (status == types.ChunkDownloading || status == types.ChunkCompleted && overlap > 0) {
-			b.chunkStatus[i] = types.ChunkDownloading
-		}
 	}
-
-	return totalIncrement
+	return 0
 }
 
-// RecalculateProgress reconstructs ChunkProgress from remaining tasks and returns total verified bytes.
-func (b *BitmapTracker) RecalculateProgress(remainingTasks []types.Task) (totalVerified int64) {
+// credit distributes a newly covered span across chunks. The caller holds b.mu.
+func (b *BitmapTracker) credit(start, end int64) int64 {
+	var added int64
+	for start < end {
+		i := start / b.actualChunkSize
+		chunkStart := i * b.actualChunkSize
+		chunkEnd := min(chunkStart+b.actualChunkSize, b.totalSize)
+		next := min(end, chunkEnd)
+		size := chunkEnd - chunkStart
+		inc := min(next-start, max(0, size-b.chunkProgress[i]))
+		b.chunkProgress[i] += inc
+		added += inc
+		if b.chunkProgress[i] >= size {
+			b.chunkStatus[i] = types.ChunkCompleted
+		} else if b.chunkStatus[i] == types.ChunkPending {
+			b.chunkStatus[i] = types.ChunkDownloading
+		}
+		start = next
+	}
+	return added
+}
+
+// RecalculateProgress reconstructs verified coverage from a resume snapshot.
+func (b *BitmapTracker) RecalculateProgress(remainingTasks []types.Task) int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	totalSize := b.totalSize
 	if len(b.chunkStatus) == 0 {
 		return 0
 	}
 
-	b.chunkProgress = make([]int64, len(b.chunkStatus))
-	var total int64
-	for i := 0; i < len(b.chunkStatus); i++ {
-		chunkStart := int64(i) * b.actualChunkSize
-		chunkEnd := chunkStart + b.actualChunkSize
-		if chunkEnd > totalSize {
-			chunkEnd = totalSize
-		}
-		prog := chunkEnd - chunkStart
-		b.chunkProgress[i] = prog
-		total += prog
-	}
-
-	for _, task := range remainingTasks {
-		offset := task.Offset
-		length := task.Length
-
-		startIdx := int(offset / b.actualChunkSize)
-		endIdx := int((offset + length - 1) / b.actualChunkSize)
-
-		if startIdx < 0 {
-			startIdx = 0
-		}
-		if endIdx >= len(b.chunkStatus) {
-			endIdx = len(b.chunkStatus) - 1
-		}
-
-		for i := startIdx; i <= endIdx; i++ {
-			chunkStart := int64(i) * b.actualChunkSize
-			chunkEnd := chunkStart + b.actualChunkSize
-			if chunkEnd > totalSize {
-				chunkEnd = totalSize
-			}
-
-			taskStart := offset
-			if taskStart < chunkStart {
-				taskStart = chunkStart
-			}
-
-			taskEnd := offset + length
-			if taskEnd > chunkEnd {
-				taskEnd = chunkEnd
-			}
-
-			overlap := taskEnd - taskStart
-			if overlap > 0 {
-				b.chunkProgress[i] -= overlap
-				newProg := b.chunkProgress[i]
-				total -= overlap
-
-				if newProg < 0 {
-					total += -newProg
-					b.chunkProgress[i] = 0
-				}
-			}
-		}
-	}
-
-	// Recover exact file positions from the complement of the remaining ranges.
 	b.completedRanges = []types.Task{}
+	b.chunkProgress = make([]int64, len(b.chunkStatus))
+	for i, status := range b.chunkStatus {
+		if status != types.ChunkCompleted {
+			b.chunkStatus[i] = types.ChunkPending
+		}
+	}
+
+	// Walk the gaps in the union of remaining tasks, leaving queue order intact.
 	remaining := slices.Clone(remainingTasks)
 	sort.Slice(remaining, func(i, j int) bool { return remaining[i].Offset < remaining[j].Offset })
-	var cursor int64
+	var cursor, verified int64
 	for _, task := range remaining {
 		if task.Length <= 0 {
 			continue
 		}
-		start := max(0, min(totalSize, task.Offset))
-		end := max(0, min(totalSize, task.Offset+task.Length))
+		start := min(b.totalSize, task.Offset)
 		if start > cursor {
-			b.addCompletedRange(cursor, start)
+			verified += b.addCompletedRange(cursor, start)
 		}
-		cursor = max(cursor, end)
+		cursor = max(cursor, task.Offset+task.Length)
 	}
-	b.addCompletedRange(cursor, totalSize)
+	verified += b.addCompletedRange(cursor, b.totalSize)
 
-	// Restore-time ChunkCompleted bits mean the bytes are already on disk.
-	// Remaining coverage must not un-complete them before the status rewrite.
-	for i := 0; i < len(b.chunkStatus); i++ {
-		if b.chunkStatus[i] != types.ChunkCompleted {
+	// A completed bit on disk takes precedence over a conflicting remaining task.
+	for i, status := range b.chunkStatus {
+		if status != types.ChunkCompleted {
 			continue
 		}
-		chunkStart := int64(i) * b.actualChunkSize
-		chunkEnd := chunkStart + b.actualChunkSize
-		if chunkEnd > totalSize {
-			chunkEnd = totalSize
-		}
-		b.addCompletedRange(chunkStart, chunkEnd)
-		chunkSize := chunkEnd - chunkStart
-		current := b.chunkProgress[i]
-		if current < chunkSize {
-			total += chunkSize - current
-			b.chunkProgress[i] = chunkSize
+		start := int64(i) * b.actualChunkSize
+		end := min(start+b.actualChunkSize, b.totalSize)
+		if b.chunkProgress[i] < end-start {
+			verified += b.addCompletedRange(start, end)
 		}
 	}
-
-	for i := 0; i < len(b.chunkStatus); i++ {
-		chunkStart := int64(i) * b.actualChunkSize
-		chunkEnd := chunkStart + b.actualChunkSize
-		if chunkEnd > totalSize {
-			chunkEnd = totalSize
-		}
-		chunkSize := chunkEnd - chunkStart
-
-		prog := b.chunkProgress[i]
-		if prog >= chunkSize {
-			b.chunkProgress[i] = chunkSize
-			b.chunkStatus[i] = types.ChunkCompleted
-		} else if prog > 0 {
-			b.chunkStatus[i] = types.ChunkDownloading
-		} else {
-			b.chunkProgress[i] = 0
-			b.chunkStatus[i] = types.ChunkPending
-		}
-	}
-	return total
+	return verified
 }
 
 // GetBitmapSnapshot returns a copy of bitmap metadata and optionally chunk progress.
@@ -322,24 +224,30 @@ func (b *BitmapTracker) GetBitmapSnapshot(includeProgress bool) ([]byte, int, in
 	return result, len(b.chunkStatus), b.totalSize, b.actualChunkSize, progressResult
 }
 
-// addCompletedRange merges a written interval without losing its file position.
-// Caller holds b.mu. The ranges remain sorted and disjoint.
-func (b *BitmapTracker) addCompletedRange(start, end int64) {
-	if end <= start {
-		return
+// addCompletedRange credits only gaps in [start, end) and merges adjacent ranges.
+// The caller holds b.mu. The ranges remain sorted and disjoint.
+func (b *BitmapTracker) addCompletedRange(start, end int64) int64 {
+	if start >= end {
+		return 0
 	}
-	i := sort.Search(len(b.completedRanges), func(i int) bool {
-		r := b.completedRanges[i]
-		return r.Offset+r.Length >= start
+	ranges := b.completedRanges
+	i := sort.Search(len(ranges), func(i int) bool {
+		return ranges[i].Offset+ranges[i].Length >= start
 	})
 	j := i
-	for j < len(b.completedRanges) && b.completedRanges[j].Offset <= end {
-		r := b.completedRanges[j]
+	cursor := start
+	var added int64
+	for j < len(ranges) && ranges[j].Offset <= end {
+		r := ranges[j]
+		added += b.credit(cursor, r.Offset)
+		cursor = r.Offset + r.Length
 		start = min(start, r.Offset)
-		end = max(end, r.Offset+r.Length)
 		j++
 	}
-	b.completedRanges = slices.Replace(b.completedRanges, i, j, types.Task{Offset: start, Length: end - start})
+	added += b.credit(cursor, end)
+	end = max(end, cursor)
+	b.completedRanges = slices.Replace(ranges, i, j, types.Task{Offset: start, Length: end - start})
+	return added
 }
 
 // GetCompletedRanges returns exact downloaded intervals, or nil for legacy snapshots.
