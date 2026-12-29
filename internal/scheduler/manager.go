@@ -26,7 +26,16 @@ var errCompletionUndelivered = errors.New("could not deliver download completion
 // safeSendProgress sends msg on ch, recovering from panics caused by sending
 // on a closed channel (which can happen during shutdown).
 func safeSendProgress(ch chan<- types.DownloadEvent, msg types.DownloadEvent, doneCh <-chan struct{}) (sent bool) {
+	return sendProgressUntil(ch, msg, doneCh, nil)
+}
+
+func sendProgressUntil(ch chan<- types.DownloadEvent, msg types.DownloadEvent, doneCh, stop <-chan struct{}) (sent bool) {
 	defer func() { _ = recover() }()
+	select {
+	case <-stop:
+		return false
+	default:
+	}
 	select {
 	case ch <- msg:
 		return true
@@ -38,6 +47,7 @@ func safeSendProgress(ch chan<- types.DownloadEvent, msg types.DownloadEvent, do
 	case ch <- msg:
 		return true
 	case <-doneCh:
+	case <-stop:
 	case <-timer.C:
 		utils.Debug("safeSendProgress: timed out delivering event %v", msg.Type)
 	}

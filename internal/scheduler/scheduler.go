@@ -27,20 +27,23 @@ type activeDownload struct {
 
 // queuedTask wraps a download config with SQS-style visibility and retry state
 type queuedTask struct {
-	cfg       types.DownloadRecord
-	retries   int
-	inFlight  bool
-	retryAt   time.Time
-	retryStop chan struct{}
-	retryDone chan struct{}
+	cfg      types.DownloadRecord
+	retries  int
+	inFlight bool
+	retryAt  time.Time
 }
 
-// After detaching the task under p.mu, wait outside the lock so a retry
-// that wins the send race reaches ingress before the caller publishes removal.
-func (qt *queuedTask) stopRetryPublication() {
-	if qt.retryStop != nil {
-		close(qt.retryStop)
-		<-qt.retryDone
+type pendingPublication struct {
+	stop chan struct{}
+	done chan struct{}
+	once sync.Once
+}
+
+// Wait outside p.mu so a send that wins the race precedes removal or pause.
+func (pub *pendingPublication) stopAndWait() {
+	if pub != nil {
+		pub.once.Do(func() { close(pub.stop) })
+		<-pub.done
 	}
 }
 
@@ -55,10 +58,11 @@ type Scheduler struct {
 	taskCond       *sync.Cond
 	queueOrder     []string
 	progressCh     chan<- types.DownloadEvent
-	progressDone   chan struct{}              // closed when progressCh must no longer be sent to
-	downloads      map[string]*activeDownload // Track active downloads for pause/resume
-	queued         map[string]*queuedTask     // Track queued downloads
-	finalizing     map[string]struct{}        // nil for standalone schedulers
+	progressDone   chan struct{}                  // closed when progressCh must no longer be sent to
+	downloads      map[string]*activeDownload     // Track active downloads for pause/resume
+	queued         map[string]*queuedTask         // Track queued downloads
+	publishing     map[string]*pendingPublication // Retry and terminal error sends
+	finalizing     map[string]struct{}            // nil for standalone schedulers
 	mu             sync.RWMutex
 	wg             sync.WaitGroup // We use this to wait for all active downloads to pause before exiting the program
 	maxDownloads   int
@@ -108,6 +112,7 @@ func New(progressCh chan<- types.DownloadEvent, maxDownloads int) *Scheduler {
 		progressDone:     make(chan struct{}),
 		downloads:        make(map[string]*activeDownload),
 		queued:           make(map[string]*queuedTask),
+		publishing:       make(map[string]*pendingPublication),
 		maxDownloads:     maxDownloads,
 		globalLimiter:    transport.NewRateLimiter(0, 0),
 		downloadLimiters: make(map[string]*transport.RateLimiter),
@@ -212,7 +217,7 @@ func (p *Scheduler) addPrepared(cfg types.DownloadRecord, prepare, beforeStart f
 		utils.Debug("Scheduler: Add refused for %s: ID already active", cfg.ID)
 		return false, nil
 	}
-	if _, exists := p.finalizing[cfg.ID]; exists {
+	if _, exists := p.finalizing[cfg.ID]; exists || p.publishing[cfg.ID] != nil {
 		p.mu.Unlock()
 		utils.Debug("Scheduler: Add refused for %s: ID still finalizing", cfg.ID)
 		return false, nil
@@ -428,6 +433,7 @@ func (p *Scheduler) RunningTransfers() []RunningTransfer {
 // the wait group itself. No lifecycle events are emitted by the scheduler.
 func (p *Scheduler) Pause(downloadID string) PauseResult {
 	p.mu.Lock()
+	pub := p.publishing[downloadID]
 	if queued, exists := p.queued[downloadID]; exists {
 		queuedConfig := queued.cfg
 		if queuedConfig.ProgressState != nil {
@@ -443,7 +449,7 @@ func (p *Scheduler) Pause(downloadID string) PauseResult {
 		inFlight := queued.inFlight
 		p.mu.Unlock()
 
-		queued.stopRetryPublication()
+		pub.stopAndWait()
 		if !inFlight {
 			p.wg.Done()
 		}
@@ -458,6 +464,7 @@ func (p *Scheduler) Pause(downloadID string) PauseResult {
 	p.mu.Unlock()
 
 	if !exists || ad == nil {
+		pub.stopAndWait()
 		return PauseResult{}
 	}
 
@@ -703,11 +710,10 @@ func (p *Scheduler) Cancel(downloadID string) types.CancelResult {
 	if activeExists || queuedExists {
 		delete(p.downloadLimiters, downloadID)
 	}
+	pub := p.publishing[downloadID]
 	p.mu.Unlock()
 
-	if queuedExists {
-		qCfg.stopRetryPublication()
-	}
+	pub.stopAndWait()
 	if droppedQueued {
 		p.wg.Done()
 	}
@@ -885,6 +891,22 @@ func (p *Scheduler) waitForTask() *queuedTask {
 	}
 }
 
+// publishFailureLocked keeps the ID reserved while sending outside p.mu.
+// Both retry and terminal failures must be visible to Cancel and Pause even
+// after the active download is gone. Returns with p.mu held.
+func (p *Scheduler) publishFailureLocked(ch chan<- types.DownloadEvent, event types.DownloadEvent) {
+	if ch == nil {
+		return
+	}
+	pub := &pendingPublication{stop: make(chan struct{}), done: make(chan struct{})}
+	p.publishing[event.DownloadID] = pub
+	p.mu.Unlock()
+	sendProgressUntil(ch, event, p.progressDone, pub.stop)
+	p.mu.Lock()
+	delete(p.publishing, event.DownloadID)
+	close(pub.done)
+}
+
 func (p *Scheduler) worker() {
 	for {
 		qt := p.waitForTask()
@@ -1024,30 +1046,21 @@ func (p *Scheduler) worker() {
 				p.removeQueueOrderLocked(localCfg.ID)
 				p.queueOrder = append(p.queueOrder, localCfg.ID)
 
-				qt.retryStop = make(chan struct{})
-				qt.retryDone = make(chan struct{})
-				p.mu.Unlock()
+				p.publishFailureLocked(localCfg.ProgressCh, types.DownloadEvent{
+					Type:         types.EventQueued,
+					DownloadID:   localCfg.ID,
+					Filename:     localCfg.Filename,
+					URL:          localCfg.URL,
+					DestPath:     localCfg.DestPath,
+					Mirrors:      localCfg.Mirrors,
+					RateLimit:    localCfg.RateLimit,
+					RateLimitSet: localCfg.RateLimitSet,
+					Workers:      localCfg.Runtime.GetWorkers(),
+					MinChunkSize: localCfg.Runtime.GetMinChunkSize(),
+				})
 
-				if localCfg.ProgressCh != nil {
-					safeSendProgress(localCfg.ProgressCh, types.DownloadEvent{
-						Type:         types.EventQueued,
-						DownloadID:   localCfg.ID,
-						Filename:     localCfg.Filename,
-						URL:          localCfg.URL,
-						DestPath:     localCfg.DestPath,
-						Mirrors:      localCfg.Mirrors,
-						RateLimit:    localCfg.RateLimit,
-						RateLimitSet: localCfg.RateLimitSet,
-						Workers:      localCfg.Runtime.GetWorkers(),
-						MinChunkSize: localCfg.Runtime.GetMinChunkSize(),
-					}, qt.retryStop)
-				}
-				close(qt.retryDone)
-
-				p.mu.Lock()
 				// The entry must still be this task, not a same-ID replacement.
 				if current, ok := p.queued[localCfg.ID]; ok && current == qt {
-					qt.retryStop, qt.retryDone = nil, nil
 					qt.inFlight = false
 
 					now := time.Now()
@@ -1113,13 +1126,10 @@ func (p *Scheduler) worker() {
 				progress.CfgProgress(&localCfg).SetError(err)
 			}
 			delete(p.downloadLimiters, id)
-			p.mu.Unlock()
-
-			// Send outside the lock: safeSendProgress may block on a full
-			// channel and must not hold p.mu while doing so.
 			if errEvent != nil {
-				safeSendProgress(localCfg.ProgressCh, *errEvent, p.progressDone)
+				p.publishFailureLocked(localCfg.ProgressCh, *errEvent)
 			}
+			p.mu.Unlock()
 		}
 		// If paused, we keep it in downloads map for potential resume
 		p.wg.Done()
@@ -1322,9 +1332,6 @@ func (p *Scheduler) GracefulShutdown() {
 		p.armRetryTimerLocked(time.Time{})
 		for id, qt := range p.queued {
 			delete(p.queued, id)
-			if qt.retryStop != nil {
-				close(qt.retryStop)
-			}
 			if !qt.inFlight {
 				p.wg.Done()
 			}

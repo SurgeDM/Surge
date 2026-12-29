@@ -237,6 +237,46 @@ func TestScheduler_CancelDuringRetryPublication(t *testing.T) {
 	})
 }
 
+func TestScheduler_StopDuringErrorPublication(t *testing.T) {
+	for _, action := range []string{"cancel", "pause"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ch := make(chan types.DownloadEvent)
+				pool := New(ch, 1)
+				defer pool.GracefulShutdown()
+
+				const id = "blocked-error"
+				cfg := types.DownloadRecord{ID: id, Filename: "invalid\x00.bin"}
+				accepted, err := pool.AddWithBeforeStart(cfg, func() error {
+					pool.mu.Lock()
+					pool.queued[id].retries = 10 // Exhaust retries before the stat failure.
+					pool.mu.Unlock()
+					return nil
+				})
+				if err != nil || !accepted {
+					t.Fatalf("admission failed: %v", err)
+				}
+				synctest.Wait() // The worker is blocked publishing EventError.
+				start := time.Now()
+				if action == "cancel" {
+					pool.Cancel(id)
+				} else {
+					pool.Pause(id)
+				}
+				select {
+				case ev := <-ch:
+					t.Fatalf("received %s after %s returned", types.EventTypeToString(ev.Type), action)
+				default:
+				}
+				pool.wg.Wait()
+				if time.Since(start) >= terminalSendTimeout {
+					t.Fatal("worker waited for the send timeout")
+				}
+			})
+		})
+	}
+}
+
 // The requeue write must not clobber a same-ID queued replacement: a worker
 // that returns from a failed run and finds the ID re-owned by a queued task
 // settles its own wait group silently instead of overwriting it.
