@@ -279,22 +279,22 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 	d.initMirrorStatus(rawurl, candidateMirrors, activeMirrors, destPath)
 
 	workingPath := destPath + types.IncompleteSuffix
-	downloadCtx, cancel := context.WithCancel(ctx)
+	downloadCtx, cancel := context.WithCancelCause(ctx)
 	queue := NewTaskQueue()
-	stopDownload := func() {
+	stopDownload := func(cause error) {
 		queue.StopDispatch()
-		cancel()
+		cancel(cause)
 	}
 
 	if d.State != nil {
-		d.State.SetCancelFunc(stopDownload)
+		d.State.SetCancelFunc(func() { stopDownload(nil) })
 	}
 
 	client, httpTransport := d.setupNetwork()
 	// Release transport back to the pool ONLY after all helpers and workers are joined (LIFO: runs last)
 	defer transport.DefaultNetworkPool.ReleaseTransport(httpTransport)
 
-	defer cancel()
+	defer cancel(nil)
 
 	workerMirrors := d.getWorkerMirrors(activeMirrors)
 	if fileSize <= 0 {
@@ -650,7 +650,10 @@ func (d *ConcurrentDownloader) runHealthMonitor(ctx context.Context) {
 	}
 }
 
-func (d *ConcurrentDownloader) executeWorkers(ctx context.Context, cancel context.CancelFunc, client *http.Client, outFile *os.File, queue *TaskQueue, fileSize int64, workerMirrors []string, numConns int) error {
+// Distinguish a sibling failure from a pause or caller cancellation.
+var errWorkerFailed = errors.New("another download worker failed")
+
+func (d *ConcurrentDownloader) executeWorkers(ctx context.Context, cancel context.CancelCauseFunc, client *http.Client, outFile *os.File, queue *TaskQueue, fileSize int64, workerMirrors []string, numConns int) error {
 	var wg sync.WaitGroup
 	workerErrors := make(chan error, numConns)
 
@@ -662,7 +665,7 @@ func (d *ConcurrentDownloader) executeWorkers(ctx context.Context, cancel contex
 			err := d.worker(ctx, workerID, workerMirrors, outFile, queue, fileSize, client)
 			if err != nil && !errors.Is(err, context.Canceled) {
 				workerErrors <- err
-				cancel()
+				cancel(errWorkerFailed)
 			}
 		}(i)
 	}
@@ -876,21 +879,34 @@ func (d *ConcurrentDownloader) syncFile(outFile *os.File) error {
 }
 
 func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *http.Client, mirrors []string) (int64, error) {
-	// A malformed 206 takes precedence over ignored ranges when all sources fail.
 	exhaustedErr := types.ErrRangeUnsupported
 	for _, mirror := range mirrors {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		size, err := d.probeSize(ctx, client, mirror)
 		if err == nil {
 			return size, nil
 		}
-		if errors.Is(err, types.ErrInvalidRange) {
-			exhaustedErr = err
-		} else if !errors.Is(err, types.ErrRangeUnsupported) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		if errors.Is(err, types.ErrRetryBudgetExceeded) || errors.Is(err, context.Canceled) {
 			return 0, err
 		}
+		exhaustedErr = preferRangeError(exhaustedErr, err)
 		d.rejectRangeSource(mirror, err)
 	}
 	return 0, exhaustedErr
+}
+
+// A validation error takes precedence over other source failures. Only
+// fall back to a full GET if every source ignored the Range header.
+func preferRangeError(current, rejected error) error {
+	if errors.Is(rejected, types.ErrInvalidRange) || errors.Is(current, types.ErrRangeUnsupported) {
+		return rejected
+	}
+	return current
 }
 
 func (d *ConcurrentDownloader) probeSize(ctx context.Context, client *http.Client, rawurl string) (int64, error) {

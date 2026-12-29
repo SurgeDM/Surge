@@ -34,7 +34,7 @@ var (
 	// the user's quota has been exhausted. Retry is pointless.
 	ErrInsufficientDiskSpace = errors.New("insufficient disk space")
 
-	// ErrInvalidRange indicates a 206 response that cannot safely be written at the requested offset.
+	// ErrInvalidRange indicates a response to a range request that cannot safely be written at the requested offset.
 	ErrInvalidRange = errors.New("invalid partial response")
 
 	// ErrRangeUnsupported indicates the server returned 200 OK without range content when requested

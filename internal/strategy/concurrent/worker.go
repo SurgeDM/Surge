@@ -89,6 +89,11 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 
 		for {
 			if err := ctx.Err(); err != nil {
+				// Keep a completed validation failure in the joined worker
+				// errors even if a sibling stopped dispatch during Body.Close.
+				if errors.Is(lastErr, types.ErrInvalidRange) && context.Cause(ctx) == errWorkerFailed {
+					break
+				}
 				lastErr = err
 				break
 			}
@@ -103,8 +108,8 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				if rejected := d.rangeErrors[mirrors[idx]]; rejected == nil {
 					eligibleHosts = append(eligibleHosts, mirrorHosts[idx])
 					eligibleIndexes = append(eligibleIndexes, idx)
-				} else if errors.Is(rejected, types.ErrInvalidRange) {
-					exhaustedErr = rejected
+				} else {
+					exhaustedErr = preferRangeError(exhaustedErr, rejected)
 				}
 			}
 			d.soft403Mu.Unlock()
@@ -161,6 +166,11 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 			// Preserve the disk-full error even if the download was also canceled.
 			if types.IsInsufficientDiskSpace(lastErr) {
 				break
+			}
+
+			if errors.Is(lastErr, types.ErrInvalidRange) || errors.Is(lastErr, types.ErrRangeUnsupported) {
+				d.rejectRangeSource(currentURL, lastErr)
+				continue
 			}
 
 			if err := ctx.Err(); err != nil {
@@ -277,11 +287,6 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				currentMirrorIdx = (currentMirrorIdx + 1) % len(mirrors)
 				lastErr = nil
 				break
-			}
-
-			if errors.Is(lastErr, types.ErrRangeUnsupported) || errors.Is(lastErr, types.ErrInvalidRange) {
-				d.rejectRangeSource(currentURL, lastErr)
-				continue
 			}
 
 			// Permanent HTTP (404/401/410/416): stop without burning
@@ -407,6 +412,9 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 		// A full response is safe only for a whole-file request.
 		if task.Offset != 0 || task.Length != totalSize {
 			return types.ErrRangeUnsupported
+		}
+		if err := transport.ValidateRangeBody(resp, totalSize); err != nil {
+			return err
 		}
 	case http.StatusPartialContent:
 		// Work stealing can shorten StopAt after dispatch. Validate against

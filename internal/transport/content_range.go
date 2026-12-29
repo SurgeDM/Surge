@@ -33,12 +33,21 @@ func ValidateContentRange(resp *http.Response, start, end, expectedSize int64) (
 	if expectedSize > 0 && int64(total) != expectedSize {
 		return 0, fmt.Errorf("%w: Content-Range total %d, expected %d", types.ErrInvalidRange, total, expectedSize)
 	}
-	if resp.ContentLength >= 0 && resp.ContentLength != end-start+1 {
-		return 0, fmt.Errorf("%w: Content-Length %d for bytes %d-%d", types.ErrInvalidRange, resp.ContentLength, start, end)
+	if err := ValidateRangeBody(resp, end-start+1); err != nil {
+		return 0, err
+	}
+	return int64(total), nil
+}
+
+// ValidateRangeBody checks the representation before a worker writes a 206 or
+// a whole-file 200. Chunked transfers have no declared length to compare.
+func ValidateRangeBody(resp *http.Response, expectedLength int64) error {
+	if resp.ContentLength >= 0 && resp.ContentLength != expectedLength {
+		return fmt.Errorf("%w: Content-Length %d, expected %d", types.ErrInvalidRange, resp.ContentLength, expectedLength)
 	}
 	encodings := resp.Header.Values("Content-Encoding")
 	if resp.Uncompressed || len(encodings) > 1 || (len(encodings) == 1 && !strings.EqualFold(encodings[0], "identity")) {
-		return 0, fmt.Errorf("%w: expected identity encoding, got %q", types.ErrInvalidRange, encodings)
+		return fmt.Errorf("%w: expected identity encoding, got %q", types.ErrInvalidRange, encodings)
 	}
-	return int64(total), nil
+	return nil
 }
