@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/SurgeDM/Surge/internal/config"
@@ -177,7 +176,11 @@ func (m *RootModel) handleFilePickerGotoHome() tea.Cmd {
 			targetDir = filepath.Join(homeDir, "Downloads")
 		}
 	}
-	m.filepicker = newFilepicker(targetDir)
+	fp := newFilepicker(targetDir)
+	fp.FileAllowed = m.filepicker.FileAllowed
+	fp.DirAllowed = m.filepicker.DirAllowed
+	fp.AllowedTypes = m.filepicker.AllowedTypes
+	m.filepicker = fp
 	return m.filepicker.Init()
 }
 
@@ -190,13 +193,6 @@ func (m *RootModel) applyFilePickerMode(fileAllowed, dirAllowed bool) {
 	m.filepicker.FileAllowed = fileAllowed
 	m.filepicker.DirAllowed = dirAllowed
 
-	if fileAllowed {
-		m.filepicker.KeyMap.Select = key.NewBinding(key.WithKeys(".", "enter"))
-		m.filepicker.KeyMap.Open = key.NewBinding(key.WithKeys(".", "enter", "right"))
-	} else {
-		m.filepicker.KeyMap.Select = key.NewBinding(key.WithKeys("."))
-		m.filepicker.KeyMap.Open = key.NewBinding(key.WithKeys(".", "right"))
-	}
 }
 
 func (m *RootModel) openDirectoryPicker(origin FilePickerOrigin, originalPath, browseDir string, fileAllowed, dirAllowed bool) tea.Cmd {

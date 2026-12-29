@@ -915,8 +915,8 @@ func TestUpdate_QuitCancelsEnqueueContext(t *testing.T) {
 		cancelEnqueue: cancel,
 	}
 
-	// ctrl+c should open the quit confirmation modal, not shut down immediately
-	updated, _ := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	// Ctrl+Q opens the quit confirmation modal.
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl})
 	m2 := updated.(RootModel)
 
 	if m2.state != QuitConfirmState {
@@ -937,6 +937,29 @@ func TestUpdate_QuitCancelsEnqueueContext(t *testing.T) {
 	case <-ctx.Done():
 	default:
 		t.Fatal("expected quit to cancel enqueue context")
+	}
+}
+
+func TestDashboardConfiguredForceQuitSkipsConfirmation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := RootModel{
+		state:         DashboardState,
+		keys:          config.DefaultKeyMap(),
+		list:          NewDownloadList(80, 20),
+		cancelEnqueue: cancel,
+	}
+	m.keys.Dashboard.ForceQuit.SetKeys("ctrl+s")
+
+	updated, _ := m.updateDashboard(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	m = updated.(RootModel)
+	if m.state != DashboardState || m.shuttingDown {
+		t.Fatal("the old force-quit key should have no effect")
+	}
+	updated, cmd := m.updateDashboard(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	m = updated.(RootModel)
+	if m.state == QuitConfirmState || !m.shuttingDown || cmd == nil || ctx.Err() == nil {
+		t.Fatal("the configured force-quit key should begin shutdown immediately")
 	}
 }
 
@@ -1375,7 +1398,7 @@ func TestUpdate_DashboardSlashSearchesInsteadOfFilteringList(t *testing.T) {
 func TestUpdate_DashboardSearchEscapeKeysClearAndExit(t *testing.T) {
 	for _, keyPress := range []tea.KeyPressMsg{
 		{Code: tea.KeyEscape},
-		{Code: 'q', Text: "Q", Mod: tea.ModShift},
+		{Code: 'c', Mod: tea.ModCtrl},
 	} {
 		t.Run(keyPress.String(), func(t *testing.T) {
 			m := InitialRootModel(1701, "test", nil, nil, config.DefaultSettings(), false)

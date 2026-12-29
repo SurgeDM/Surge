@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/config"
 )
@@ -120,4 +121,24 @@ func TestFilepickerJump(t *testing.T) {
 	}
 	// Cursor should remain at dog.txt
 	checkCurrent("dog.txt")
+}
+
+func TestFilePickerJumpRespectsConfiguredCase(t *testing.T) {
+	binding := key.NewBinding(key.WithKeys("a-z", "!", "3"))
+	for _, tc := range []struct {
+		char rune
+		mod  tea.KeyMod
+		want bool
+	}{
+		{'l', 0, true},
+		{'L', tea.ModShift, false},
+		{'!', tea.ModShift, true},
+		{'3', 0, true},
+		{'1', 0, false},
+	} {
+		msg := tea.KeyPressMsg{Code: tc.char, Text: string(tc.char), Mod: tc.mod}
+		if got := matchesFilePickerJump(msg, binding); got != tc.want {
+			t.Errorf("jump match for %q = %v, want %v", tc.char, got, tc.want)
+		}
+	}
 }

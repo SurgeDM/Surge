@@ -19,8 +19,9 @@ and file locations.
 
 ## Change keybindings
 
-Surge generates `keymap.json` on first start. Edit that file to change TUI
-shortcuts. Invalid or missing bindings fall back to the built-in defaults.
+Run `surge config keymap --write` to populate `keymap.json` with defaults, then
+edit that file to change TUI shortcuts. Omitted bindings use the built-in
+defaults, and an empty keys array disables a binding.
 
 See [Keymap configuration](../SETTINGS.md#keymap-configuration) for the file
 format and platform-specific path.

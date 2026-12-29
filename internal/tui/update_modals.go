@@ -192,15 +192,16 @@ func (m RootModel) updateDuplicateWarning(msg tea.KeyPressMsg) (tea.Model, tea.C
 	return m, nil
 }
 
-func (m RootModel) updateQuitConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	confirmQuit := func() (tea.Model, tea.Cmd) {
-		if m.cancelEnqueue != nil {
-			m.cancelEnqueue()
-		}
-		m.releasePowerInhibitor()
-		m.shuttingDown = true
-		return m, shutdownCmd(m.Service)
+func (m RootModel) beginShutdown() (tea.Model, tea.Cmd) {
+	if m.cancelEnqueue != nil {
+		m.cancelEnqueue()
 	}
+	m.releasePowerInhibitor()
+	m.shuttingDown = true
+	return m, shutdownCmd(m.Service)
+}
+
+func (m RootModel) updateQuitConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	cancelQuit := func() (tea.Model, tea.Cmd) {
 		m.state = DashboardState
 		m.quitConfirmFocused = 0
@@ -211,14 +212,14 @@ func (m RootModel) updateQuitConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if key.Matches(msg, m.keys.QuitConfirm.Yes) {
-		return confirmQuit()
+		return m.beginShutdown()
 	}
 	if key.Matches(msg, m.keys.QuitConfirm.No) {
 		return cancelQuit()
 	}
 	if key.Matches(msg, m.keys.QuitConfirm.Select) {
 		if m.quitConfirmFocused == 0 {
-			return confirmQuit()
+			return m.beginShutdown()
 		}
 		return cancelQuit()
 	}

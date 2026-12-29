@@ -254,10 +254,7 @@ func (m RootModel) renderSettingsHelp(width int) string {
 	if m.SettingsIsEditing {
 		helpText = help.View(m.keys.SettingsEditor)
 		if typ := m.getCurrentSettingType(); typ == config.TypeCustomCategory || typ == config.TypeCustomCategoryAdd {
-			navigation := []key.Binding{
-				key.NewBinding(key.WithKeys("tab", "down"), key.WithHelp("tab/\u2193", "next field")),
-				key.NewBinding(key.WithKeys("shift+tab", "up"), key.WithHelp("shift+tab/\u2191", "prev field")),
-			}
+			navigation := []key.Binding{m.keys.SettingsEditor.NextField, m.keys.SettingsEditor.PrevField}
 			if m.catMgrEditField == 3 && !m.IsRemote {
 				navigation = append(navigation, m.keys.Settings.Browse)
 			}
@@ -580,7 +577,7 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 		positions := len(lines) - visible + 1
 		start := ((m.settingsDetailScroll % positions) + positions) % positions
 		detail = strings.Join(lines[start:start+visible], "\n") + "\n" +
-			lipgloss.NewStyle().Foreground(colors.Gray()).Render("PgUp/PgDn scroll")
+			lipgloss.NewStyle().Foreground(colors.Gray()).Render(m.keys.Settings.ScrollDetailsUp.Help().Key+"/"+m.keys.Settings.ScrollDetailsDown.Help().Key+" scroll")
 	}
 
 	if (meta.Type == config.TypeCustomCategory || meta.Type == config.TypeCustomCategoryAdd) && lipgloss.Height(detail) > rows {

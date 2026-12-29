@@ -29,7 +29,7 @@ func (m *RootModel) renderDownloadsBox(width, height int, stats ViewStats) strin
 		var searchDisplay string
 		if m.searchActive {
 			searchDisplay = m.searchInput.View() +
-				lipgloss.NewStyle().Foreground(colors.LightGray()).Render(" [esc] Exit")
+				lipgloss.NewStyle().Foreground(colors.LightGray()).Render(" ["+m.keys.Search.Cancel.Help().Key+"] Exit")
 		} else {
 			// Show query with an edit hint.
 			searchDisplay = lipgloss.NewStyle().Foreground(colors.Pink()).Render(m.searchQuery) +

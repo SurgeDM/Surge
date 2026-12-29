@@ -56,14 +56,15 @@ func testKeyMapInHelp(t *testing.T, name string, km helperKeyMap, ignored map[st
 
 func TestDashboardKeyMap_AllKeysInHelp(t *testing.T) {
 	ignored := map[string]bool{
-		"Up":        true, // Basic navigation
-		"Down":      true, // Basic navigation
-		"LogUp":     true, // Log navigation (only when log is focused)
-		"LogDown":   true, // Log navigation
-		"LogTop":    true, // Log navigation
-		"LogBottom": true, // Log navigation
-		"LogClose":  true, // Log navigation
-		"ForceQuit": true, // Internal/Alternative quit
+		"Up":              true, // Basic navigation
+		"Down":            true, // Basic navigation
+		"LogUp":           true, // Log navigation (only when log is focused)
+		"LogDown":         true, // Log navigation
+		"LogTop":          true, // Log navigation
+		"LogBottom":       true, // Log navigation
+		"LogClose":        true, // Log navigation
+		"LogOpen":         true, // Log navigation
+		"LogMessageClose": true, // Log message modal
 	}
 	testKeyMapInHelp(t, "Dashboard", Keys.Dashboard, ignored)
 }
@@ -81,10 +82,6 @@ func TestFilePickerKeyMap_AllKeysInHelp(t *testing.T) {
 
 func TestSettingsKeyMap_AllKeysInHelp(t *testing.T) {
 	testKeyMapInHelp(t, "Settings", Keys.Settings, nil)
-}
-
-func TestCategoryManagerKeyMap_AllKeysInHelp(t *testing.T) {
-	testKeyMapInHelp(t, "CategoryMgr", Keys.CategoryMgr, nil)
 }
 
 func TestQuitConfirmKeyMap_AllKeysInHelp(t *testing.T) {

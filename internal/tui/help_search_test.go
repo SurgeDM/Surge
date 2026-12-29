@@ -73,8 +73,8 @@ func TestHelpSearchPasteAndNoMatches(t *testing.T) {
 	}
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'Q', Text: "Q"})
 	m = updated.(RootModel)
-	if m.helpSearchActive || m.helpSearchQuery != "" || m.state != HelpModalState {
-		t.Fatal("Q should clear help search")
+	if !m.helpSearchActive || m.helpSearchQuery != "no-such-shortcutQ" || m.state != HelpModalState {
+		t.Fatal("Q should be typed into the help search")
 	}
 }
 
