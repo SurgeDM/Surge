@@ -418,7 +418,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 }
 
 // shouldFallbackToSingle permits a restart only for confirmed range rejection.
-// Pause, cancellation and disk-full errors take precedence in joined errors.
+// Pause, cancellation, disk-full and range validation errors take precedence in joined errors.
 func shouldFallbackToSingle(downloadErr error, downloaded int64) bool {
 	if downloadErr == nil {
 		return false
@@ -432,10 +432,7 @@ func shouldFallbackToSingle(downloadErr error, downloaded int64) bool {
 	if types.IsInsufficientDiskSpace(downloadErr) {
 		return false
 	}
-	if errors.Is(downloadErr, types.ErrRangeUnsupported) {
-		return true
-	}
-	return false
+	return !errors.Is(downloadErr, types.ErrInvalidRange) && errors.Is(downloadErr, types.ErrRangeUnsupported)
 }
 
 // Download is the CLI entry point (non-TUI) - convenience wrapper

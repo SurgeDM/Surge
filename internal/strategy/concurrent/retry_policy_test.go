@@ -106,6 +106,25 @@ func TestIgnoredRangeMirrorDoesNotDiscardHealthyMirror(t *testing.T) {
 	}
 }
 
+func TestLateIgnoredRangePreservesValidationError(t *testing.T) {
+	d := NewConcurrentDownloader("late-response", nil, nil, nil)
+	d.rangeErrors = make(map[string]error)
+	invalid := fmt.Errorf("wrong offset: %w", types.ErrInvalidRange)
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Another worker has rejected this source while our request is in flight.
+		d.rejectRangeSource("http://"+r.Host, invalid)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	queue := NewTaskQueue()
+	queue.Push(types.Task{Length: 50})
+	err := d.worker(t.Context(), 0, []string{server.URL}, nil, queue, 100, server.Client())
+	if !errors.Is(err, invalid) || errors.Is(err, types.ErrRangeUnsupported) {
+		t.Fatalf("late 200 replaced the original validation error: %v", err)
+	}
+}
+
 func TestWorkerNoEligibleMirrorsCleansUpActiveTask(t *testing.T) {
 	for _, withState := range []bool{false, true} {
 		for _, withGate := range []bool{false, true} {

@@ -10,7 +10,8 @@ import (
 )
 
 // ValidateContentRange checks a single 206 response against the inclusive range
-// sent on the wire. A zero expected size lets a one-byte probe discover the size.
+// sent on the wire. The response must give a numeric total even when the caller
+// knows the size. A zero expected size lets a probe discover that total.
 func ValidateContentRange(resp *http.Response, start, end, expectedSize int64) (int64, error) {
 	values := resp.Header.Values("Content-Range")
 	if len(values) != 1 {

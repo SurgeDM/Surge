@@ -105,6 +105,9 @@ func TestShouldFallbackToSingleRequiresRangeUnsupportedSentinel(t *testing.T) {
 	if shouldFallbackToSingle(types.ErrInvalidRange, 0) || shouldRetryFailedDownload(false, types.ErrInvalidRange, 0) {
 		t.Fatal("malformed partial responses must stop after mirror exhaustion")
 	}
+	if shouldFallbackToSingle(errors.Join(types.ErrRangeUnsupported, types.ErrInvalidRange), 0) {
+		t.Fatal("a joined validation failure must prevent a full-stream restart")
+	}
 	if !shouldFallbackToSingle(fmt.Errorf("download failed: %w", types.ErrRangeUnsupported), 1) {
 		t.Fatal("wrapped ErrRangeUnsupported must trigger fallback")
 	}

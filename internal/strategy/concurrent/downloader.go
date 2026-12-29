@@ -139,6 +139,16 @@ func (d *ConcurrentDownloader) getInitialConnections(fileSize int64) int {
 	return InitialConnectionCount(d.Runtime, fileSize)
 }
 
+// A late 200 from another in-flight request must never erase a malformed 206.
+func (d *ConcurrentDownloader) rejectRangeSource(url string, err error) {
+	d.soft403Mu.Lock()
+	if !errors.Is(d.rangeErrors[url], types.ErrInvalidRange) {
+		d.rangeErrors[url] = err
+	}
+	d.soft403Mu.Unlock()
+	d.ReportMirrorError(url)
+}
+
 // ReportMirrorError marks a mirror as having an error in the state
 func (d *ConcurrentDownloader) ReportMirrorError(url string) {
 	if d.State == nil {
@@ -286,10 +296,10 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 
 	defer cancel()
 
-	// Ensure we have the total file size
+	workerMirrors := d.getWorkerMirrors(activeMirrors)
 	if fileSize <= 0 {
 		var err error
-		fileSize, err = d.bootstrapMetadata(downloadCtx, client, rawurl)
+		fileSize, err = d.bootstrapMetadata(downloadCtx, client, workerMirrors)
 		if err != nil {
 			return err
 		}
@@ -303,7 +313,6 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 	effectiveSizeForWorkers := d.getEffectiveSizeForWorkers(fileSize, savedState, isResume)
 
 	numConns := d.getInitialConnections(effectiveSizeForWorkers)
-	workerMirrors := d.getWorkerMirrors(activeMirrors)
 	workerHosts := make([]string, len(workerMirrors))
 	for i, mirror := range workerMirrors {
 		workerHosts[i] = transport.MirrorHost(mirror)
@@ -866,7 +875,25 @@ func (d *ConcurrentDownloader) syncFile(outFile *os.File) error {
 	return nil
 }
 
-func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *http.Client, rawurl string) (int64, error) {
+func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *http.Client, mirrors []string) (int64, error) {
+	// A malformed 206 takes precedence over ignored ranges when all sources fail.
+	exhaustedErr := types.ErrRangeUnsupported
+	for _, mirror := range mirrors {
+		size, err := d.probeSize(ctx, client, mirror)
+		if err == nil {
+			return size, nil
+		}
+		if errors.Is(err, types.ErrInvalidRange) {
+			exhaustedErr = err
+		} else if !errors.Is(err, types.ErrRangeUnsupported) {
+			return 0, err
+		}
+		d.rejectRangeSource(mirror, err)
+	}
+	return 0, exhaustedErr
+}
+
+func (d *ConcurrentDownloader) probeSize(ctx context.Context, client *http.Client, rawurl string) (int64, error) {
 	host := transport.MirrorHost(rawurl)
 	for {
 		until := d.hostLimiter.BlockedUntil(host, time.Now())

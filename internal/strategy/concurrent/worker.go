@@ -280,10 +280,7 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 			}
 
 			if errors.Is(lastErr, types.ErrRangeUnsupported) || errors.Is(lastErr, types.ErrInvalidRange) {
-				d.soft403Mu.Lock()
-				d.rangeErrors[currentURL] = lastErr
-				d.soft403Mu.Unlock()
-				d.ReportMirrorError(currentURL)
+				d.rejectRangeSource(currentURL, lastErr)
 				continue
 			}
 

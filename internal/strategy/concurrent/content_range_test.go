@@ -94,13 +94,56 @@ func TestWrongRangeRejectedBeforeWrite(t *testing.T) {
 	}
 }
 
+func TestBootstrapRejectsWrongProbeAndUsesActiveMirror(t *testing.T) {
+	const size = 8192
+	dir := testutil.SetupStateDB(t)
+	primary := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Range"); got != "bytes=0-0" {
+			t.Errorf("rejected primary received range %q", got)
+		}
+		w.Header().Set("Content-Range", "bytes 1-1/8192")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
+	}))
+	defer primary.Close()
+	backup := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveRequestedRange(w, r, size)
+	}))
+	defer backup.Close()
+
+	path := filepath.Join(dir, "bootstrap.bin")
+	if err := os.WriteFile(path+types.IncompleteSuffix, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	state := progress.New("bootstrap", 0)
+	d := NewConcurrentDownloader("bootstrap", nil, state, nil)
+	mirrors := []string{backup.URL}
+	if err := d.Download(t.Context(), primary.URL, mirrors, mirrors, path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if d.TotalSize != size || state.Bytes.Downloaded.Load() != size {
+		t.Fatalf("total=%d downloaded=%d, want %d", d.TotalSize, state.Bytes.Downloaded.Load(), size)
+	}
+}
+
+// WaitN runs after the worker has read its buffer and before it takes RangeMu.
+type stealAfterRead struct {
+	active *ActiveTask
+}
+
+func (s stealAfterRead) WaitN(context.Context, int64) error {
+	s.active.RangeMu.Lock()
+	defer s.active.RangeMu.Unlock()
+	s.active.StopAt.Store(s.active.Task.Length / 2)
+	return nil
+}
+
 // The original response remains valid after another worker takes its tail.
 func TestDownloadTaskValidatesDispatchedRangeAfterSteal(t *testing.T) {
 	const size = 8192
 	active := &ActiveTask{Task: types.Task{Length: size}}
 	active.StopAt.Store(size)
 	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		active.StopAt.Store(size / 2)
 		serveRequestedRange(w, r, size)
 	}))
 	defer server.Close()
@@ -111,8 +154,16 @@ func TestDownloadTaskValidatesDispatchedRangeAfterSteal(t *testing.T) {
 	}
 	defer func() { _ = out.Close() }()
 	d := NewConcurrentDownloader("stolen", nil, nil, nil)
+	d.Limiter = stealAfterRead{active}
 	if err := d.downloadTask(t.Context(), server.URL, out, active, make([]byte, size), server.Client(), size); err != nil {
 		t.Fatal(err)
+	}
+	info, err := out.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != size/2 {
+		t.Fatalf("file size %d, want %d", info.Size(), size/2)
 	}
 	if got := active.CurrentOffset.Load(); got != size/2 {
 		t.Fatalf("wrote through offset %d, want %d", got, size/2)
