@@ -755,7 +755,7 @@ func GetDownload(id string) (*types.DownloadRecord, error) {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
 
-	list, err := loadMasterListUnlocked()
+	list, err := loadMasterListReadOnlyUnlocked()
 	if err != nil {
 		return nil, err
 	}

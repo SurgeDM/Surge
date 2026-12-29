@@ -685,13 +685,16 @@ func TestCleanMasterReadsAndUnchangedSummaryDoNotRewriteHistory(t *testing.T) {
 	}
 }
 
-func TestListAllDownloadsUnsupportedVersionPreservesMasterState(t *testing.T) {
+func TestHistoryLookupsPreserveUnsupportedMasterVersion(t *testing.T) {
 	setupTestDB(t)
 
 	if err := atomicWrite(getMasterPath(), MasterState{Version: 1}); err != nil {
 		t.Fatalf("writing unsupported master state failed: %v", err)
 	}
 
+	if record, err := GetDownload("missing"); err != nil || record != nil {
+		t.Fatalf("GetDownload on unsupported history = %+v, %v", record, err)
+	}
 	downloads, err := ListAllDownloads()
 	if err != nil {
 		t.Fatalf("ListAllDownloads failed: %v", err)
