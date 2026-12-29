@@ -11,7 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -213,46 +213,42 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 		state.Tasks = []types.Task{}
 	}
 
-	ds := DetailState{
-		Version: 2,
-		State:   toPersistedDetail(state),
-	}
+	detail := DetailState{Version: 2, State: toPersistedDetail(state)}
 
-	if err := ensureDirs(); err != nil {
-		return err
-	}
-
-	// Acquire the write lock for both the detail write and the master list update.
-	// Snapshot baseDir here so both operations use the same directory — eliminating
-	// the race window that existed when baseDir was re-read under a separate RLock
-	// after ensureDirs() had already released its own RLock.
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	if clearedFailures[state.ID] {
+		return fmt.Errorf("%w: %s", types.ErrNotFound, state.ID)
+	}
+	if err := ensureDirsLocked(); err != nil {
+		return err
+	}
 	if movingDownloads[state.ID] {
 		return types.ErrMoving
 	}
 
-	dir := baseDir
-	if dir == "" {
-		return fmt.Errorf("state backend not configured")
-	}
-
-	detailPath, err := getDetailPath(dir, state.ID)
+	detailPath, err := getDetailPath(baseDir, state.ID)
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(detailPath, ds); err != nil {
+	if err := atomicWrite(detailPath, detail); err != nil {
 		return fmt.Errorf("failed to write detail state: %w", err)
 	}
 
 	// Update the lightweight index (MasterList)
-	list, err := loadMasterListUnlocked()
+	list, needsScrub, err := readMasterListLocked(true)
 	if err != nil {
 		return fmt.Errorf("failed to load master list: %w", err)
 	}
 	found := false
 	for i, e := range list.Downloads {
 		if e.ID == state.ID {
+			if !needsScrub && e.URL == state.URL && e.DestPath == state.DestPath &&
+				e.Filename == state.Filename && e.TotalSize == state.TotalSize &&
+				e.Downloaded == state.Downloaded && e.TimeTaken == state.Elapsed/int64(time.Millisecond) &&
+				e.Workers == state.Workers && e.MinChunkSize == state.MinChunkSize {
+				return nil
+			}
 			list.Downloads[i].URL = state.URL
 			list.Downloads[i].DestPath = state.DestPath
 			list.Downloads[i].Filename = state.Filename
@@ -425,15 +421,7 @@ func DeleteState(id string) error {
 	if movingDownloads[id] {
 		return types.ErrMoving
 	}
-
-	detailPath, invalidID := getDetailPath(baseDir, id)
-	if invalidID == nil {
-		if err := utils.RemoveFile(detailPath); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to remove detail state: %w", err)
-		}
-	}
-
-	// Also remove from the master list so LoadState won't find an orphaned index entry.
+	invalidID := ValidateDownloadID(id)
 	list, err := loadMasterListUnlocked()
 	if err != nil {
 		return err
@@ -448,11 +436,82 @@ func DeleteState(id string) error {
 	if invalidID != nil && len(out) == len(list.Downloads) {
 		return invalidID
 	}
-	list.Downloads = out
-	if err := saveMasterListLocked(list); err != nil {
+	if err := saveMasterListLocked(&types.MasterList{Downloads: out}); err != nil {
 		return err
 	}
+	// A purge needs the recorded destination to retry after a restart. Restore
+	// the original index before releasing the lock if the checkpoint is blocked.
+	err = removeDownloadDetail(id)
+	if err != nil && len(out) != len(list.Downloads) {
+		restoreErr := saveMasterListLocked(list)
+		if restoreErr == nil {
+			return err
+		}
+		err = errors.Join(err, fmt.Errorf("restore download history: %w", restoreErr))
+	}
 	delete(hookStates, id)
+	if err != nil {
+		return &RemovalCleanupError{err}
+	}
+	return nil
+}
+
+// RemovalCleanupError reports a committed removal with files left to clean up.
+type RemovalCleanupError struct{ err error }
+
+func (e *RemovalCleanupError) Error() string { return e.err.Error() }
+func (e *RemovalCleanupError) Unwrap() error { return e.err }
+
+// RetryDetailCleanup retries a committed DeleteState without deleting a new
+// download that has since claimed the same ID.
+func RetryDetailCleanup(id string) error {
+	masterMu.Lock()
+	defer masterMu.Unlock()
+	list, err := loadMasterListReadOnlyUnlocked()
+	if err != nil {
+		return err
+	}
+	for _, entry := range list.Downloads {
+		if entry.ID == id {
+			return types.ErrIDExists
+		}
+	}
+	return removeDownloadDetail(id)
+}
+
+type downloadRemoval struct {
+	id      string
+	partial string
+}
+
+func removeDownloadDetail(id string) error {
+	path, err := getDetailPath(baseDir, id)
+	if err != nil {
+		return nil // Legacy IDs have no detail path.
+	}
+	if err := utils.RemoveFile(path); err != nil {
+		return fmt.Errorf("remove detail for %s: %w", id, err)
+	}
+	return nil
+}
+
+// Called with masterMu held after committing the new master list.
+func cleanupRemovedDownloads(removals []downloadRemoval) error {
+	var errs []error
+	for _, removal := range removals {
+		delete(hookStates, removal.id)
+		if err := removeDownloadDetail(removal.id); err != nil {
+			errs = append(errs, err)
+		}
+		if removal.partial != "" {
+			if err := utils.RemoveFile(removal.partial); err != nil {
+				errs = append(errs, fmt.Errorf("remove invalid partial for %s: %w", removal.id, err))
+			}
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return &RemovalCleanupError{err}
+	}
 	return nil
 }
 
@@ -484,24 +543,21 @@ func LoadMasterList() (*types.MasterList, error) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
 
-	list, err := loadMasterListUnlocked()
+	list, needsScrub, err := readMasterListLocked(true)
 	if err != nil {
 		return nil, err
 	}
-	if baseDir == "" {
-		return list, nil
-	}
-	if _, err := os.Stat(getMasterPath()); err == nil {
+	if needsScrub {
 		if err := saveMasterListLocked(list); err != nil {
 			return nil, err
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
 	}
 	return list, nil
 }
 
-func sanitizeMasterDownload(download *types.DownloadRecord) {
+func sanitizeMasterDownload(download *types.DownloadRecord) bool {
+	needsScrub := download.Headers != nil || download.ProgressState != nil || download.Runtime != nil ||
+		download.IsResume || download.IsExplicitCategory || download.SupportsRange
 	download.Headers = nil
 	download.ProgressCh = nil
 	download.ProgressState = nil
@@ -510,6 +566,7 @@ func sanitizeMasterDownload(download *types.DownloadRecord) {
 	download.IsResume = false
 	download.IsExplicitCategory = false
 	download.SupportsRange = false
+	return needsScrub
 }
 
 func saveMasterListLocked(list *types.MasterList) error {
@@ -517,9 +574,6 @@ func saveMasterListLocked(list *types.MasterList) error {
 }
 
 func saveMasterListContextLocked(ctx context.Context, list *types.MasterList) error {
-	if baseDir == "" {
-		return fmt.Errorf("state backend not configured")
-	}
 	if err := ensureDirsLocked(); err != nil {
 		return err
 	}
@@ -540,6 +594,11 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 	defer notify(false)
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	// Lifecycle events can arrive after history is cleared. Only a new
+	// admission through InsertToMasterList can reclaim a cleared ID.
+	if clearedFailures[entry.ID] {
+		return fmt.Errorf("%w: %s", types.ErrNotFound, entry.ID)
+	}
 	if movingDownloads[entry.ID] {
 		return types.ErrMoving
 	}
@@ -567,12 +626,19 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 			if e.Status == "completed" {
 				entry.DestPath = e.DestPath
 			}
-			if entry.Status == "completed" && entry.PendingCategoryMove != "" {
-				target := filepath.Join(entry.PendingCategoryMove, filepath.Base(entry.DestPath))
-				if target == entry.DestPath {
+			if entry.Status == "completed" && e.PendingCategoryMove != "" {
+				// Copy and unlink the same reserved file, even on a stale completion.
+				if entry.DestPath != e.DestPath {
+					return fmt.Errorf("download destination changed before category move")
+				}
+				target, err := categoryMoveTarget(e.PendingCategoryMove, e.DestPath)
+				if err != nil {
+					return err
+				}
+				if target == e.DestPath {
 					entry.PendingCategoryMove = ""
 				} else {
-					fresh, index, moveErr := copyCategoryOutsideLock(e, target, notify)
+					fresh, index, moveErr := copyCategoryOutsideLock(list, i, target, notify)
 					if fresh == nil {
 						return moveErr
 					}
@@ -580,19 +646,11 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 					if moveErr != nil {
 						entry.CategoryMoveError = moveErr.Error()
 					} else {
-						oldPath := entry.DestPath
 						entry.DestPath = target
 						entry.PendingCategoryMove = ""
 						entry.CategoryMoveError = ""
 						list.Downloads[i] = entry
-						if err := saveMasterListLocked(list); err != nil {
-							_ = os.Remove(target)
-							return err
-						}
-						if err := os.Remove(oldPath); err != nil {
-							return &CategoryMoveCleanupError{fmt.Errorf("moved file, but old copy remains: %w", err)}
-						}
-						return nil
+						return commitCategoryMoveLocked(list, e.DestPath, target, "moved file, but old copy remains")
 					}
 				}
 			}
@@ -638,13 +696,15 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 	}
 	entry.RateLimit, entry.RateLimitSet = readRate()
 
-	var detailPath string
+	if baseDir == "" {
+		return fmt.Errorf("state backend not configured")
+	}
+	detailPath, err := getDetailPath(baseDir, entry.ID)
+	if err != nil {
+		return err
+	}
 	if len(entry.Headers) > 0 {
 		if err := ensureDirsLocked(); err != nil {
-			return err
-		}
-		detailPath, err = getDetailPath(baseDir, entry.ID)
-		if err != nil {
 			return err
 		}
 		detail := toPersistedDetail(&entry)
@@ -653,88 +713,72 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 		if err := atomicWriteContext(ctx, detailPath, DetailState{Version: 2, State: detail}); err != nil {
 			return fmt.Errorf("persist queued download headers: %w", err)
 		}
+	} else if err := utils.RemoveFile(detailPath); err != nil {
+		// A prior removal may have committed without deleting the old checkpoint.
+		return fmt.Errorf("remove stale checkpoint before reusing download ID: %w", err)
 	}
 
 	list.Downloads = append(list.Downloads, entry)
 	if err := saveMasterListContextLocked(ctx, list); err != nil {
-		if detailPath != "" {
+		if len(entry.Headers) > 0 {
 			if removeErr := os.Remove(detailPath); removeErr != nil {
 				return errors.Join(err, fmt.Errorf("remove uncommitted download detail: %w", removeErr))
 			}
 		}
 		return err
 	}
+	delete(clearedFailures, entry.ID)
 	return nil
 }
 
 func loadMasterListUnlocked() (*types.MasterList, error) {
-	return loadMasterListWithUnsupportedVersionCleanupUnlocked(true)
+	list, _, err := readMasterListLocked(true)
+	return list, err
 }
 
 func loadMasterListReadOnlyUnlocked() (*types.MasterList, error) {
-	return loadMasterListWithUnsupportedVersionCleanupUnlocked(false)
+	list, _, err := readMasterListLocked(false)
+	return list, err
 }
 
-func loadMasterListWithUnsupportedVersionCleanupUnlocked(cleanupUnsupported bool) (*types.MasterList, error) {
+func readMasterListLocked(cleanupUnsupported bool) (*types.MasterList, bool, error) {
 	if baseDir == "" {
-		return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
+		return &types.MasterList{Downloads: []types.DownloadRecord{}}, false, nil
 	}
 	var ms MasterState
 	if err := loadGob(getMasterPath(), &ms); err != nil {
 		if os.IsNotExist(err) {
-			return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
+			return &types.MasterList{Downloads: []types.DownloadRecord{}}, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if ms.Version != 2 {
+		list := &types.MasterList{Downloads: []types.DownloadRecord{}}
 		if cleanupUnsupported {
 			utils.Debug("Master list has unsupported version %d (expected 2), deleting to start fresh", ms.Version)
-			_ = os.Remove(getMasterPath())
-		} else {
-			utils.Debug("Master list has unsupported version %d (expected 2), leaving it untouched during read-only access", ms.Version)
+			err := os.Remove(getMasterPath())
+			// A migrating load falls back to replacing a file it could not remove.
+			return list, err != nil && !os.IsNotExist(err), nil
 		}
-		return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
+		utils.Debug("Master list has unsupported version %d (expected 2), leaving it untouched during read-only access", ms.Version)
+		return list, false, nil
 	}
+	needsScrub := false
 	for index := range ms.Downloads {
-		sanitizeMasterDownload(&ms.Downloads[index])
+		needsScrub = sanitizeMasterDownload(&ms.Downloads[index]) || needsScrub
 		if ms.Downloads[index].CategoryAssigned && ms.Downloads[index].CategoryOverride == nil {
 			empty := ""
 			ms.Downloads[index].CategoryOverride = &empty
 		}
 	}
-	return &types.MasterList{Downloads: ms.Downloads}, nil
-}
-
-func RemoveFromMasterList(id string) error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return types.ErrMoving
-	}
-
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	out := []types.DownloadRecord{}
-	for _, e := range list.Downloads {
-		if e.ID != id {
-			out = append(out, e)
-		}
-	}
-	list.Downloads = out
-	if err := saveMasterListLocked(list); err != nil {
-		return err
-	}
-	delete(hookStates, id)
-	return nil
+	return &types.MasterList{Downloads: ms.Downloads}, needsScrub, nil
 }
 
 func GetDownload(id string) (*types.DownloadRecord, error) {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
 
-	list, err := loadMasterListUnlocked()
+	list, err := loadMasterListReadOnlyUnlocked()
 	if err != nil {
 		return nil, err
 	}
@@ -787,31 +831,6 @@ func CheckDownloadExists(url string) (bool, error) {
 	return false, nil
 }
 
-func UpdateStatus(id string, status string) error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return types.ErrMoving
-	}
-
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	found := false
-	for i, e := range list.Downloads {
-		if e.ID == id {
-			list.Downloads[i].Status = status
-			found = true
-			break
-		}
-	}
-	if !found {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-	return saveMasterListLocked(list)
-}
-
 func UpdateURL(id string, newURL string) error {
 	masterMu.Lock()
 	defer masterMu.Unlock()
@@ -838,38 +857,6 @@ func UpdateURL(id string, newURL string) error {
 	return saveMasterListLocked(list)
 }
 
-func PauseAllDownloads() error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	for i, e := range list.Downloads {
-		if e.Status != "completed" {
-			list.Downloads[i].Status = "paused"
-		}
-	}
-	return saveMasterListLocked(list)
-}
-
-func ResumeAllDownloads() error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	for i, e := range list.Downloads {
-		if e.Status == "paused" {
-			list.Downloads[i].Status = "queued"
-		}
-	}
-	return saveMasterListLocked(list)
-}
-
 func ListAllDownloads() ([]types.DownloadRecord, error) {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
@@ -886,10 +873,10 @@ func RemoveCompletedDownloads() (int64, error) {
 }
 
 func RemoveFailedDownloads() (int64, error) {
-	return removeDownloadsByStatus("failed")
+	return removeDownloadsByStatus("error", "failed")
 }
 
-func removeDownloadsByStatus(status string) (int64, error) {
+func removeDownloadsByStatus(statuses ...string) (int64, error) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
 
@@ -897,31 +884,27 @@ func removeDownloadsByStatus(status string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	var count int64
-	var removedHooks []string
+	var removals []downloadRemoval
 	out := []types.DownloadRecord{}
 	for _, e := range list.Downloads {
-		if e.Status == status && !movingDownloads[e.ID] {
-			count++
-			if hookStates[e.ID] != nil {
-				removedHooks = append(removedHooks, e.ID)
-			}
-			if path, err := getDetailPath(baseDir, e.ID); err == nil {
-				_ = utils.RemoveFile(path)
-			}
+		if slices.Contains(statuses, e.Status) && !movingDownloads[e.ID] {
+			removals = append(removals, downloadRemoval{id: e.ID})
 		} else {
 			out = append(out, e)
 		}
 	}
 	list.Downloads = out
 	if err := saveMasterListLocked(list); err != nil {
-		return count, err
+		return 0, err
 	}
-	for _, id := range removedHooks {
-		delete(hookStates, id)
+	if slices.Contains(statuses, "error") {
+		for _, removal := range removals {
+			clearedFailures[removal.id] = true
+		}
 	}
-	return count, nil
+	return int64(len(removals)), cleanupRemovedDownloads(removals)
 }
+
 func computeFileHash(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -1050,12 +1033,12 @@ func ValidateIntegrity() (int, error) {
 			finalPaths[filepath.Clean(entry.DestPath)] = struct{}{}
 		}
 	}
-	removed := 0
+	var removals []downloadRemoval
 
 	var out []types.DownloadRecord
 
 	for _, e := range list.Downloads {
-		if e.DestPath == "" || (e.Status != "paused" && e.Status != "queued") {
+		if movingDownloads[e.ID] || e.DestPath == "" || (e.Status != "paused" && e.Status != "queued") {
 			out = append(out, e)
 			continue
 		}
@@ -1073,12 +1056,11 @@ func ValidateIntegrity() (int, error) {
 		if os.IsNotExist(statErr) {
 			// File missing - remove orphaned DB entry
 			utils.Debug("Integrity: .surge file missing for %s, removing entry %s", e.DestPath, e.ID)
-			_ = utils.RemoveFile(detailPath)
-			removed++
+			removals = append(removals, downloadRemoval{id: e.ID})
 			continue
 		}
 		if statErr != nil {
-			return removed, fmt.Errorf("failed to stat %s: %w", surgePath, statErr)
+			return 0, fmt.Errorf("failed to stat %s: %w", surgePath, statErr)
 		}
 
 		// If we have a stored hash, verify it
@@ -1086,16 +1068,16 @@ func ValidateIntegrity() (int, error) {
 		if err := loadGob(detailPath, &ds); err == nil && ds.State != nil && ds.State.FileHash != "" {
 			matches, err := compareAgainstStoredFileHash(surgePath, ds.State.FileHash)
 			if err != nil {
-				return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
+				return 0, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
 			}
 			if !matches {
 				// File has been tampered with - remove entry and corrupted file
 				utils.Debug("Integrity: hash mismatch for %s (expected %s), removing", surgePath, ds.State.FileHash)
+				removal := downloadRemoval{id: e.ID}
 				if _, isFinalPath := finalPaths[filepath.Clean(surgePath)]; !isFinalPath {
-					_ = utils.RemoveFile(surgePath)
+					removal.partial = surgePath
 				}
-				_ = utils.RemoveFile(detailPath)
-				removed++
+				removals = append(removals, removal)
 				continue
 			}
 		}
@@ -1103,249 +1085,14 @@ func ValidateIntegrity() (int, error) {
 		out = append(out, e)
 	}
 
+	if len(removals) == 0 {
+		return 0, nil
+	}
 	list.Downloads = out
-	if removed > 0 {
-		if err := saveMasterListLocked(list); err != nil {
-			return removed, err
-		}
+	if err := saveMasterListLocked(list); err != nil {
+		return 0, err
 	}
-
-	return removed, nil
-}
-
-// SetCategory persists an explicit assignment independently of engine snapshots.
-func SetCategory(id, category string) error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return types.ErrMoving
-	}
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	for i := range list.Downloads {
-		if list.Downloads[i].ID == id {
-			list.Downloads[i].CategoryMoveError = ""
-			list.Downloads[i].PendingCategoryMove = ""
-			list.Downloads[i].CategoryAssigned = true
-			list.Downloads[i].CategoryOverride = &category
-			return saveMasterListLocked(list)
-		}
-	}
-	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-}
-
-// CategoryMoveCleanupError reports a committed move whose original copy
-// could not be removed.
-type CategoryMoveCleanupError struct{ err error }
-
-func (e *CategoryMoveCleanupError) Error() string { return e.err.Error() }
-func (e *CategoryMoveCleanupError) Unwrap() error { return e.err }
-
-// MoveCompletedCategory saves the new destination before removing the source.
-// Destination creation is exclusive, so existing files are never replaced.
-func MoveCompletedCategory(id, category, directory string, onMoving ...func(bool)) error {
-	notify := moveNotifier(onMoving)
-	defer notify(false)
-	masterMu.Lock()
-	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return types.ErrMoving
-	}
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	for i := range list.Downloads {
-		entry := &list.Downloads[i]
-		if entry.ID != id {
-			continue
-		}
-		if entry.Status != "completed" {
-			return fmt.Errorf("download must complete before moving")
-		}
-		source := entry.DestPath
-		if _, err := os.Stat(source); err != nil {
-			if os.IsNotExist(err) {
-				return fmt.Errorf("move failed: file missing: %w", err)
-			}
-			return fmt.Errorf("move failed: cannot access source: %w", err)
-		}
-		target := filepath.Join(directory, filepath.Base(source))
-		if target == source {
-			entry.PendingCategoryMove = ""
-			entry.CategoryMoveError = ""
-			entry.CategoryAssigned = true
-			entry.CategoryOverride = &category
-			return saveMasterListLocked(list)
-		}
-		fresh, index, err := copyCategoryOutsideLock(*entry, target, notify)
-		if err != nil {
-			return fmt.Errorf("move failed: %w", err)
-		}
-		list = fresh
-		entry = &list.Downloads[index]
-		entry.DestPath = target
-		entry.CategoryMoveError = ""
-		entry.PendingCategoryMove = ""
-		entry.CategoryAssigned = true
-		entry.CategoryOverride = &category
-		if err := saveMasterListLocked(list); err != nil {
-			_ = os.Remove(target)
-			return err
-		}
-		if err := os.Remove(source); err != nil {
-			return &CategoryMoveCleanupError{fmt.Errorf("file saved at %s, but old copy could not be removed: %w", target, err)}
-		}
-		return nil
-	}
-	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-}
-
-// ScheduleCategoryMove persists a move request without changing an open file.
-func ScheduleCategoryMove(id, category, directory string) error {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return types.ErrMoving
-	}
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		return err
-	}
-	for i := range list.Downloads {
-		if list.Downloads[i].ID == id {
-			if list.Downloads[i].Status == "completed" {
-				return fmt.Errorf("download completed; retry category move")
-			}
-			list.Downloads[i].CategoryAssigned = true
-			list.Downloads[i].CategoryOverride = &category
-			list.Downloads[i].CategoryMoveError = ""
-			list.Downloads[i].PendingCategoryMove = directory
-			return saveMasterListLocked(list)
-		}
-	}
-	return types.ErrNotFound
-}
-
-// copyCategoryFile creates a durable destination without overwriting anything.
-func copyCategoryFile(source, target string) (err error) {
-	info, err := os.Lstat(source)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("source is not a regular file")
-	}
-	if err := os.Link(source, target); err == nil {
-		return nil
-	}
-	in, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = out.Close()
-		if err != nil {
-			_ = os.Remove(target)
-		}
-	}()
-	if _, err = io.Copy(out, in); err != nil {
-		return err
-	}
-	if err = out.Sync(); err != nil {
-		return err
-	}
-	return out.Close()
-}
-
-// movingDownloads is transient: persisted completion and destination only change
-// after a successful copy. All access is protected by masterMu.
-var movingDownloads = make(map[string]bool)
-var changingDownloads = make(map[string]int)
-
-// BeginDownloadChange prevents a move from starting midway through a service
-// mutation (for example, between deleting metadata and deleting a file).
-func BeginDownloadChange(id string) (func(), error) {
-	masterMu.Lock()
-	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return nil, types.ErrMoving
-	}
-	changingDownloads[id]++
-	return func() {
-		masterMu.Lock()
-		defer masterMu.Unlock()
-		changingDownloads[id]--
-		if changingDownloads[id] == 0 {
-			delete(changingDownloads, id)
-		}
-	}, nil
-}
-
-func IsMoving(id string) bool {
-	masterMu.RLock()
-	defer masterMu.RUnlock()
-	return movingDownloads[id]
-}
-
-// moveNotifier only sends the end notification if a copy actually started.
-func moveNotifier(callbacks []func(bool)) func(bool) {
-	started := false
-	return func(moving bool) {
-		if !moving && !started {
-			return
-		}
-		started = moving
-		if len(callbacks) > 0 && callbacks[0] != nil {
-			callbacks[0](moving)
-		}
-	}
-}
-
-// Called with masterMu held; returns with it held. Other downloads remain
-// readable and writable during filesystem work. The moving record is reserved.
-func copyCategoryOutsideLock(snapshot types.DownloadRecord, target string, notify func(bool)) (*types.MasterList, int, error) {
-	if changingDownloads[snapshot.ID] > 0 {
-		list, err := loadMasterListUnlocked()
-		if err != nil {
-			return nil, 0, err
-		}
-		for i, entry := range list.Downloads {
-			if entry.ID == snapshot.ID {
-				return list, i, fmt.Errorf("download is being changed; retry move")
-			}
-		}
-		return nil, 0, types.ErrNotFound
-	}
-	movingDownloads[snapshot.ID] = true
-	masterMu.Unlock()
-	notify(true)
-	copyErr := os.MkdirAll(filepath.Dir(target), 0755)
-	if copyErr == nil {
-		copyErr = copyCategoryFile(snapshot.DestPath, target)
-	}
-	masterMu.Lock()
-	delete(movingDownloads, snapshot.ID)
-	list, err := loadMasterListUnlocked()
-	if err == nil {
-		for i, entry := range list.Downloads {
-			if entry.ID == snapshot.ID && reflect.DeepEqual(entry, snapshot) {
-				return list, i, copyErr
-			}
-		}
-		err = fmt.Errorf("download changed while moving; file kept at original location")
-	}
-	if copyErr == nil {
-		_ = os.Remove(target)
-	}
-	return nil, 0, err
+	return len(removals), cleanupRemovedDownloads(removals)
 }
 
 // HookState is transient so a stopped process never leaves a stale running status.

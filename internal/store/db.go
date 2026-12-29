@@ -11,12 +11,15 @@ import (
 )
 
 var (
-	baseDir     string
-	configured  bool
-	masterMu    sync.RWMutex
-	cleanupMu   sync.Mutex
-	cleanupOnce sync.Once
+	baseDir        string
+	masterMu       sync.RWMutex
+	orphansCleaned bool
 )
+
+// Failure events write history and resume details separately. Reject late
+// checkpoints after a clear until the ID is admitted again or the store closes.
+// Other IDs can still save a standalone checkpoint before a master record exists.
+var clearedFailures = make(map[string]bool)
 
 // Configure sets the base directory for the custom state backend.
 // It accepts a file path (e.g., legacy downloads.db) for backward compatibility,
@@ -27,39 +30,26 @@ func Configure(path string) {
 	defer masterMu.Unlock()
 	dir := filepath.Dir(path)
 	if dir != baseDir {
+		clear(clearedFailures)
 		clear(hookStates)
 		clear(runningHooks)
 	}
 	baseDir = dir
-	configured = true
-}
-
-func ensureDirs() error {
-	masterMu.RLock()
-	isConfigured := configured
-	dir := baseDir
-	masterMu.RUnlock()
-	return ensureDirsInternal(isConfigured, dir)
 }
 
 func ensureDirsLocked() error {
-	return ensureDirsInternal(configured, baseDir)
-}
-
-func ensureDirsInternal(isConfigured bool, dir string) error {
-	if !isConfigured || dir == "" {
+	if baseDir == "" {
 		return fmt.Errorf("state backend not configured")
 	}
-	detailsDir := filepath.Join(dir, "details")
+	detailsDir := filepath.Join(baseDir, "details")
 	if err := os.MkdirAll(detailsDir, 0o755); err != nil {
 		return err
 	}
-	cleanupMu.Lock()
-	cleanupOnce.Do(func() {
-		cleanupOrphans(dir)
+	if !orphansCleaned {
+		cleanupOrphans(baseDir)
 		cleanupOrphans(detailsDir)
-	})
-	cleanupMu.Unlock()
+		orphansCleaned = true
+	}
 	return nil
 }
 
@@ -78,15 +68,11 @@ func cleanupOrphans(dir string) {
 func CloseDB() {
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	clear(clearedFailures)
 	clear(hookStates)
 	clear(runningHooks)
 	baseDir = ""
-	configured = false
-	// Reset cleanupOnce under its own dedicated mutex so it is safe to call
-	// concurrently with ensureDirs, which also holds cleanupMu when it reads it.
-	cleanupMu.Lock()
-	cleanupOnce = sync.Once{}
-	cleanupMu.Unlock()
+	orphansCleaned = false
 }
 
 func atomicWrite(targetPath string, data interface{}) error {

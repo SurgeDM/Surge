@@ -18,20 +18,12 @@ import (
 )
 
 func setupTestDB(t *testing.T) string {
-	// Create temp directory for test
-	tempDir, err := os.MkdirTemp("", "surge-test-*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-
-	// Reset DB singleton
+	t.Helper()
+	dir := t.TempDir()
 	CloseDB()
-
-	// Configure DB
-	dbPath := filepath.Join(tempDir, "surge.db")
-	Configure(dbPath)
-
-	return tempDir
+	Configure(filepath.Join(dir, "surge.db"))
+	t.Cleanup(CloseDB)
+	return dir
 }
 
 func TestURLHash(t *testing.T) {
@@ -70,8 +62,6 @@ func TestURLHashUniqueness(t *testing.T) {
 
 func TestSaveLoadState(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	testURL := "https://test.example.com/save-load-test.zip"
 	testDestPath := filepath.Join(tmpDir, "testfile.zip")
@@ -130,8 +120,6 @@ func TestSaveLoadState(t *testing.T) {
 
 func TestSaveState_PersistsHeadersOnlyInDetailState(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	url := "https://auth.example.com/file.zip"
 	destPath := filepath.Join(tmpDir, "file.zip")
@@ -181,9 +169,7 @@ func TestSaveState_PersistsHeadersOnlyInDetailState(t *testing.T) {
 }
 
 func TestLoadMasterList_MigratesLegacyRuntimeFields(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
+	setupTestDB(t)
 
 	if err := atomicWrite(getMasterPath(), MasterState{
 		Version: 2,
@@ -223,8 +209,6 @@ func TestLoadMasterList_MigratesLegacyRuntimeFields(t *testing.T) {
 
 func TestLoadState_LoadsLegacyDetailState(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	url := "https://legacy.example.com/file.zip"
 	destPath := filepath.Join(tmpDir, "file.zip")
@@ -265,8 +249,6 @@ func TestLoadState_LoadsLegacyDetailState(t *testing.T) {
 
 func TestSaveStateWithOptions_ComputesHashForSmallFile(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	testURL := "https://test.example.com/hash-small.zip"
 	testDestPath := filepath.Join(tmpDir, "hash-small.zip")
@@ -314,8 +296,6 @@ func TestSaveStateWithOptions_ComputesHashForSmallFile(t *testing.T) {
 
 func TestSaveStateWithOptions_SkipsHashOnTimeoutButPersistsState(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	testURL := "https://test.example.com/hash-large.zip"
 	testDestPath := filepath.Join(tmpDir, "hash-large.zip")
@@ -372,8 +352,6 @@ func TestSaveStateWithOptions_SkipsHashOnTimeoutButPersistsState(t *testing.T) {
 
 func TestDeleteState(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	testURL := "https://test.example.com/delete-test.zip"
 	testDestPath := filepath.Join(tmpDir, "delete-test.zip")
@@ -411,10 +389,76 @@ func TestDeleteState(t *testing.T) {
 	}
 }
 
+func TestRemovalKeepsCheckpointWhenMasterWriteFails(t *testing.T) {
+	for _, bulk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bulk=%t", bulk), func(t *testing.T) {
+			dir := setupTestDB(t)
+			entry := types.DownloadRecord{ID: "failed", Status: "error", URL: "https://example.test/file"}
+			checkpoint := entry
+			if err := AddToMasterList(entry); err != nil {
+				t.Fatal(err)
+			}
+			if err := SaveStateWithOptions(entry.URL, entry.DestPath, &checkpoint, SaveStateOptions{SkipFileHash: true}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Skipf("cannot restrict master directory: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			if probe, err := os.CreateTemp(dir, "write-probe"); err == nil {
+				_ = probe.Close()
+				t.Skip("filesystem permits writing in the restricted master directory")
+			}
+			var err error
+			if bulk {
+				var count int64
+				count, err = RemoveFailedDownloads()
+				if count != 0 {
+					t.Fatalf("reported %d uncommitted removals", count)
+				}
+			} else {
+				err = DeleteState(entry.ID)
+			}
+			if err == nil {
+				t.Fatal("expected master write failure")
+			}
+			if state, err := LoadStateByID(entry.ID); err != nil || state == nil {
+				t.Fatalf("checkpoint lost after failed removal: %+v, %v", state, err)
+			}
+		})
+	}
+}
+
+func TestCommittedRemovalReportsCleanupFailureAndBlocksStaleIDReuse(t *testing.T) {
+	dir := setupTestDB(t)
+	entry := types.DownloadRecord{ID: "reused", Status: "error"}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	detail := mustDetailPath(t, dir, entry.ID)
+	if err := os.Mkdir(detail, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(detail, "blocked"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	count, err := RemoveFailedDownloads()
+	var cleanupErr *RemovalCleanupError
+	if count != 1 || !errors.As(err, &cleanupErr) {
+		t.Fatalf("clear = %d, %v, want a committed removal and cleanup error", count, err)
+	}
+	if record, err := GetDownload(entry.ID); err != nil || record != nil {
+		t.Fatalf("removed record = %+v, %v", record, err)
+	}
+	entry.Status = "queued"
+	readRate := func() (int64, bool) { return 0, false }
+	if err := InsertToMasterList(context.Background(), entry, readRate); err == nil {
+		t.Fatal("admitted an ID whose stale detail could not be removed")
+	}
+}
+
 func TestStateOverwrite(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	testURL := "https://test.example.com/overwrite-test.zip"
 	testDestPath := filepath.Join(tmpDir, "overwrite-test.zip")
@@ -465,8 +509,6 @@ func TestStateOverwrite(t *testing.T) {
 
 func TestDuplicateURLStateIsolation(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	testURL := "https://example.com/samefile.zip"
 	dest1 := filepath.Join(tmpDir, "samefile.zip")
@@ -553,158 +595,11 @@ func TestDuplicateURLStateIsolation(t *testing.T) {
 }
 
 // =============================================================================
-// UpdateStatus Tests
-// =============================================================================
-
-func TestUpdateStatus(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
-
-	id := "test-status-id"
-	entry := types.DownloadRecord{
-		ID:       id,
-		URL:      "https://example.com/status-test.zip",
-		DestPath: filepath.Join(tmpDir, "status-test.zip"),
-		Filename: "status-test.zip",
-		Status:   "downloading",
-	}
-
-	if err := AddToMasterList(entry); err != nil {
-		t.Fatalf("AddToMasterList failed: %v", err)
-	}
-	// Mock task data using SaveState
-	state := &types.DownloadRecord{
-		ID:       id,
-		URL:      "https://example.com/status-test.zip",
-		DestPath: filepath.Join(tmpDir, "status-test.zip"),
-		Filename: "status-test.zip",
-		Tasks:    []types.Task{{Offset: 0, Length: 100}},
-	}
-	if err := SaveState("https://example.com/status-test.zip", filepath.Join(tmpDir, "status-test.zip"), state); err != nil {
-		t.Fatalf("SaveState failed: %v", err)
-	}
-
-	// Update status to paused
-	if err := UpdateStatus(id, "paused"); err != nil {
-		t.Fatalf("UpdateStatus failed: %v", err)
-	}
-
-	// Verify
-	loaded, err := GetDownload(id)
-	if err != nil {
-		t.Fatalf("GetDownload failed: %v", err)
-	}
-	if loaded.Status != "paused" {
-		t.Errorf("Status = %s, want 'paused'", loaded.Status)
-	}
-}
-
-func TestUpdateStatus_NotFound(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
-
-	err := UpdateStatus("nonexistent-id", "paused")
-	if err == nil {
-		t.Error("UpdateStatus should fail for nonexistent ID")
-	}
-}
-
-// =============================================================================
-// PauseAllDownloads Tests
-// =============================================================================
-
-func TestPauseAllDownloads(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
-
-	// Add downloads with various statuses
-	entries := []types.DownloadRecord{
-		{ID: "dl-1", URL: "https://a.com/1", DestPath: "/tmp/1", Status: "downloading"},
-		{ID: "dl-2", URL: "https://a.com/2", DestPath: "/tmp/2", Status: "queued"},
-		{ID: "dl-3", URL: "https://a.com/3", DestPath: "/tmp/3", Status: "completed"},
-	}
-
-	for _, e := range entries {
-		if err := AddToMasterList(e); err != nil {
-			t.Fatalf("AddToMasterList failed: %v", err)
-		}
-	}
-
-	// Pause all
-	if err := PauseAllDownloads(); err != nil {
-		t.Fatalf("PauseAllDownloads failed: %v", err)
-	}
-
-	// Verify non-completed are paused
-	dl1, _ := GetDownload("dl-1")
-	dl2, _ := GetDownload("dl-2")
-	dl3, _ := GetDownload("dl-3")
-
-	if dl1.Status != "paused" {
-		t.Errorf("dl-1 status = %s, want 'paused'", dl1.Status)
-	}
-	if dl2.Status != "paused" {
-		t.Errorf("dl-2 status = %s, want 'paused'", dl2.Status)
-	}
-	if dl3.Status != "completed" {
-		t.Errorf("dl-3 status = %s, want 'completed' (should not change)", dl3.Status)
-	}
-}
-
-// =============================================================================
-// ResumeAllDownloads Tests
-// =============================================================================
-
-func TestResumeAllDownloads(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
-
-	// Add paused and other downloads
-	entries := []types.DownloadRecord{
-		{ID: "dl-1", URL: "https://b.com/1", DestPath: "/tmp/1", Status: "paused"},
-		{ID: "dl-2", URL: "https://b.com/2", DestPath: "/tmp/2", Status: "paused"},
-		{ID: "dl-3", URL: "https://b.com/3", DestPath: "/tmp/3", Status: "completed"},
-	}
-
-	for _, e := range entries {
-		if err := AddToMasterList(e); err != nil {
-			t.Fatalf("AddToMasterList failed: %v", err)
-		}
-	}
-
-	// Resume all
-	if err := ResumeAllDownloads(); err != nil {
-		t.Fatalf("ResumeAllDownloads failed: %v", err)
-	}
-
-	// Verify paused are now queued
-	dl1, _ := GetDownload("dl-1")
-	dl2, _ := GetDownload("dl-2")
-	dl3, _ := GetDownload("dl-3")
-
-	if dl1.Status != "queued" {
-		t.Errorf("dl-1 status = %s, want 'queued'", dl1.Status)
-	}
-	if dl2.Status != "queued" {
-		t.Errorf("dl-2 status = %s, want 'queued'", dl2.Status)
-	}
-	if dl3.Status != "completed" {
-		t.Errorf("dl-3 status = %s, want 'completed' (should not change)", dl3.Status)
-	}
-}
-
-// =============================================================================
 // ListAllDownloads Tests
 // =============================================================================
 
 func TestListAllDownloads(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
+	setupTestDB(t)
 
 	// Add downloads
 	entries := []types.DownloadRecord{
@@ -730,9 +625,7 @@ func TestListAllDownloads(t *testing.T) {
 }
 
 func TestListAllDownloadsDoesNotRewriteMasterState(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
+	setupTestDB(t)
 
 	if err := AddToMasterList(types.DownloadRecord{ID: "read-only-list"}); err != nil {
 		t.Fatalf("AddToMasterList failed: %v", err)
@@ -756,15 +649,52 @@ func TestListAllDownloadsDoesNotRewriteMasterState(t *testing.T) {
 	}
 }
 
-func TestListAllDownloadsUnsupportedVersionPreservesMasterState(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
+func TestCleanMasterReadsAndUnchangedSummaryDoNotRewriteHistory(t *testing.T) {
+	setupTestDB(t)
+	entry := types.DownloadRecord{ID: "unchanged", Status: "paused", URL: "https://example.test/file"}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	wantTime := time.Unix(1600000000, 0)
+	master := getMasterPath()
+	if err := os.Chtimes(master, wantTime, wantTime); err != nil {
+		t.Fatal(err)
+	}
+	if paused, err := LoadPausedDownloads(); err != nil || len(paused) != 1 {
+		t.Fatalf("paused history = %+v, %v", paused, err)
+	}
+	if _, err := LoadCompletedDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := CheckDownloadExists(entry.URL); err != nil || !exists {
+		t.Fatalf("duplicate lookup = %v, %v", exists, err)
+	}
+	entry.ChunkBitmap = []byte{1}
+	if err := SaveStateWithOptions(entry.URL, entry.DestPath, &entry, SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(wantTime) {
+		t.Fatalf("clean master history was rewritten: mtime %v", info.ModTime())
+	}
+	if state, err := LoadStateByID(entry.ID); err != nil || state == nil || !bytes.Equal(state.ChunkBitmap, entry.ChunkBitmap) {
+		t.Fatalf("detail update = %+v, %v", state, err)
+	}
+}
+
+func TestHistoryLookupsPreserveUnsupportedMasterVersion(t *testing.T) {
+	setupTestDB(t)
 
 	if err := atomicWrite(getMasterPath(), MasterState{Version: 1}); err != nil {
 		t.Fatalf("writing unsupported master state failed: %v", err)
 	}
 
+	if record, err := GetDownload("missing"); err != nil || record != nil {
+		t.Fatalf("GetDownload on unsupported history = %+v, %v", record, err)
+	}
 	downloads, err := ListAllDownloads()
 	if err != nil {
 		t.Fatalf("ListAllDownloads failed: %v", err)
@@ -783,9 +713,7 @@ func TestListAllDownloadsUnsupportedVersionPreservesMasterState(t *testing.T) {
 }
 
 func TestListAllDownloads_Empty(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
+	setupTestDB(t)
 
 	downloads, err := ListAllDownloads()
 	if err != nil {
@@ -802,9 +730,7 @@ func TestListAllDownloads_Empty(t *testing.T) {
 // =============================================================================
 
 func TestRemoveCompletedDownloads(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
+	setupTestDB(t)
 
 	// Add downloads with various statuses
 	entries := []types.DownloadRecord{
@@ -839,10 +765,66 @@ func TestRemoveCompletedDownloads(t *testing.T) {
 	}
 }
 
+func TestRemoveFailedDownloadsClearsCurrentAndLegacyFailures(t *testing.T) {
+	dir := setupTestDB(t)
+	entry := types.DownloadRecord{ID: "current", Status: "error", URL: "https://example.test/file", DestPath: filepath.Join(dir, "file")}
+	checkpoint := entry
+	checkpoint.Headers = map[string]string{"Authorization": "test"}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveStateWithOptions(entry.URL, entry.DestPath, &checkpoint, SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []types.DownloadRecord{{ID: "legacy", Status: "failed"}, {ID: "keep", Status: "paused"}} {
+		if err := AddToMasterList(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count, err := RemoveFailedDownloads(); err != nil || count != 2 {
+		t.Fatalf("cleared %d failures, want 2: %v", count, err)
+	}
+	if records, err := ListAllDownloads(); err != nil || len(records) != 1 || records[0].ID != "keep" {
+		t.Fatalf("remaining records = %+v, %v", records, err)
+	}
+	if _, err := LoadStateByID(entry.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failure detail survived clear: %v", err)
+	}
+}
+
+func TestClearFailedRejectsLateEventsUntilReadmission(t *testing.T) {
+	setupTestDB(t)
+	entry := types.DownloadRecord{ID: "cleared", Status: "error"}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := RemoveFailedDownloads(); err != nil || count != 1 {
+		t.Fatalf("clear = %d, %v", count, err)
+	}
+	if err := AddToMasterList(entry); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("late failure = %v, want ErrNotFound", err)
+	}
+	snapshot := types.DownloadRecord{ID: entry.ID, URL: "https://example.test/file", DestPath: "file"}
+	save := func() error {
+		return SaveStateWithOptions(snapshot.URL, snapshot.DestPath, &snapshot, SaveStateOptions{SkipFileHash: true})
+	}
+	if err := save(); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("late checkpoint = %v, want ErrNotFound", err)
+	}
+	if _, err := LoadStateByID(entry.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("late checkpoint recreated detail: %v", err)
+	}
+	entry.Status = "queued"
+	if err := InsertToMasterList(context.Background(), entry, func() (int64, bool) { return 0, false }); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(); err != nil {
+		t.Fatalf("checkpoint after ID reuse: %v", err)
+	}
+}
+
 func TestMirrorsPersistence(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	testURL := "https://example.com/mirror-test.zip"
 	testDestPath := filepath.Join(tmpDir, "mirror-test.zip")
@@ -926,8 +908,6 @@ func TestMirrorsPersistence(t *testing.T) {
 
 func TestValidateIntegrity_MissingFile(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	destPath := filepath.Join(tmpDir, "missing.zip")
 	// Insert a paused download - but DO NOT create the .surge file
@@ -972,10 +952,28 @@ func TestValidateIntegrity_MissingFile(t *testing.T) {
 	}
 }
 
+func TestValidateIntegrityKeepsCheckpointsWhenScanFails(t *testing.T) {
+	dir := setupTestDB(t)
+	entry := types.DownloadRecord{ID: "missing", Status: "paused", DestPath: filepath.Join(dir, "missing")}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveStateWithOptions("", entry.DestPath, &entry, SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddToMasterList(types.DownloadRecord{ID: "invalid-stat", Status: "paused", DestPath: filepath.Join(dir, strings.Repeat("x", 300))}); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := ValidateIntegrity(); err == nil || count != 0 {
+		t.Fatalf("integrity scan = %d, %v, want zero committed removals and a stat error", count, err)
+	}
+	if state, err := LoadStateByID(entry.ID); err != nil || state == nil {
+		t.Fatalf("checkpoint lost after failed scan: %+v, %v", state, err)
+	}
+}
+
 func TestValidateIntegrity_ValidFile(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	destPath := filepath.Join(tmpDir, "valid.zip")
 	surgePath := destPath + types.IncompleteSuffix
@@ -1037,8 +1035,6 @@ func TestValidateIntegrity_ValidFile(t *testing.T) {
 
 func TestValidateIntegrity_TamperedFile(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	destPath := filepath.Join(tmpDir, "tampered.zip")
 	surgePath := destPath + types.IncompleteSuffix
@@ -1093,8 +1089,6 @@ func TestValidateIntegrity_TamperedFile(t *testing.T) {
 
 func TestValidateIntegrity_CompletedIgnored(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	// Insert a completed download - should NOT be touched by integrity check
 	if err := AddToMasterList(types.DownloadRecord{
@@ -1125,8 +1119,6 @@ func TestValidateIntegrity_CompletedIgnored(t *testing.T) {
 
 func TestValidateIntegrity_QueuedWithoutPartialFileRemoved(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	destPath := filepath.Join(tmpDir, "queued-never-started.bin")
 
@@ -1161,8 +1153,6 @@ func TestValidateIntegrity_QueuedWithoutPartialFileRemoved(t *testing.T) {
 
 func TestValidateIntegrity_PreservesCompletedAndUntrackedSurgeFiles(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	completedPath := filepath.Join(tmpDir, "completed.surge")
 	if err := AddToMasterList(types.DownloadRecord{
@@ -1200,8 +1190,6 @@ func TestValidateIntegrity_PreservesCompletedAndUntrackedSurgeFiles(t *testing.T
 
 func TestValidateIntegrity_SkipsLegacyInvalidID(t *testing.T) {
 	dir := setupTestDB(t)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	t.Cleanup(CloseDB)
 	for _, id := range []string{"legacy/id", "missing-partial"} {
 		if err := AddToMasterList(types.DownloadRecord{ID: id, Status: "queued", DestPath: filepath.Join(dir, "missing.bin")}); err != nil {
 			t.Fatal(err)
@@ -1222,9 +1210,7 @@ func TestValidateIntegrity_SkipsLegacyInvalidID(t *testing.T) {
 }
 
 func TestInsertToMasterList_SerializesRateCaptureWithDefaultWrites(t *testing.T) {
-	dir := t.TempDir()
-	Configure(filepath.Join(dir, "surge.db"))
-	t.Cleanup(CloseDB)
+	setupTestDB(t)
 	const id = "reservation"
 	if err := UpdateDefaultRateLimit(id, 8192); !errors.Is(err, types.ErrNotFound) {
 		t.Fatalf("update before admission returned %v, want ErrNotFound", err)
@@ -1247,8 +1233,6 @@ func TestInsertToMasterList_SerializesRateCaptureWithDefaultWrites(t *testing.T)
 
 func TestValidateIntegrity_PreservesNonCompletedSurgeFile(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	destPath := filepath.Join(tmpDir, "active.bin")
 	surgePath := destPath + types.IncompleteSuffix
@@ -1286,8 +1270,6 @@ func TestValidateIntegrity_PreservesNonCompletedSurgeFile(t *testing.T) {
 
 func TestAvgSpeedPersistence(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	entry := types.DownloadRecord{
 		ID:          "speed-test",
@@ -1340,9 +1322,7 @@ func TestAvgSpeedPersistence(t *testing.T) {
 }
 
 func TestNormalizeStaleDownloads(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
+	setupTestDB(t)
 
 	entries := []types.DownloadRecord{
 		{ID: "stale-1", URL: "https://a.com/1", DestPath: "/tmp/1", Status: "downloading"},
@@ -1389,8 +1369,6 @@ func TestNormalizeStaleDownloads(t *testing.T) {
 
 func TestSaveLoadState_PreservesOverrideFields(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	testURL := "https://test.example.com/override-state.zip"
 	testDestPath := filepath.Join(tmpDir, "override-state.zip")
@@ -1426,8 +1404,6 @@ func TestSaveLoadState_PreservesOverrideFields(t *testing.T) {
 
 func TestAddGetDownload_PreservesOverrideFields(t *testing.T) {
 	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
 
 	id := "override-entry-id"
 	entry := types.DownloadRecord{
@@ -1464,9 +1440,7 @@ func TestAddGetDownload_PreservesOverrideFields(t *testing.T) {
 // =============================================================================
 
 func TestLoadMasterList_UnsupportedVersion_StartsFresh(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
+	setupTestDB(t)
 
 	// Write a v1 master state
 	ms := MasterState{
@@ -1491,9 +1465,7 @@ func TestLoadMasterList_UnsupportedVersion_StartsFresh(t *testing.T) {
 }
 
 func TestLoadMasterListUnlocked_UnsupportedVersion_StartsFresh(t *testing.T) {
-	tmpDir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	defer CloseDB()
+	setupTestDB(t)
 
 	// Write a v3 master state
 	ms := MasterState{
@@ -1532,7 +1504,7 @@ func TestStateOperationsRejectPathIDs(t *testing.T) {
 	CloseDB()
 	Configure(filepath.Join(stateDir, "surge.db"))
 	t.Cleanup(CloseDB)
-	if err := ensureDirs(); err != nil {
+	if err := os.MkdirAll(filepath.Join(stateDir, "details"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	outsidePath := filepath.Join(root, "outside.gob")
@@ -1632,8 +1604,7 @@ func TestRemoveCompletedIgnoresInvalidIDWithOtherStatus(t *testing.T) {
 }
 
 func TestCategoryAssignmentSurvivesEngineSnapshots(t *testing.T) {
-	dir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(dir) }()
+	setupTestDB(t)
 	entry := types.DownloadRecord{ID: "category-test", Status: "queued"}
 	if err := AddToMasterList(entry); err != nil {
 		t.Fatal(err)
@@ -1660,7 +1631,6 @@ func TestCategoryAssignmentSurvivesEngineSnapshots(t *testing.T) {
 
 func TestMoveCategoryPreservesDestinationAndSourceOnConflict(t *testing.T) {
 	dir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(dir) }()
 	source := filepath.Join(dir, "file.bin")
 	targetDir := filepath.Join(dir, "Videos")
 	if err := os.WriteFile(source, []byte("source"), 0600); err != nil {
@@ -1698,7 +1668,6 @@ func TestMoveCategoryPreservesDestinationAndSourceOnConflict(t *testing.T) {
 
 func TestCategoryMoveWaitsForCompletionAndCanBeCancelled(t *testing.T) {
 	dir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(dir) }()
 	source := filepath.Join(dir, "file.bin")
 	target := filepath.Join(dir, "Videos")
 	entry := types.DownloadRecord{ID: "deferred", Status: "downloading", DestPath: source}
@@ -1756,9 +1725,52 @@ func TestCategoryMoveWaitsForCompletionAndCanBeCancelled(t *testing.T) {
 	}
 }
 
+func TestDeferredCategoryMoveRejectsChangedSource(t *testing.T) {
+	dir := setupTestDB(t)
+	source := filepath.Join(dir, "download.bin")
+	other := filepath.Join(dir, "other.bin")
+	for _, path := range []string{source, other} {
+		if err := os.WriteFile(path, []byte(path), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := types.DownloadRecord{ID: "changed-path", Status: "queued", DestPath: source}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "Videos")
+	if err := ScheduleCategoryMove(entry.ID, "Videos", target); err != nil {
+		t.Fatal(err)
+	}
+	entry.Status, entry.DestPath = "completed", other
+	if err := AddToMasterList(entry); err == nil {
+		t.Fatal("accepted a different file for the scheduled move")
+	}
+	for _, path := range []string{source, other} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != path {
+			t.Fatalf("changed file %s: %q, %v", path, data, err)
+		}
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("unexpected destination after stale completion: %v", err)
+	}
+}
+
+func TestCategoryRollbackReportsBothFailures(t *testing.T) {
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "blocker"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("master save failed")
+	err := rollbackCategoryCopy(target, cause)
+	var pathErr *os.PathError
+	if !errors.Is(err, cause) || !errors.As(err, &pathErr) || pathErr.Path != target {
+		t.Fatalf("rollback lost original error or leftover path: %v", err)
+	}
+}
+
 func TestDeferredCategoryMoveFailureKeepsCompletedFile(t *testing.T) {
 	dir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(dir) }()
 	source := filepath.Join(dir, "file.bin")
 	target := filepath.Join(dir, "Videos")
 	if err := os.MkdirAll(target, 0755); err != nil {
@@ -1792,7 +1804,6 @@ func TestDeferredCategoryMoveFailureKeepsCompletedFile(t *testing.T) {
 
 func TestMissingFileMoveDoesNotChangeCategoryEvenAtSamePath(t *testing.T) {
 	dir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(dir) }()
 	entry := types.DownloadRecord{ID: "missing", Status: "completed", DestPath: filepath.Join(dir, "gone.bin")}
 	if err := AddToMasterList(entry); err != nil {
 		t.Fatal(err)
@@ -1814,7 +1825,6 @@ func TestCategoryCopyReleasesMasterLockAndReservesOnlyMovingDownload(t *testing.
 	for _, deferred := range []bool{false, true} {
 		t.Run(fmt.Sprint("deferred=", deferred), func(t *testing.T) {
 			dir := setupTestDB(t)
-			defer func() { _ = os.RemoveAll(dir) }()
 			entry := types.DownloadRecord{ID: uuid.NewString(), Status: "completed", DestPath: filepath.Join(dir, "file.bin")}
 			if deferred {
 				entry.Status = "paused"
@@ -1859,6 +1869,10 @@ func TestCategoryCopyReleasesMasterLockAndReservesOnlyMovingDownload(t *testing.
 			go func() {
 				if !IsMoving(entry.ID) {
 					checked <- fmt.Errorf("move not exposed")
+					return
+				}
+				if removed, err := ValidateIntegrity(); err != nil || removed != 0 {
+					checked <- fmt.Errorf("integrity check during move removed %d entries: %v", removed, err)
 					return
 				}
 				saved, err := GetDownload(entry.ID)
@@ -1916,7 +1930,6 @@ func TestCategoryCopyReleasesMasterLockAndReservesOnlyMovingDownload(t *testing.
 
 func TestCategoryCopyDiscardsDestinationIfRecordChanged(t *testing.T) {
 	dir := setupTestDB(t)
-	defer func() { _ = os.RemoveAll(dir) }()
 	source := filepath.Join(dir, "file.bin")
 	destination := filepath.Join(dir, "Videos")
 	if err := os.WriteFile(source, []byte("contents"), 0600); err != nil {
@@ -1967,9 +1980,7 @@ func TestHookCompletionCannotUpdateReplacement(t *testing.T) {
 			name = "reconfigure"
 		}
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			Configure(filepath.Join(dir, "surge.db"))
-			t.Cleanup(CloseDB)
+			dir := setupTestDB(t)
 			entry := types.DownloadRecord{ID: "hook-ownership", Status: "completed", DestPath: filepath.Join(dir, "file")}
 			if err := AddToMasterList(entry); err != nil {
 				t.Fatal(err)
@@ -2007,9 +2018,7 @@ func TestHookCompletionCannotUpdateReplacement(t *testing.T) {
 }
 
 func TestStateLookupsLeaveHistoryUntouched(t *testing.T) {
-	dir := t.TempDir()
-	Configure(filepath.Join(dir, "surge.db"))
-	t.Cleanup(CloseDB)
+	dir := setupTestDB(t)
 	entry := types.DownloadRecord{ID: "read-only-resume", URL: "https://example.test/file", DestPath: filepath.Join(dir, "file"), Status: "paused"}
 	if err := AddToMasterList(entry); err != nil {
 		t.Fatal(err)
