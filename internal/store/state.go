@@ -594,6 +594,11 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 	defer notify(false)
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	// Lifecycle events can arrive after history is cleared. Only a new
+	// admission through InsertToMasterList can reclaim a cleared ID.
+	if clearedFailures[entry.ID] {
+		return fmt.Errorf("%w: %s", types.ErrNotFound, entry.ID)
+	}
 	if movingDownloads[entry.ID] {
 		return types.ErrMoving
 	}
@@ -657,11 +662,7 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 	if !found {
 		list.Downloads = append(list.Downloads, entry)
 	}
-	if err := saveMasterListLocked(list); err != nil {
-		return err
-	}
-	delete(clearedFailures, entry.ID)
-	return nil
+	return saveMasterListLocked(list)
 }
 
 // InsertToMasterList saves a new download and its optional header snapshot.

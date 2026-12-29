@@ -792,7 +792,7 @@ func TestRemoveFailedDownloadsClearsCurrentAndLegacyFailures(t *testing.T) {
 	}
 }
 
-func TestClearFailedBeforeCheckpointDoesNotRecreateDetail(t *testing.T) {
+func TestClearFailedRejectsLateEventsUntilReadmission(t *testing.T) {
 	setupTestDB(t)
 	entry := types.DownloadRecord{ID: "cleared", Status: "error"}
 	if err := AddToMasterList(entry); err != nil {
@@ -800,6 +800,9 @@ func TestClearFailedBeforeCheckpointDoesNotRecreateDetail(t *testing.T) {
 	}
 	if count, err := RemoveFailedDownloads(); err != nil || count != 1 {
 		t.Fatalf("clear = %d, %v", count, err)
+	}
+	if err := AddToMasterList(entry); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("late failure = %v, want ErrNotFound", err)
 	}
 	snapshot := types.DownloadRecord{ID: entry.ID, URL: "https://example.test/file", DestPath: "file"}
 	save := func() error {
