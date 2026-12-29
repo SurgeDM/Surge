@@ -27,10 +27,21 @@ type activeDownload struct {
 
 // queuedTask wraps a download config with SQS-style visibility and retry state
 type queuedTask struct {
-	cfg      types.DownloadRecord
-	retries  int
-	inFlight bool
-	retryAt  time.Time
+	cfg       types.DownloadRecord
+	retries   int
+	inFlight  bool
+	retryAt   time.Time
+	retryStop chan struct{}
+	retryDone chan struct{}
+}
+
+// After detaching the task under p.mu, wait outside the lock so a retry
+// that wins the send race reaches ingress before the caller publishes removal.
+func (qt *queuedTask) stopRetryPublication() {
+	if qt.retryStop != nil {
+		close(qt.retryStop)
+		<-qt.retryDone
+	}
 }
 
 // Scheduler manages the download workers and tasks.
@@ -432,6 +443,7 @@ func (p *Scheduler) Pause(downloadID string) PauseResult {
 		inFlight := queued.inFlight
 		p.mu.Unlock()
 
+		queued.stopRetryPublication()
 		if !inFlight {
 			p.wg.Done()
 		}
@@ -693,6 +705,9 @@ func (p *Scheduler) Cancel(downloadID string) types.CancelResult {
 	}
 	p.mu.Unlock()
 
+	if queuedExists {
+		qCfg.stopRetryPublication()
+	}
 	if droppedQueued {
 		p.wg.Done()
 	}
@@ -1009,6 +1024,8 @@ func (p *Scheduler) worker() {
 				p.removeQueueOrderLocked(localCfg.ID)
 				p.queueOrder = append(p.queueOrder, localCfg.ID)
 
+				qt.retryStop = make(chan struct{})
+				qt.retryDone = make(chan struct{})
 				p.mu.Unlock()
 
 				if localCfg.ProgressCh != nil {
@@ -1023,12 +1040,14 @@ func (p *Scheduler) worker() {
 						RateLimitSet: localCfg.RateLimitSet,
 						Workers:      localCfg.Runtime.GetWorkers(),
 						MinChunkSize: localCfg.Runtime.GetMinChunkSize(),
-					}, p.progressDone)
+					}, qt.retryStop)
 				}
+				close(qt.retryDone)
 
 				p.mu.Lock()
 				// The entry must still be this task, not a same-ID replacement.
 				if current, ok := p.queued[localCfg.ID]; ok && current == qt {
+					qt.retryStop, qt.retryDone = nil, nil
 					qt.inFlight = false
 
 					now := time.Now()
@@ -1303,6 +1322,9 @@ func (p *Scheduler) GracefulShutdown() {
 		p.armRetryTimerLocked(time.Time{})
 		for id, qt := range p.queued {
 			delete(p.queued, id)
+			if qt.retryStop != nil {
+				close(qt.retryStop)
+			}
 			if !qt.inFlight {
 				p.wg.Done()
 			}

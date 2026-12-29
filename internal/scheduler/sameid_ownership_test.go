@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/progress"
@@ -211,6 +212,29 @@ func TestScheduler_CancelAfterFailureSuppressesRetryAndError(t *testing.T) {
 			t.Fatal("canceled worker never settled")
 		}
 	}
+}
+
+func TestScheduler_CancelDuringRetryPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ch := make(chan types.DownloadEvent)
+		pool := New(ch, 1)
+		defer pool.GracefulShutdown()
+
+		// An invalid path fails before network I/O with a retryable stat error.
+		const id = "cancel-blocked-retry"
+		if !pool.Add(types.DownloadRecord{ID: id, Filename: "invalid\x00.bin"}) {
+			t.Fatal("Add was refused")
+		}
+		synctest.Wait() // The worker is blocked publishing EventQueued.
+		if result := pool.Cancel(id); !result.WasQueued {
+			t.Fatalf("expected to cancel a queued retry, got %+v", result)
+		}
+		select {
+		case ev := <-ch:
+			t.Fatalf("received %s after Cancel returned", types.EventTypeToString(ev.Type))
+		default:
+		}
+	})
 }
 
 // The requeue write must not clobber a same-ID queued replacement: a worker
