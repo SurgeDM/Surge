@@ -988,16 +988,17 @@ func (p *Scheduler) worker() {
 			sendPausedFallback(localCfg.ProgressCh, &localCfg, err, p.progressDone)
 		} else {
 			p.mu.Lock()
-			// A same-ID replacement registered during the run owns the ID:
-			// our stale task must not requeue over it or emit events into it.
-			ownedSlot := p.downloads[localCfg.ID] == ad
-			if ownedSlot {
-				delete(p.downloads, localCfg.ID)
+			// Cancel can remove the worker after the transfer fails. Only the
+			// current owner may retry or publish a failure for this ID.
+			if _, queued := p.queued[id]; p.downloads[id] != ad || queued {
+				p.wg.Done()
+				p.taskCond.Broadcast()
+				p.mu.Unlock()
+				continue
 			}
-			_, slotTaken := p.queued[localCfg.ID]
-			foreignActive := p.downloads[localCfg.ID] != nil
+			delete(p.downloads, id)
 
-			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
+			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) {
 				qt.retries++
 				retryDelay := time.Second * time.Duration(qt.retries)
 				qt.retryAt = time.Now().Add(retryDelay)
@@ -1052,16 +1053,6 @@ func (p *Scheduler) worker() {
 				continue
 			}
 
-			if slotTaken || foreignActive {
-				// The replacement owns the ID and its event stream; settle
-				// our wait-group count without touching its limiter entry.
-				p.wg.Done()
-				p.taskCond.Broadcast()
-				p.mu.Unlock()
-				utils.Debug("Scheduler: worker for %s settles stale claim: ID taken by same-ID replacement", localCfg.ID)
-				continue
-			}
-
 			// All retries exhausted (or error is permanent/canceled): collect event
 			// metadata under the lock, then send outside it so a full progress
 			// channel cannot block the scheduler mutex.
@@ -1102,9 +1093,7 @@ func (p *Scheduler) worker() {
 			if !isCancel && localCfg.ProgressState != nil {
 				progress.CfgProgress(&localCfg).SetError(err)
 			}
-			if ownedSlot {
-				delete(p.downloadLimiters, localCfg.ID)
-			}
+			delete(p.downloadLimiters, id)
 			p.mu.Unlock()
 
 			// Send outside the lock: safeSendProgress may block on a full

@@ -161,6 +161,58 @@ func TestScheduler_AddAfterShutdownRefused(t *testing.T) {
 	}
 }
 
+func TestScheduler_CancelAfterFailureSuppressesRetryAndError(t *testing.T) {
+	// An unbuffered send must be observed before the worker can settle.
+	ch := make(chan types.DownloadEvent)
+	pool := New(ch, 1)
+	t.Cleanup(pool.GracefulShutdown)
+
+	// A refused connection fails immediately and is retryable.
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+
+	const id = "cancel-after-failure"
+	// Cancel after the transfer exits but before the worker decides to retry.
+	gate := func() {
+		pool.workerDoneGate.Store(nil)
+		if result := pool.Cancel(id); !result.Found || result.WasQueued {
+			t.Errorf("expected to cancel the finished active download, got %+v", result)
+		}
+	}
+	pool.workerDoneGate.Store(&gate)
+	if !pool.Add(types.DownloadRecord{
+		ID:            id,
+		URL:           server.URL,
+		OutputPath:    t.TempDir(),
+		Filename:      "cancel.bin",
+		ProgressState: progress.New(id, 0),
+	}) {
+		t.Fatal("Add was refused")
+	}
+
+	settled := make(chan struct{})
+	go func() {
+		pool.wg.Wait()
+		close(settled)
+	}()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == types.EventQueued || ev.Type == types.EventError {
+				t.Fatalf("canceled worker emitted %s", types.EventTypeToString(ev.Type))
+			}
+		case <-settled:
+			if status := pool.GetStatus(id); status != nil {
+				t.Fatalf("canceled download still tracked: %+v", status)
+			}
+			return
+		case <-deadline:
+			t.Fatal("canceled worker never settled")
+		}
+	}
+}
+
 // The requeue write must not clobber a same-ID queued replacement: a worker
 // that returns from a failed run and finds the ID re-owned by a queued task
 // settles its own wait group silently instead of overwriting it.
