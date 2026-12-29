@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -69,7 +70,10 @@ func MoveCompletedCategory(id, category, directory string, onMoving ...func(bool
 			}
 			return fmt.Errorf("move failed: cannot access source: %w", err)
 		}
-		target := filepath.Join(directory, filepath.Base(source))
+		target, err := categoryMoveTarget(directory, source)
+		if err != nil {
+			return err
+		}
 		if target == source {
 			entry.PendingCategoryMove = ""
 			entry.CategoryMoveError = ""
@@ -93,10 +97,24 @@ func MoveCompletedCategory(id, category, directory string, onMoving ...func(bool
 	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
 }
 
+func categoryMoveTarget(directory, source string) (string, error) {
+	name := filepath.Base(source)
+	if !filepath.IsAbs(directory) || !filepath.IsLocal(name) || name == "." {
+		return "", fmt.Errorf("invalid category destination or filename")
+	}
+	return filepath.Join(directory, name), nil
+}
+
+func rollbackCategoryCopy(target string, cause error) error {
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		return errors.Join(cause, fmt.Errorf("rollback category copy: %w", err))
+	}
+	return cause
+}
+
 func commitCategoryMoveLocked(list *types.MasterList, source, target, cleanupMessage string) error {
 	if err := saveMasterListLocked(list); err != nil {
-		_ = os.Remove(target)
-		return err
+		return rollbackCategoryCopy(target, err)
 	}
 	if err := os.Remove(source); err != nil {
 		return &CategoryMoveCleanupError{fmt.Errorf("%s: %w", cleanupMessage, err)}
@@ -154,7 +172,7 @@ func copyCategoryFile(source, target string) (err error) {
 	defer func() {
 		_ = out.Close()
 		if err != nil {
-			_ = os.Remove(target)
+			err = rollbackCategoryCopy(target, err)
 		}
 	}()
 	if _, err = io.Copy(out, in); err != nil {
@@ -236,7 +254,7 @@ func copyCategoryOutsideLock(list *types.MasterList, index int, target string, n
 		err = fmt.Errorf("download changed while moving; file kept at original location")
 	}
 	if copyErr == nil {
-		_ = os.Remove(target)
+		err = rollbackCategoryCopy(target, err)
 	}
 	return nil, 0, err
 }

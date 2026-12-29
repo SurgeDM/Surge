@@ -1719,6 +1719,50 @@ func TestCategoryMoveWaitsForCompletionAndCanBeCancelled(t *testing.T) {
 	}
 }
 
+func TestDeferredCategoryMoveRejectsChangedSource(t *testing.T) {
+	dir := setupTestDB(t)
+	source := filepath.Join(dir, "download.bin")
+	other := filepath.Join(dir, "other.bin")
+	for _, path := range []string{source, other} {
+		if err := os.WriteFile(path, []byte(path), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := types.DownloadRecord{ID: "changed-path", Status: "queued", DestPath: source}
+	if err := AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "Videos")
+	if err := ScheduleCategoryMove(entry.ID, "Videos", target); err != nil {
+		t.Fatal(err)
+	}
+	entry.Status, entry.DestPath = "completed", other
+	if err := AddToMasterList(entry); err == nil {
+		t.Fatal("accepted a different file for the scheduled move")
+	}
+	for _, path := range []string{source, other} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != path {
+			t.Fatalf("changed file %s: %q, %v", path, data, err)
+		}
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("unexpected destination after stale completion: %v", err)
+	}
+}
+
+func TestCategoryRollbackReportsBothFailures(t *testing.T) {
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "blocker"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("master save failed")
+	err := rollbackCategoryCopy(target, cause)
+	var pathErr *os.PathError
+	if !errors.Is(err, cause) || !errors.As(err, &pathErr) || pathErr.Path != target {
+		t.Fatalf("rollback lost original error or leftover path: %v", err)
+	}
+}
+
 func TestDeferredCategoryMoveFailureKeepsCompletedFile(t *testing.T) {
 	dir := setupTestDB(t)
 	source := filepath.Join(dir, "file.bin")
@@ -1819,6 +1863,10 @@ func TestCategoryCopyReleasesMasterLockAndReservesOnlyMovingDownload(t *testing.
 			go func() {
 				if !IsMoving(entry.ID) {
 					checked <- fmt.Errorf("move not exposed")
+					return
+				}
+				if removed, err := ValidateIntegrity(); err != nil || removed != 0 {
+					checked <- fmt.Errorf("integrity check during move removed %d entries: %v", removed, err)
 					return
 				}
 				saved, err := GetDownload(entry.ID)

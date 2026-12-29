@@ -599,9 +599,16 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 			if e.Status == "completed" {
 				entry.DestPath = e.DestPath
 			}
-			if entry.Status == "completed" && entry.PendingCategoryMove != "" {
-				target := filepath.Join(entry.PendingCategoryMove, filepath.Base(entry.DestPath))
-				if target == entry.DestPath {
+			if entry.Status == "completed" && e.PendingCategoryMove != "" {
+				// Copy and unlink the same reserved file, even on a stale completion.
+				if entry.DestPath != e.DestPath {
+					return fmt.Errorf("download destination changed before category move")
+				}
+				target, err := categoryMoveTarget(e.PendingCategoryMove, e.DestPath)
+				if err != nil {
+					return err
+				}
+				if target == e.DestPath {
 					entry.PendingCategoryMove = ""
 				} else {
 					fresh, index, moveErr := copyCategoryOutsideLock(list, i, target, notify)
@@ -612,12 +619,11 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 					if moveErr != nil {
 						entry.CategoryMoveError = moveErr.Error()
 					} else {
-						oldPath := entry.DestPath
 						entry.DestPath = target
 						entry.PendingCategoryMove = ""
 						entry.CategoryMoveError = ""
 						list.Downloads[i] = entry
-						return commitCategoryMoveLocked(list, oldPath, target, "moved file, but old copy remains")
+						return commitCategoryMoveLocked(list, e.DestPath, target, "moved file, but old copy remains")
 					}
 				}
 			}
@@ -1009,7 +1015,7 @@ func ValidateIntegrity() (int, error) {
 	var out []types.DownloadRecord
 
 	for _, e := range list.Downloads {
-		if e.DestPath == "" || (e.Status != "paused" && e.Status != "queued") {
+		if movingDownloads[e.ID] || e.DestPath == "" || (e.Status != "paused" && e.Status != "queued") {
 			out = append(out, e)
 			continue
 		}
