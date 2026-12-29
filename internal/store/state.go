@@ -449,6 +449,23 @@ type RemovalCleanupError struct{ err error }
 func (e *RemovalCleanupError) Error() string { return e.err.Error() }
 func (e *RemovalCleanupError) Unwrap() error { return e.err }
 
+// RetryDetailCleanup retries a committed DeleteState without deleting a new
+// download that has since claimed the same ID.
+func RetryDetailCleanup(id string) error {
+	masterMu.Lock()
+	defer masterMu.Unlock()
+	list, err := loadMasterListUnlocked()
+	if err != nil {
+		return err
+	}
+	for _, entry := range list.Downloads {
+		if entry.ID == id {
+			return types.ErrIDExists
+		}
+	}
+	return cleanupRemovedDownloads([]downloadRemoval{{id: id}})
+}
+
 type downloadRemoval struct {
 	id      string
 	partial string

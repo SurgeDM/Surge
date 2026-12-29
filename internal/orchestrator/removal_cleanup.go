@@ -26,6 +26,7 @@ type removalFile struct {
 type removalCleanup struct {
 	event           types.DownloadEvent
 	metadataDeleted bool
+	detailPending   bool
 
 	mu     sync.Mutex // protects retained identities during retries and shutdown
 	files  []removalFile
@@ -37,9 +38,14 @@ func persistRemoval(event types.DownloadEvent) (*removalCleanup, error) {
 	if err := cleanup.prepare(); err != nil {
 		return cleanup.abort(err)
 	}
-	// Retain the working file if deleting its resume metadata fails.
 	if err := store.DeleteState(event.DownloadID); err != nil {
-		return cleanup.abort(fmt.Errorf("delete download state: %w", err))
+		if _, committed := errors.AsType[*store.RemovalCleanupError](err); !committed {
+			return cleanup.abort(fmt.Errorf("delete download state: %w", err))
+		}
+		// The master record is gone. Keep the original file identities for retry.
+		cleanup.metadataDeleted = true
+		cleanup.detailPending = true
+		return cleanup, err
 	}
 	cleanup.metadataDeleted = true
 	if err := cleanup.remove(retryFileRemoval); err != nil {
@@ -90,6 +96,12 @@ func (cleanup *removalCleanup) remove(retry func(string, func(string) error) err
 	if cleanup.closed {
 		return context.Canceled
 	}
+	if cleanup.detailPending {
+		if err := store.RetryDetailCleanup(cleanup.event.DownloadID); err != nil {
+			return err
+		}
+		cleanup.detailPending = false
+	}
 	for i := range cleanup.files {
 		file := &cleanup.files[i]
 		if file.identity == nil {
@@ -120,6 +132,11 @@ func (file *removalFile) removeIfSame(path string) error {
 		return err
 	}
 	original, err := file.identity.Stat()
+	// Darwin can report ENOENT for an open directory after it was unlinked.
+	// The current path then belongs to a replacement.
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

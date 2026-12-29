@@ -399,6 +399,48 @@ func TestCancelStopsQueuedTransferWhenStoreReadFails(t *testing.T) {
 	}
 }
 
+func TestPurgeRetriesDetailCleanupAfterStateDeletion(t *testing.T) {
+	root := setupEventStateDB(t)
+	mgr := NewLifecycleManager(nil, nil, nil)
+	defer mgr.Shutdown()
+	entry := types.DownloadRecord{ID: "retry-detail", DestPath: filepath.Join(root, "file"), Status: "completed"}
+	if err := store.AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry.DestPath, []byte("artifact"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	detail := filepath.Join(root, "details", entry.ID+".gob")
+	if err := os.Mkdir(detail, 0700); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(detail, "blocker")
+	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var cleanupErr *store.RemovalCleanupError
+	if err := mgr.PurgeAndWait(entry.ID); !errors.As(err, &cleanupErr) {
+		t.Fatalf("purge = %v, want committed cleanup failure", err)
+	}
+	if record, err := store.GetDownload(entry.ID); err != nil || record != nil {
+		t.Fatalf("record after purge = %+v, %v", record, err)
+	}
+	if err := mgr.PurgeAndWait(entry.ID); !errors.As(err, &cleanupErr) {
+		t.Fatalf("retry while blocked = %v", err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.PurgeAndWait(entry.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{detail, entry.DestPath} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("cleanup left %s: %v", path, err)
+		}
+	}
+}
+
 func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 	for _, name := range []string{"original", "replacement", "shutdown"} {
 		t.Run(name, func(t *testing.T) {
@@ -483,9 +525,6 @@ func TestCancelRetriesPartialCleanupAfterStateDeletion(t *testing.T) {
 					if err := os.Remove(partial); err != nil {
 						t.Fatal(err)
 					}
-				}
-				if _, err := handle.Stat(); err != nil {
-					t.Fatalf("original file identity was lost: %v", err)
 				}
 				if err := os.WriteFile(partial, []byte("replacement"), 0600); err != nil {
 					t.Fatal(err)
