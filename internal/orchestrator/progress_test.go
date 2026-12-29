@@ -47,7 +47,16 @@ func TestProgressAggregator_Loop(t *testing.T) {
 		TotalSize:     1024,
 		Runtime:       types.DefaultRuntimeConfig(),
 	}
-	pool.Add(cfg)
+	if !pool.Add(cfg) {
+		t.Fatal("scheduler refused active fixture")
+	}
+	queued := cfg
+	queued.ID = "queued"
+	queued.Filename = "queued.txt"
+	queued.ProgressState = progress.New(queued.ID, queued.TotalSize)
+	if !pool.Add(queued) {
+		t.Fatal("scheduler refused queued fixture")
+	}
 
 	// Update state manually to simulate progress
 	state.Bytes.Downloaded.Store(512)
@@ -61,15 +70,14 @@ func TestProgressAggregator_Loop(t *testing.T) {
 	for {
 		select {
 		case msg := <-sub:
-			if msg.Type == types.EventBatchProgress {
-				if len(msg.BatchEvents) > 0 {
-					pMsg := msg.BatchEvents[0]
-					if pMsg.DownloadID == "agg-test" {
-						if pMsg.Downloaded == 512 {
-							return // Success!
-						}
-					}
-				}
+			if msg.Type != types.EventBatchProgress {
+				continue
+			}
+			if len(msg.BatchEvents) != 1 || msg.BatchEvents[0].DownloadID != cfg.ID {
+				t.Fatalf("progress included a non-running transfer: %+v", msg.BatchEvents)
+			}
+			if msg.BatchEvents[0].Downloaded == 512 {
+				return
 			}
 		case <-timeout:
 			t.Fatal("timed out waiting for BatchProgressMsg with 512 bytes downloaded")

@@ -85,3 +85,58 @@ func TestLocalDownloadServicePurgeDeletesOwnedCompletedArtifact(t *testing.T) {
 	requirePurgePathMissing(t, destPath)
 	requirePurgePathMissing(t, surgePath)
 }
+
+func TestLocalDownloadServicePurgeRetriesCompletedCleanup(t *testing.T) {
+	for _, blocked := range []string{"artifact", "partial"} {
+		t.Run(blocked, func(t *testing.T) {
+			svc, ts, dir, _ := setupTestService(t)
+			defer ts.Close()
+			t.Cleanup(func() { _ = svc.Shutdown() })
+
+			const id = "retry-completed-purge"
+			destPath := filepath.Join(dir, "done.bin")
+			partial := destPath + types.IncompleteSuffix
+			blockedPath, other := destPath, partial
+			if blocked == "partial" {
+				blockedPath, other = partial, destPath
+			}
+			if err := os.Mkdir(blockedPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+			blocker := filepath.Join(blockedPath, "blocker")
+			writePurgeTestFile(t, blocker, "blocks unlink")
+			writePurgeTestFile(t, other, "download data")
+			seedPurgeRecord(t, id, destPath, "completed")
+
+			if err := svc.Purge(id); err == nil {
+				t.Fatal("purge reported success while a file remained")
+			}
+			if status, err := svc.GetStatus(id); err != nil || status.Phase != types.PhasePurgeCleanup {
+				t.Fatalf("purge retry not discoverable: %+v, %v", status, err)
+			}
+			if err := svc.Delete(id); err == nil {
+				t.Fatal("plain delete accepted a pending purge")
+			}
+			requirePurgeFileContent(t, blocker, "blocks unlink")
+			if blocked == "partial" {
+				requirePurgePathMissing(t, destPath)
+				writePurgeTestFile(t, destPath, "replacement")
+			}
+			if err := os.Remove(blocker); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Purge(id); err != nil {
+				t.Fatalf("Purge retry: %v", err)
+			}
+			requirePurgePathMissing(t, partial)
+			if blocked == "partial" {
+				requirePurgeFileContent(t, destPath, "replacement")
+			} else {
+				requirePurgePathMissing(t, destPath)
+			}
+			if status, err := svc.GetStatus(id); err == nil {
+				t.Fatalf("retained status after purge: %+v", status)
+			}
+		})
+	}
+}

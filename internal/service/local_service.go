@@ -317,7 +317,7 @@ func (s *LocalDownloadService) Delete(id string) error {
 	if s.lifecycle == nil {
 		return types.ErrServiceUnavailable
 	}
-	return s.lifecycle.Cancel(id)
+	return s.lifecycle.CancelAndWait(id)
 }
 
 func (s *LocalDownloadService) Purge(id string) error {
@@ -326,44 +326,20 @@ func (s *LocalDownloadService) Purge(id string) error {
 		return changeErr
 	}
 	defer finish()
-	destPath := ""
-	completed := false
-	entry, err := store.GetDownload(id)
-	if err != nil {
-		return fmt.Errorf("failed to inspect download record: %w", err)
+	if s.lifecycle == nil {
+		return types.ErrServiceUnavailable
 	}
-	if entry != nil {
-		destPath = filepath.Clean(entry.DestPath)
-		completed = entry.Status == "completed"
-	} else if status, err := s.GetStatus(id); err == nil && status != nil {
-		// An active download should always have a record, but if persistence is
-		// missing, still clean its working file without treating the final path
-		// as a Surge-owned artifact.
-		destPath = filepath.Clean(status.DestPath)
-	}
-	if err := s.Delete(id); err != nil {
-		return err
-	}
-	if destPath != "" && destPath != "." {
-		var errs []string
-		if completed {
-			if err := utils.RemoveFile(destPath); err != nil && !os.IsNotExist(err) {
-				errs = append(errs, err.Error())
-			}
-		}
-		if err := utils.RemoveFile(destPath + types.IncompleteSuffix); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err.Error())
-		}
-		if len(errs) > 0 {
-			return fmt.Errorf("failed to delete files: %s", strings.Join(errs, ", "))
-		}
-	}
-	return nil
+	return s.lifecycle.PurgeAndWait(id)
 }
 
 func (s *LocalDownloadService) GetStatus(id string) (*types.DownloadStatus, error) {
 	if id == "" {
 		return nil, fmt.Errorf("missing id")
+	}
+	if s.lifecycle != nil {
+		if status, ok := s.lifecycle.RemovalFailure(id); ok {
+			return &status, nil
+		}
 	}
 	if s.lifecycle != nil && s.lifecycle.GetScheduler() != nil {
 		if status := s.lifecycle.GetScheduler().GetStatus(id); status != nil {
@@ -556,8 +532,20 @@ func (s *LocalDownloadService) List() ([]types.DownloadStatus, error) {
 		}
 	}
 
+	var cleanupFailures map[string]types.DownloadStatus
+	if s.lifecycle != nil {
+		cleanupFailures = s.lifecycle.RemovalFailures()
+	}
 	for i := range statuses {
-		s.attachPostDownloadState(&statuses[i])
+		if failure, ok := cleanupFailures[statuses[i].ID]; ok {
+			statuses[i] = failure
+			delete(cleanupFailures, failure.ID)
+		} else {
+			s.attachPostDownloadState(&statuses[i])
+		}
+	}
+	for _, failure := range cleanupFailures {
+		statuses = append(statuses, failure)
 	}
 	return statuses, nil
 }

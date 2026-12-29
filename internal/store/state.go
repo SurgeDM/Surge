@@ -355,43 +355,43 @@ func parseStoredHash(storedHash string) (algo, value string) {
 	}
 }
 
-func LoadState(url string, destPath string) (*types.DownloadRecord, error) {
-	masterList, err := LoadMasterList()
+func LoadState(url, destPath string) (*types.DownloadRecord, error) {
+	downloads, err := ListAllDownloads()
 	if err != nil {
 		return nil, err
 	}
-
-	var foundID string
-
-	for _, e := range masterList.Downloads {
-		if e.URL == url && e.DestPath == destPath && e.Status != "completed" {
-			foundID = e.ID
-			break
+	for _, entry := range downloads {
+		if entry.URL == url && entry.DestPath == destPath && entry.Status != "completed" {
+			return LoadStateByID(entry.ID)
 		}
 	}
+	return nil, fmt.Errorf("state not found: %w", os.ErrNotExist)
+}
 
-	if foundID == "" {
-		return nil, fmt.Errorf("state not found: %w", os.ErrNotExist)
-	}
-
+// LoadStateByID reads a detail snapshot without scanning or writing history.
+func LoadStateByID(id string) (*types.DownloadRecord, error) {
 	masterMu.RLock()
 	dir := baseDir
 	masterMu.RUnlock()
+	return loadStateByID(dir, id)
+}
 
-	var ds DetailState
-	detailPath, err := getDetailPath(dir, foundID)
+func loadStateByID(dir, id string) (*types.DownloadRecord, error) {
+	if dir == "" {
+		return nil, os.ErrNotExist
+	}
+	path, err := getDetailPath(dir, id)
 	if err != nil {
 		return nil, err
 	}
-	if err := loadGob(detailPath, &ds); err != nil {
+	var detail DetailState
+	if err := loadGob(path, &detail); err != nil {
 		return nil, fmt.Errorf("failed to load detail state: %w", err)
 	}
-
-	state := fromPersistedDetail(ds.State)
+	state := fromPersistedDetail(detail.State)
 	if state != nil && state.ChunkBitmap == nil {
 		state.ChunkBitmap = []byte{}
 	}
-
 	return state, nil
 }
 
@@ -404,23 +404,15 @@ func LoadStates(ids []string) (map[string]*types.DownloadRecord, error) {
 	masterMu.RUnlock()
 
 	for _, id := range ids {
-		detailPath, err := getDetailPath(dir, id)
+		state, err := loadStateByID(dir, id)
 		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		var ds DetailState
-		if err := loadGob(detailPath, &ds); err != nil {
-			if !os.IsNotExist(err) {
+			if !errors.Is(err, os.ErrNotExist) {
 				utils.Debug("LoadStates: failed to load state for %s: %v", id, err)
 				errs = append(errs, fmt.Errorf("id %s: %w", id, err))
 			}
 			continue
 		}
-		if state := fromPersistedDetail(ds.State); state != nil {
-			if state.ChunkBitmap == nil {
-				state.ChunkBitmap = []byte{}
-			}
+		if state != nil {
 			states[id] = state
 		}
 	}
@@ -457,7 +449,11 @@ func DeleteState(id string) error {
 		return invalidID
 	}
 	list.Downloads = out
-	return saveMasterListLocked(list)
+	if err := saveMasterListLocked(list); err != nil {
+		return err
+	}
+	delete(hookStates, id)
+	return nil
 }
 
 func DeleteTasks(id string) error {
@@ -727,7 +723,11 @@ func RemoveFromMasterList(id string) error {
 		}
 	}
 	list.Downloads = out
-	return saveMasterListLocked(list)
+	if err := saveMasterListLocked(list); err != nil {
+		return err
+	}
+	delete(hookStates, id)
+	return nil
 }
 
 func GetDownload(id string) (*types.DownloadRecord, error) {
@@ -898,10 +898,14 @@ func removeDownloadsByStatus(status string) (int64, error) {
 		return 0, err
 	}
 	var count int64
+	var removedHooks []string
 	out := []types.DownloadRecord{}
 	for _, e := range list.Downloads {
 		if e.Status == status && !movingDownloads[e.ID] {
 			count++
+			if hookStates[e.ID] != nil {
+				removedHooks = append(removedHooks, e.ID)
+			}
 			if path, err := getDetailPath(baseDir, e.ID); err == nil {
 				_ = utils.RemoveFile(path)
 			}
@@ -910,8 +914,13 @@ func removeDownloadsByStatus(status string) (int64, error) {
 		}
 	}
 	list.Downloads = out
-	err = saveMasterListLocked(list)
-	return count, err
+	if err := saveMasterListLocked(list); err != nil {
+		return count, err
+	}
+	for _, id := range removedHooks {
+		delete(hookStates, id)
+	}
+	return count, nil
 }
 func computeFileHash(path string) (string, error) {
 	f, err := os.Open(path)
@@ -1346,30 +1355,56 @@ type HookState struct {
 	Error     string
 }
 
-var hookStates = make(map[string]HookState)
+var (
+	hookStates   = make(map[string]*HookState)
+	runningHooks = make(map[*HookState]struct{})
+)
 
-func SetHookState(id string, state HookState) {
+// BeginHook registers work for the current completed record. The returned
+// function only updates the record that owned the hook when it started.
+func BeginHook(id, path string) (func(string) bool, error) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
-	hookStates[id] = state
+	list, err := loadMasterListReadOnlyUnlocked()
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range list.Downloads {
+		if entry.ID != id || entry.Status != "completed" || entry.DestPath != path {
+			continue
+		}
+		if active := hookStates[id]; active != nil && active.Running {
+			return nil, nil
+		}
+		state := &HookState{Running: true}
+		hookStates[id] = state
+		runningHooks[state] = struct{}{}
+		return func(message string) bool {
+			masterMu.Lock()
+			defer masterMu.Unlock()
+			delete(runningHooks, state)
+			if hookStates[id] != state || !state.Running {
+				return false
+			}
+			*state = HookState{Processed: true, Error: message}
+			return true
+		}, nil
+	}
+	return nil, nil
 }
+
 func GetHookState(id string) HookState {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
-	return hookStates[id]
+	if state := hookStates[id]; state != nil {
+		return *state
+	}
+	return HookState{}
 }
 
 // HasPendingPostDownloadWork reports moves and hooks running in this process.
 func HasPendingPostDownloadWork() bool {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
-	if len(movingDownloads) > 0 {
-		return true
-	}
-	for _, hook := range hookStates {
-		if hook.Running {
-			return true
-		}
-	}
-	return false
+	return len(movingDownloads) > 0 || len(runningHooks) > 0
 }

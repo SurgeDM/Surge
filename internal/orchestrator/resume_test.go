@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/progress"
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/testutil"
@@ -148,4 +150,119 @@ func TestResumeBatchRespectsMaxConcurrentDownloads(t *testing.T) {
 		t.Fatalf("peak active requests = %d, want 1 after second resume started", got)
 	}
 	releaseResumeB()
+}
+
+// Duplicate IDs inside one ResumeBatch must not double-enqueue: the first
+// occurrence resumes normally, repeats report ErrAlreadyActive, and the pool
+// ends up with exactly one entry.
+func TestResumeBatch_DuplicateIDsGetAlreadyActive(t *testing.T) {
+	tmpDir := testutil.SetupStateDB(t)
+
+	// Block the response body so the resumed download stays in-flight and the
+	// pool-size assertion below stays deterministic.
+	unblock := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "16")
+		w.WriteHeader(http.StatusOK)
+		<-unblock
+	}))
+	defer ts.Close()
+
+	const id = "dup-resume"
+	testutil.SeedMasterList(t, types.DownloadRecord{
+		ID:       id,
+		URL:      ts.URL,
+		DestPath: filepath.Join(tmpDir, "dup.bin"),
+		Filename: "dup.bin",
+		Status:   "paused",
+	})
+
+	pool := scheduler.New(make(chan types.DownloadEvent, 16), 1)
+	mgr := NewLifecycleManager(pool, nil, nil)
+	defer mgr.Shutdown()
+	// Release the handler before shutdown so the worker cannot linger in
+	// RunDownload while GracefulShutdown waits on the wait group.
+	defer close(unblock)
+
+	errs := mgr.ResumeBatch([]string{id, id})
+	if len(errs) != 2 {
+		t.Fatalf("len(errs) = %d, want 2", len(errs))
+	}
+	if errs[0] != nil {
+		t.Fatalf("errs[0] = %v, want nil", errs[0])
+	}
+	if !errors.Is(errs[1], types.ErrAlreadyActive) {
+		t.Fatalf("errs[1] = %v, want ErrAlreadyActive", errs[1])
+	}
+
+	if all := pool.GetAll(); len(all) != 1 {
+		t.Fatalf("pool holds %d entries, want exactly 1", len(all))
+	}
+}
+
+func TestResumeContinuesWhenEventPublicationFails(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		name := "single"
+		if batch {
+			name = "batch"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testutil.SetupStateDB(t)
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "16")
+				w.WriteHeader(http.StatusOK)
+				<-release
+			}))
+			defer server.Close()
+			testutil.SeedMasterList(t, types.DownloadRecord{ID: "resume", URL: server.URL, DestPath: filepath.Join(dir, "file.bin"), Filename: "file.bin", Status: "paused"})
+			bus := NewEventBus()
+			pool := scheduler.New(bus.InputCh, 1)
+			mgr := NewLifecycleManager(pool, bus, nil)
+			defer mgr.Shutdown()
+			defer close(release)
+			// Cancel publishing without closing InputCh: the scheduler remains usable.
+			bus.cancel()
+			if batch {
+				errs := mgr.ResumeBatch([]string{"resume"})
+				if len(errs) != 1 || errs[0] != nil {
+					t.Fatalf("resume failed on publication error: %v", errs)
+				}
+			} else if err := mgr.Resume("resume"); err != nil {
+				t.Fatalf("resume failed on publication error: %v", err)
+			}
+			if pool.GetStatus("resume") == nil {
+				t.Fatal("publication failure discarded the resumed download")
+			}
+		})
+	}
+}
+
+func TestBuildResumeConfig_RestoresPersistedHeaders(t *testing.T) {
+	entry := &types.DownloadRecord{
+		URL:      "https://example.com/file.zip",
+		DestPath: filepath.Join(t.TempDir(), "file.zip"),
+		Filename: "file.zip",
+		Status:   "paused",
+	}
+	savedState := &types.DownloadRecord{
+		URL:      entry.URL,
+		DestPath: entry.DestPath,
+		Filename: entry.Filename,
+		Headers: map[string]string{
+			"Cookie":        "session=resume",
+			"Authorization": "Bearer resume-token",
+		},
+		Tasks: []types.Task{{Offset: 100, Length: 100}},
+	}
+
+	cfg := buildResumeConfig("resume-id", t.TempDir(), entry, savedState, config.DefaultSettings())
+	if cfg.Headers["Cookie"] != "session=resume" || cfg.Headers["Authorization"] != "Bearer resume-token" {
+		t.Fatalf("resumed headers = %v, want persisted credentials", cfg.Headers)
+	}
+
+	savedState.Headers["Cookie"] = "session=mutated"
+	if cfg.Headers["Cookie"] != "session=resume" {
+		t.Fatalf("resumed headers alias saved state: %q", cfg.Headers["Cookie"])
+	}
 }

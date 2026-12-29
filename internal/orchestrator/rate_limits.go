@@ -19,6 +19,9 @@ func (mgr *LifecycleManager) ClearRateLimit(id string) error {
 func (mgr *LifecycleManager) updateRateLimit(id string, rate int64, explicit bool) error {
 	unlock := mgr.lockDownload(id)
 	defer unlock()
+	if mgr.isRemoving(id) {
+		return types.ErrRemoving
+	}
 	finish, err := store.BeginDownloadChange(id)
 	if err != nil {
 		return err

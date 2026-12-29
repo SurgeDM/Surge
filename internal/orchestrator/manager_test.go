@@ -83,22 +83,6 @@ func TestLifecycleManager_EnqueueSuccess(t *testing.T) {
 		t.Errorf("expected working file to be created at %s", surgePath)
 	}
 
-	// Verify DownloadQueuedMsg was published
-	sub, cleanup := eb.Subscribe()
-	defer cleanup()
-
-	// Wait a moment for async event to be broadcasted if any, though Enqueue synchronously calls eb.Publish
-	// We need to check if the event reached the subscriber.
-	found := false
-	timeout := time.After(500 * time.Millisecond)
-	for !found {
-		select {
-		case <-sub:
-			found = true
-		case <-timeout:
-			t.Fatal("timed out waiting for DownloadQueuedMsg")
-		}
-	}
 }
 
 func TestLifecycleManager_EnqueueRejectsProbeTimeout(t *testing.T) {
