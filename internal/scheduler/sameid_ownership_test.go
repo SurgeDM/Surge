@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/progress"
+	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/testutil"
 	"github.com/SurgeDM/Surge/internal/transport"
 	"github.com/SurgeDM/Surge/internal/types"
@@ -214,30 +215,7 @@ func TestScheduler_CancelAfterFailureSuppressesRetryAndError(t *testing.T) {
 	}
 }
 
-func TestScheduler_CancelDuringRetryPublication(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ch := make(chan types.DownloadEvent)
-		pool := New(ch, 1)
-		defer pool.GracefulShutdown()
-
-		// An invalid path fails before network I/O with a retryable stat error.
-		const id = "cancel-blocked-retry"
-		if !pool.Add(types.DownloadRecord{ID: id, Filename: "invalid\x00.bin"}) {
-			t.Fatal("Add was refused")
-		}
-		synctest.Wait() // The worker is blocked publishing EventQueued.
-		if result := pool.Cancel(id); !result.WasQueued {
-			t.Fatalf("expected to cancel a queued retry, got %+v", result)
-		}
-		select {
-		case ev := <-ch:
-			t.Fatalf("received %s after Cancel returned", types.EventTypeToString(ev.Type))
-		default:
-		}
-	})
-}
-
-func TestScheduler_StopDuringErrorPublication(t *testing.T) {
+func TestScheduler_StopDuringRetryPublication(t *testing.T) {
 	for _, action := range []string{"cancel", "pause"} {
 		t.Run(action, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -245,36 +223,101 @@ func TestScheduler_StopDuringErrorPublication(t *testing.T) {
 				pool := New(ch, 1)
 				defer pool.GracefulShutdown()
 
-				const id = "blocked-error"
-				cfg := types.DownloadRecord{ID: id, Filename: "invalid\x00.bin"}
-				accepted, err := pool.AddWithBeforeStart(cfg, func() error {
-					pool.mu.Lock()
-					pool.queued[id].retries = 10 // Exhaust retries before the stat failure.
-					pool.mu.Unlock()
-					return nil
-				})
-				if err != nil || !accepted {
-					t.Fatalf("admission failed: %v", err)
+				// An invalid path fails before network I/O with a retryable stat error.
+				const id = "blocked-retry"
+				if !pool.Add(types.DownloadRecord{ID: id, Filename: "invalid\x00.bin"}) {
+					t.Fatal("Add was refused")
 				}
-				synctest.Wait() // The worker is blocked publishing EventError.
-				start := time.Now()
+				synctest.Wait() // The worker is blocked publishing EventQueued.
 				if action == "cancel" {
-					pool.Cancel(id)
-				} else {
-					pool.Pause(id)
+					if result := pool.Cancel(id); !result.WasQueued {
+						t.Fatalf("expected to cancel a queued retry, got %+v", result)
+					}
+				} else if result := pool.Pause(id); !result.Found || result.QueuedConfig == nil {
+					t.Fatalf("expected to pause a queued retry, got %+v", result)
 				}
 				select {
 				case ev := <-ch:
 					t.Fatalf("received %s after %s returned", types.EventTypeToString(ev.Type), action)
 				default:
 				}
-				pool.wg.Wait()
-				if time.Since(start) >= terminalSendTimeout {
-					t.Fatal("worker waited for the send timeout")
-				}
 			})
 		})
 	}
+}
+
+func blockErrorPublication(t *testing.T, pool *Scheduler, cfg types.DownloadRecord) {
+	t.Helper()
+	cfg.Filename = "invalid\x00.bin"
+	accepted, err := pool.AddWithBeforeStart(cfg, func() error {
+		pool.mu.Lock()
+		pool.queued[cfg.ID].retries = 10 // Exhaust retries before the stat failure.
+		pool.mu.Unlock()
+		return nil
+	})
+	if err != nil || !accepted {
+		t.Fatalf("admission failed: %v", err)
+	}
+	synctest.Wait() // The worker is blocked publishing EventError.
+}
+
+func TestScheduler_CancelDuringErrorPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ch := make(chan types.DownloadEvent)
+		pool := New(ch, 1)
+		defer pool.GracefulShutdown()
+		const id = "blocked-error"
+		blockErrorPublication(t, pool, types.DownloadRecord{ID: id})
+		start := time.Now()
+		pool.Cancel(id)
+		select {
+		case ev := <-ch:
+			t.Fatalf("received %s after Cancel returned", types.EventTypeToString(ev.Type))
+		default:
+		}
+		pool.wg.Wait()
+		if time.Since(start) >= terminalSendTimeout {
+			t.Fatal("worker waited for the send timeout")
+		}
+	})
+}
+
+func TestScheduler_PausePreservesBlockedErrorSnapshot(t *testing.T) {
+	const id = "pause-blocked-error"
+	dir := testutil.SetupStateDB(t)
+	if err := os.WriteFile(filepath.Join(dir, "details"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := progress.New(id, 1000)
+	snapshot := &types.DownloadRecord{ID: id, URL: "https://example.com/file", DestPath: filepath.Join(dir, "file"), Downloaded: 400}
+	// The downloader stashes the snapshot before attempting the initial write.
+	state.SetPendingResumeState(snapshot)
+	if err := store.SaveStateWithOptions(snapshot.URL, snapshot.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err == nil {
+		t.Fatal("expected the blocked details directory to prevent the snapshot write")
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		ch := make(chan types.DownloadEvent)
+		pool := New(ch, 1)
+		defer pool.GracefulShutdown()
+		blockErrorPublication(t, pool, types.DownloadRecord{ID: id, ProgressState: state})
+
+		paused := make(chan PauseResult, 1)
+		go func() { paused <- pool.Pause(id) }()
+		synctest.Wait()
+		select {
+		case <-paused:
+			t.Fatal("Pause returned before the terminal error was delivered")
+		default:
+		}
+		ev := <-ch
+		if ev.Type != types.EventError || ev.Err == nil || ev.State != snapshot || ev.Downloaded != 400 {
+			t.Fatalf("expected terminal error with the pending snapshot, got %+v", ev)
+		}
+		if result := <-paused; !result.Found || result.QueuedConfig != nil {
+			t.Fatalf("Pause would synthesize a paused event: %+v", result)
+		}
+	})
 }
 
 // The requeue write must not clobber a same-ID queued replacement: a worker

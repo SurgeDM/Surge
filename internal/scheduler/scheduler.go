@@ -34,9 +34,10 @@ type queuedTask struct {
 }
 
 type pendingPublication struct {
-	stop chan struct{}
-	done chan struct{}
-	once sync.Once
+	eventType types.EventType
+	stop      chan struct{}
+	done      chan struct{}
+	once      sync.Once
 }
 
 // Wait outside p.mu so a send that wins the race precedes removal or pause.
@@ -83,7 +84,7 @@ type Scheduler struct {
 	workerDoneGate atomic.Pointer[func()]
 }
 
-// PauseResult describes the download state that Pause changed.
+// PauseResult reports whether the scheduler handled the pause request.
 type PauseResult struct {
 	Found        bool
 	QueuedConfig *types.DownloadRecord
@@ -464,6 +465,12 @@ func (p *Scheduler) Pause(downloadID string) PauseResult {
 	p.mu.Unlock()
 
 	if !exists || ad == nil {
+		// A terminal error may carry the only copy of the resume snapshot.
+		// Let it finish and prevent the caller from synthesizing a pause.
+		if pub != nil && pub.eventType == types.EventError {
+			<-pub.done
+			return PauseResult{Found: true}
+		}
 		pub.stopAndWait()
 		return PauseResult{}
 	}
@@ -898,7 +905,7 @@ func (p *Scheduler) publishFailureLocked(ch chan<- types.DownloadEvent, event ty
 	if ch == nil {
 		return
 	}
-	pub := &pendingPublication{stop: make(chan struct{}), done: make(chan struct{})}
+	pub := &pendingPublication{eventType: event.Type, stop: make(chan struct{}), done: make(chan struct{})}
 	p.publishing[event.DownloadID] = pub
 	p.mu.Unlock()
 	sendProgressUntil(ch, event, p.progressDone, pub.stop)
