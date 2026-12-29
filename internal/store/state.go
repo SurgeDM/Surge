@@ -436,11 +436,24 @@ func DeleteState(id string) error {
 	if invalidID != nil && len(out) == len(list.Downloads) {
 		return invalidID
 	}
-	list.Downloads = out
-	if err := saveMasterListLocked(list); err != nil {
+	if err := saveMasterListLocked(&types.MasterList{Downloads: out}); err != nil {
 		return err
 	}
-	return cleanupRemovedDownloads([]downloadRemoval{{id: id}})
+	// A purge needs the recorded destination to retry after a restart. Restore
+	// the original index before releasing the lock if the checkpoint is blocked.
+	err = removeDownloadDetail(id)
+	if err != nil && len(out) != len(list.Downloads) {
+		restoreErr := saveMasterListLocked(list)
+		if restoreErr == nil {
+			return err
+		}
+		err = errors.Join(err, fmt.Errorf("restore download history: %w", restoreErr))
+	}
+	delete(hookStates, id)
+	if err != nil {
+		return &RemovalCleanupError{err}
+	}
+	return nil
 }
 
 // RemovalCleanupError reports a committed removal with files left to clean up.
@@ -454,7 +467,7 @@ func (e *RemovalCleanupError) Unwrap() error { return e.err }
 func RetryDetailCleanup(id string) error {
 	masterMu.Lock()
 	defer masterMu.Unlock()
-	list, err := loadMasterListUnlocked()
+	list, err := loadMasterListReadOnlyUnlocked()
 	if err != nil {
 		return err
 	}
@@ -463,7 +476,7 @@ func RetryDetailCleanup(id string) error {
 			return types.ErrIDExists
 		}
 	}
-	return cleanupRemovedDownloads([]downloadRemoval{{id: id}})
+	return removeDownloadDetail(id)
 }
 
 type downloadRemoval struct {
@@ -471,15 +484,24 @@ type downloadRemoval struct {
 	partial string
 }
 
+func removeDownloadDetail(id string) error {
+	path, err := getDetailPath(baseDir, id)
+	if err != nil {
+		return nil // Legacy IDs have no detail path.
+	}
+	if err := utils.RemoveFile(path); err != nil {
+		return fmt.Errorf("remove detail for %s: %w", id, err)
+	}
+	return nil
+}
+
 // Called with masterMu held after committing the new master list.
 func cleanupRemovedDownloads(removals []downloadRemoval) error {
 	var errs []error
 	for _, removal := range removals {
 		delete(hookStates, removal.id)
-		if path, err := getDetailPath(baseDir, removal.id); err == nil {
-			if err := utils.RemoveFile(path); err != nil {
-				errs = append(errs, fmt.Errorf("remove detail for %s: %w", removal.id, err))
-			}
+		if err := removeDownloadDetail(removal.id); err != nil {
+			errs = append(errs, err)
 		}
 		if removal.partial != "" {
 			if err := utils.RemoveFile(removal.partial); err != nil {

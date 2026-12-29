@@ -399,10 +399,10 @@ func TestCancelStopsQueuedTransferWhenStoreReadFails(t *testing.T) {
 	}
 }
 
-func TestPurgeRetriesDetailCleanupAfterStateDeletion(t *testing.T) {
+func TestPurgeRetriesBlockedDetailCleanupAfterRestart(t *testing.T) {
 	root := setupEventStateDB(t)
 	mgr := NewLifecycleManager(nil, nil, nil)
-	defer mgr.Shutdown()
+	t.Cleanup(mgr.Shutdown)
 	entry := types.DownloadRecord{ID: "retry-detail", DestPath: filepath.Join(root, "file"), Status: "completed"}
 	if err := store.AddToMasterList(entry); err != nil {
 		t.Fatal(err)
@@ -418,21 +418,25 @@ func TestPurgeRetriesDetailCleanupAfterStateDeletion(t *testing.T) {
 	if err := os.WriteFile(blocker, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	var cleanupErr *store.RemovalCleanupError
-	if err := mgr.PurgeAndWait(entry.ID); !errors.As(err, &cleanupErr) {
-		t.Fatalf("purge = %v, want committed cleanup failure", err)
+	if err := mgr.PurgeAndWait(entry.ID); err == nil {
+		t.Fatal("purge succeeded while detail cleanup was blocked")
 	}
-	if record, err := store.GetDownload(entry.ID); err != nil || record != nil {
-		t.Fatalf("record after purge = %+v, %v", record, err)
-	}
-	if err := mgr.PurgeAndWait(entry.ID); !errors.As(err, &cleanupErr) {
-		t.Fatalf("retry while blocked = %v", err)
+	mgr.Shutdown()
+	store.CloseDB()
+	store.Configure(filepath.Join(root, "surge.db"))
+	mgr = NewLifecycleManager(nil, nil, nil)
+	defer mgr.Shutdown()
+	if err := mgr.PurgeAndWait(entry.ID); err == nil {
+		t.Fatal("retry after restart lost the blocked purge")
 	}
 	if err := os.Remove(blocker); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.PurgeAndWait(entry.ID); err != nil {
 		t.Fatal(err)
+	}
+	if record, err := store.GetDownload(entry.ID); err != nil || record != nil {
+		t.Fatalf("record after purge = %+v, %v", record, err)
 	}
 	for _, path := range []string{detail, entry.DestPath} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
