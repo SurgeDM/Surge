@@ -232,9 +232,6 @@ func LoadKeyMap() (*KeyMap, error) {
 	if err != nil {
 		utils.Debug("Failed to read keymap file: %v", err)
 		if os.IsNotExist(err) {
-			utils.Debug("Warning: Created New %s file \u2014 using defaults", path)
-			defaults.StartupWarnings = append(defaults.StartupWarnings, "Config: created new keymap file "+path)
-			_ = SaveKeyMap(defaults)
 			return defaults, nil
 		}
 		return nil, err
@@ -244,9 +241,8 @@ func LoadKeyMap() (*KeyMap, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		utils.Debug("Warning: corrupt keymap file %s: %v \u2014 using defaults", path, err)
 		defaults.StartupWarnings = append(defaults.StartupWarnings,
-			fmt.Sprintf("Config: keymap file is corrupt (%v) \u2014 all keybindings reset to defaults & rewrite the file", err))
-		err = SaveKeyMap(defaults)
-		return defaults, err
+			fmt.Sprintf("Config: keymap file is corrupt (%v) \u2014 using default keybindings", err))
+		return defaults, nil
 	}
 
 	// Update saved descriptions from the former default settings groups.
@@ -264,15 +260,6 @@ func LoadKeyMap() (*KeyMap, error) {
 	}
 
 	defaults.ApplyConfig(&cfg)
-	defaults.Validate()
-
-	// Self-healing: save the fully-merged and validated keymap back to disk
-	// ONLY if it differs from what was on disk to avoid constant disk thrashing.
-	mergedData, _ := json.MarshalIndent(defaults.ToConfig(), "", "  ")
-	if string(data) != string(mergedData) {
-		defaults.StartupWarnings = append(defaults.StartupWarnings, "Config: keymap file was updated to include missing keys or fix formatting")
-		_ = SaveKeyMap(defaults)
-	}
 
 	return defaults, nil
 }
@@ -329,7 +316,7 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 			if field.Type() == reflect.TypeFor[key.Binding]() {
 				fieldName := strings.ToLower(t.Field(i).Name)
 				if bCfg, ok := ciMap[fieldName]; ok {
-					if len(bCfg.Keys) > 0 {
+					if bCfg.Keys != nil {
 						helpDesc := bCfg.Help
 						if helpDesc == "" {
 							helpDesc = field.Interface().(key.Binding).Help().Desc
@@ -339,6 +326,7 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 							key.WithKeys(bCfg.Keys...),
 							key.WithHelp(helpKey, helpDesc),
 						)
+						newBinding.SetEnabled(len(bCfg.Keys) > 0)
 						field.Set(reflect.ValueOf(newBinding))
 					}
 				}
@@ -404,7 +392,7 @@ func (k *KeyMap) ToConfig() *KeyMapConfig {
 			if field.Type() == reflect.TypeFor[key.Binding]() {
 				binding := field.Interface().(key.Binding)
 				m[t.Field(i).Name] = KeyBindingConfig{
-					Keys: binding.Keys(),
+					Keys: append([]string{}, binding.Keys()...),
 					Help: binding.Help().Desc,
 				}
 			}
@@ -465,8 +453,8 @@ func (k *KeyMap) Validate() {
 					subField := subV.Field(j)
 					if subField.Type() == reflect.TypeFor[key.Binding]() {
 						b := subField.Interface().(key.Binding)
-						// If the binding is uninitialized or has no keys configured, restore the default binding
-						if len(b.Keys()) == 0 {
+						// If the binding is uninitialized, restore the default binding
+						if b.Keys() == nil {
 							subField.Set(subDV.Field(j))
 						}
 					}
