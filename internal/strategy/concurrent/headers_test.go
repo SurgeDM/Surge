@@ -44,20 +44,7 @@ func TestConcurrentDownloader_CustomHeaders(t *testing.T) {
 		}
 		mu.Unlock()
 
-		// Serve the file content with range support
-		w.Header().Set("Content-Length", "65536")
-		w.Header().Set("Accept-Ranges", "bytes")
-
-		// Handle range requests
-		rangeHeader := r.Header.Get("Range")
-		if rangeHeader != "" {
-			w.Header().Set("Content-Range", "bytes 0-65535/65536")
-			w.WriteHeader(http.StatusPartialContent)
-		}
-
-		// Write file content (zeros)
-		data := make([]byte, fileSize)
-		_, _ = w.Write(data)
+		serveRequestedRange(w, r, fileSize)
 	}))
 	defer server.Close()
 
@@ -129,13 +116,7 @@ func TestConcurrentDownloader_DefaultUserAgent(t *testing.T) {
 		}
 		mu.Unlock()
 
-		w.Header().Set("Content-Length", "32768")
-		w.Header().Set("Accept-Ranges", "bytes")
-		if r.Header.Get("Range") != "" {
-			w.WriteHeader(http.StatusPartialContent)
-		}
-		data := make([]byte, fileSize)
-		_, _ = w.Write(data)
+		serveRequestedRange(w, r, fileSize)
 	}))
 	defer server.Close()
 
@@ -193,13 +174,7 @@ func TestConcurrentDownloader_RangeHeaderNotOverridden(t *testing.T) {
 		}
 		mu.Unlock()
 
-		w.Header().Set("Content-Length", "32768")
-		w.Header().Set("Accept-Ranges", "bytes")
-		if r.Header.Get("Range") != "" {
-			w.WriteHeader(http.StatusPartialContent)
-		}
-		data := make([]byte, fileSize)
-		_, _ = w.Write(data)
+		serveRequestedRange(w, r, fileSize)
 	}))
 	defer server.Close()
 
@@ -266,13 +241,7 @@ func TestConcurrentDownloader_HeadersForwardedOnRedirect(t *testing.T) {
 		receivedAuth = r.Header.Get("Authorization")
 		mu.Unlock()
 
-		w.Header().Set("Content-Length", "32768")
-		w.Header().Set("Accept-Ranges", "bytes")
-		if r.Header.Get("Range") != "" {
-			w.WriteHeader(http.StatusPartialContent)
-		}
-		data := make([]byte, fileSize)
-		_, _ = w.Write(data)
+		serveRequestedRange(w, r, fileSize)
 	}))
 	defer server.Close()
 

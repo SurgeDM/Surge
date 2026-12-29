@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,7 +42,7 @@ type ConcurrentDownloader struct {
 	workerHosts       []string
 	soft403Mu         sync.Mutex
 	forbiddenByMirror map[string]int
-	nonRangeMirrors   map[string]bool
+	rangeErrors       map[string]error
 	soft403Progress   int64
 	soft403Since      time.Time
 	concurrencyGate   *adaptiveConcurrencyGate
@@ -257,7 +256,7 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 
 	d.soft403Mu.Lock()
 	d.forbiddenByMirror = make(map[string]int)
-	d.nonRangeMirrors = make(map[string]bool)
+	d.rangeErrors = make(map[string]error)
 	d.soft403Progress = 0
 	d.soft403Since = time.Time{}
 	d.soft403Mu.Unlock()
@@ -935,23 +934,9 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 		return 0, fmt.Errorf("concurrent bootstrap requires 206 response, got %d", resp.StatusCode)
 	}
 
-	contentRange := resp.Header.Get("Content-Range")
-	if contentRange == "" {
-		return 0, fmt.Errorf("concurrent bootstrap missing Content-Range header")
-	}
-	idx := strings.LastIndex(contentRange, "/")
-	if idx == -1 || idx+1 >= len(contentRange) {
-		return 0, fmt.Errorf("concurrent bootstrap invalid Content-Range header: %q", contentRange)
-	}
-
-	sizeStr := contentRange[idx+1:]
-	if sizeStr == "*" {
-		return 0, fmt.Errorf("concurrent bootstrap returned unknown size")
-	}
-
-	fileSize, err := strconv.ParseInt(sizeStr, 10, 64)
-	if err != nil || fileSize <= 0 {
-		return 0, fmt.Errorf("concurrent bootstrap invalid file size %q", sizeStr)
+	fileSize, err := transport.ValidateContentRange(resp, 0, 0, 0)
+	if err != nil {
+		return 0, fmt.Errorf("concurrent bootstrap: %w", err)
 	}
 
 	if d.State != nil {

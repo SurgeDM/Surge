@@ -116,7 +116,7 @@ func TestWorkerNoEligibleMirrorsCleansUpActiveTask(t *testing.T) {
 				}
 				d := NewConcurrentDownloader("unsupported", nil, state, nil)
 				mirror := "https://example.invalid/file"
-				d.nonRangeMirrors = map[string]bool{mirror: true}
+				d.rangeErrors = map[string]error{mirror: types.ErrRangeUnsupported}
 				if withGate {
 					d.concurrencyGate = newAdaptiveConcurrencyGate(1, time.Second)
 				}

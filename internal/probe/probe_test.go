@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,7 @@ func TestProbeServer_UsesConfiguredProxy(t *testing.T) {
 		proxyHits.Add(1)
 		w.Header().Set("Content-Range", "bytes 0-0/1")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer proxy.Close()
 
@@ -57,12 +59,14 @@ func TestProbeMirrors_PreservesCallerOrderAfterDedupe(t *testing.T) {
 		time.Sleep(75 * time.Millisecond)
 		w.Header().Set("Content-Range", "bytes 0-0/10")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer slow.Close()
 
 	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Range", "bytes 0-0/10")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer fast.Close()
 
@@ -331,23 +335,15 @@ func TestProbeServer_ZeroFileSize(t *testing.T) {
 
 func TestProbeServer_ContentRangeFormats(t *testing.T) {
 	tests := []struct {
-		name          string
-		contentRange  string
-		expectedSize  int64
-		supportsRange bool
+		name         string
+		contentRange string
+		expectedSize int64
 	}{
-		{
-			name:          "Standard format",
-			contentRange:  "bytes 0-0/1048576",
-			expectedSize:  1048576,
-			supportsRange: true,
-		},
-		{
-			name:          "Unknown size",
-			contentRange:  "bytes 0-0/*",
-			expectedSize:  0,
-			supportsRange: true,
-		},
+		{"standard", "bytes 0-0/1048576", 1048576},
+		{"unknown size", "bytes 0-0/*", 0},
+		{"wrong offset", "bytes 1-1/1024", 0},
+		{"wrong end", "bytes 0-1/1024", 0},
+		{"missing", "", 0},
 	}
 
 	for _, tt := range tests {
@@ -364,12 +360,17 @@ func TestProbeServer_ContentRangeFormats(t *testing.T) {
 			defer cancel()
 
 			result, err := probe.ProbeServer(ctx, server.URL, "", nil)
+			if tt.expectedSize == 0 {
+				if !errors.Is(err, types.ErrInvalidRange) {
+					t.Fatalf("expected invalid range error, got %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("probeServer failed: %v", err)
 			}
-
-			if result.SupportsRange != tt.supportsRange {
-				t.Errorf("SupportsRange = %v, want %v", result.SupportsRange, tt.supportsRange)
+			if !result.SupportsRange {
+				t.Fatal("valid 206 did not enable ranges")
 			}
 			if result.FileSize != tt.expectedSize {
 				t.Errorf("FileSize = %d, want %d", result.FileSize, tt.expectedSize)

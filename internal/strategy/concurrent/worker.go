@@ -93,19 +93,23 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				break
 			}
 
+			// Only fall back to a full GET if every source ignored Range.
+			exhaustedErr := types.ErrRangeUnsupported
 			eligibleHosts := make([]string, 0, len(mirrors))
 			eligibleIndexes := make([]int, 0, len(mirrors))
 			d.soft403Mu.Lock()
 			for i := range mirrors {
 				idx := (currentMirrorIdx + i) % len(mirrors)
-				if !d.nonRangeMirrors[mirrors[idx]] {
+				if rejected := d.rangeErrors[mirrors[idx]]; rejected == nil {
 					eligibleHosts = append(eligibleHosts, mirrorHosts[idx])
 					eligibleIndexes = append(eligibleIndexes, idx)
+				} else if errors.Is(rejected, types.ErrInvalidRange) {
+					exhaustedErr = rejected
 				}
 			}
 			d.soft403Mu.Unlock()
 			if len(eligibleHosts) == 0 {
-				lastErr = types.ErrRangeUnsupported
+				lastErr = exhaustedErr
 				break
 			}
 			idx, wait := d.hostLimiter.PickMirror(eligibleHosts, 0, time.Now())
@@ -203,7 +207,7 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				d.forbiddenByMirror[currentURL]++
 				allForbidden := true
 				for _, mirror := range mirrors {
-					if !d.nonRangeMirrors[mirror] && d.forbiddenByMirror[mirror] < 3 {
+					if d.rangeErrors[mirror] == nil && d.forbiddenByMirror[mirror] < 3 {
 						allForbidden = false
 					}
 				}
@@ -275,22 +279,12 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				break
 			}
 
-			if errors.Is(lastErr, types.ErrRangeUnsupported) {
+			if errors.Is(lastErr, types.ErrRangeUnsupported) || errors.Is(lastErr, types.ErrInvalidRange) {
 				d.soft403Mu.Lock()
-				d.nonRangeMirrors[currentURL] = true
-				allUnsupported := true
-				for _, mirror := range mirrors {
-					if !d.nonRangeMirrors[mirror] {
-						allUnsupported = false
-					}
-				}
+				d.rangeErrors[currentURL] = lastErr
 				d.soft403Mu.Unlock()
-				if allUnsupported {
-					break
-				}
-				currentMirrorIdx = (currentMirrorIdx + 1) % len(mirrors)
-				lastErr = nil
-				break
+				d.ReportMirrorError(currentURL)
+				continue
 			}
 
 			// Permanent HTTP (404/401/410/416): stop without burning
@@ -391,7 +385,8 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 		req.Header.Set("User-Agent", d.Runtime.GetUserAgent())
 	}
 	// Range header is always set for partial downloads (overrides any browser Range header)
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", task.Offset, task.Offset+task.Length-1))
+	requestEnd := task.Offset + task.Length - 1
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", task.Offset, requestEnd))
 	req.Header.Set("Accept-Encoding", "identity")
 
 	resp, err := client.Do(req)
@@ -410,17 +405,21 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 		return &rateLimitError{retryAfter: ra, explicit: ok}
 	}
 
-	// Validate status code
-	if resp.StatusCode == http.StatusOK {
-		// Valid only if we requested the full file
-		// If we wanted a partial range but got the whole file (200), that's an error because we can't handle the full stream at a non-zero offset
+	switch resp.StatusCode {
+	case http.StatusOK:
+		// A full response is safe only for a whole-file request.
 		if task.Offset != 0 || task.Length != totalSize {
 			return types.ErrRangeUnsupported
 		}
-	} else if resp.StatusCode != http.StatusPartialContent {
-		if resp.StatusCode == http.StatusForbidden {
-			return errSoftForbidden
+	case http.StatusPartialContent:
+		// Work stealing can shorten StopAt after dispatch. Validate against
+		// the range sent on the wire before writing any bytes.
+		if _, err := transport.ValidateContentRange(resp, task.Offset, requestEnd, totalSize); err != nil {
+			return err
 		}
+	case http.StatusForbidden:
+		return errSoftForbidden
+	default:
 		if types.IsPermanentHTTPStatus(resp.StatusCode) {
 			return fmt.Errorf("unexpected status: %d: %w", resp.StatusCode, types.ErrPermanentHTTP)
 		}

@@ -102,6 +102,9 @@ func TestShouldFallbackToSingleRequiresRangeUnsupportedSentinel(t *testing.T) {
 	if shouldFallbackToSingle(errors.New("server ignored range request"), 1) {
 		t.Fatal("unwrapped ignored-range text must not trigger fallback")
 	}
+	if shouldFallbackToSingle(types.ErrInvalidRange, 0) || shouldRetryFailedDownload(false, types.ErrInvalidRange, 0) {
+		t.Fatal("malformed partial responses must stop after mirror exhaustion")
+	}
 	if !shouldFallbackToSingle(fmt.Errorf("download failed: %w", types.ErrRangeUnsupported), 1) {
 		t.Fatal("wrapped ErrRangeUnsupported must trigger fallback")
 	}
