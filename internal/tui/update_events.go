@@ -239,7 +239,6 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 		return m.handleBatchDownloadRequestMsg(msg, true)
 
 	case types.EventStarted:
-		found := false
 		if d := m.FindDownloadByID(msg.DownloadID); d != nil {
 			d.done = false
 			d.err = nil
@@ -262,8 +261,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			if currentState := stateProgress(msg.State); currentState != nil {
 				d.state = currentState
 				d.liveProgress = true
-			}
-			if d.state != nil {
+			} else if d.state != nil && !d.liveProgress {
 				d.state.SetTotalSize(msg.Total)
 			}
 			d.started = true
@@ -273,24 +271,20 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			return m, tea.Batch(progressCmd, m.spinner.Tick)
 		}
 
-		if !found {
-			newDownload := NewDownloadModel(msg.DownloadID, msg.URL, msg.Filename, msg.Total)
-			newDownload.Destination = msg.DestPath
-			newDownload.RateLimit = msg.RateLimit
-			newDownload.RateLimitSet = msg.RateLimitSet
-			if msg.State != nil {
-				if currentState := stateProgress(msg.State); currentState != nil {
-					newDownload.state = currentState
-					newDownload.liveProgress = true
-				}
-			}
-			newDownload.started = true
-			m.downloads = append(m.downloads, newDownload)
-			m.SelectedDownloadID = msg.DownloadID
-			m.UpdateListItems()
-			m.addStyledLogEntry(logStarted, "\u2193 Started: "+msg.Filename)
-			return m, m.spinner.Tick
+		newDownload := NewDownloadModel(msg.DownloadID, msg.URL, msg.Filename, msg.Total)
+		newDownload.Destination = msg.DestPath
+		newDownload.RateLimit = msg.RateLimit
+		newDownload.RateLimitSet = msg.RateLimitSet
+		if currentState := stateProgress(msg.State); currentState != nil {
+			newDownload.state = currentState
+			newDownload.liveProgress = true
 		}
+		newDownload.started = true
+		m.downloads = append(m.downloads, newDownload)
+		m.SelectedDownloadID = msg.DownloadID
+		m.UpdateListItems()
+		m.addStyledLogEntry(logStarted, "\u2193 Started: "+msg.Filename)
+		return m, m.spinner.Tick
 
 	case types.EventProgress:
 		if d := m.FindDownloadByID(msg.DownloadID); d != nil && d.started && !d.done && !d.paused {
