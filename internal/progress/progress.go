@@ -201,10 +201,6 @@ func (ps *DownloadProgress) SetSavedElapsed(d time.Duration) {
 	ps.Session.SetSavedElapsed(d)
 }
 
-func (ps *DownloadProgress) GetSavedElapsed() time.Duration {
-	return ps.Session.GetSavedElapsed()
-}
-
 func (ps *DownloadProgress) FinalizeSession(downloaded int64) (time.Duration, time.Duration) {
 	if downloaded < 0 {
 		downloaded = ps.Bytes.VerifiedProgress.Load()

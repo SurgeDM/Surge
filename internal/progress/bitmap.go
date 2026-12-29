@@ -4,15 +4,14 @@ import (
 	"slices"
 	"sort"
 	"sync"
-	"sync/atomic"
 
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
 type BitmapTracker struct {
 	mu              sync.RWMutex
-	chunkStatus     []atomic.Int32
-	chunkProgress   []atomic.Int64
+	chunkStatus     []types.ChunkStatus
+	chunkProgress   []int64
 	actualChunkSize int64
 	totalSize       int64
 	completedRanges []types.Task // nil when only a legacy bitmap is available
@@ -23,10 +22,8 @@ func (b *BitmapTracker) Reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.completedRanges = []types.Task{}
-	if len(b.chunkStatus) > 0 {
-		b.chunkStatus = make([]atomic.Int32, len(b.chunkStatus))
-		b.chunkProgress = make([]atomic.Int64, len(b.chunkStatus))
-	}
+	clear(b.chunkStatus)
+	b.chunkProgress = make([]int64, len(b.chunkStatus))
 }
 
 // InitBitmap preserves existing progress only for an identical layout.
@@ -39,7 +36,7 @@ func (b *BitmapTracker) InitBitmap(totalSize, chunkSize int64) {
 	}
 	if b.initLayout(totalSize, chunkSize) {
 		b.completedRanges = []types.Task{}
-		b.chunkProgress = make([]atomic.Int64, len(b.chunkStatus))
+		b.chunkProgress = make([]int64, len(b.chunkStatus))
 	}
 }
 
@@ -54,7 +51,7 @@ func (b *BitmapTracker) initLayout(totalSize, chunkSize int64) bool {
 	}
 	b.totalSize = totalSize
 	b.actualChunkSize = chunkSize
-	b.chunkStatus = make([]atomic.Int32, width)
+	b.chunkStatus = make([]types.ChunkStatus, width)
 	return true
 }
 
@@ -69,10 +66,10 @@ func (b *BitmapTracker) RestoreBitmap(totalSize int64, bitmap []byte, chunkSize 
 	b.completedRanges = nil
 	for i := range min(len(b.chunkStatus), len(bitmap)*4) {
 		status := (bitmap[i/4] >> ((i % 4) * 2)) & 3
-		b.chunkStatus[i].Store(int32(status))
+		b.chunkStatus[i] = types.ChunkStatus(status)
 	}
 	if len(b.chunkProgress) != len(b.chunkStatus) {
-		b.chunkProgress = make([]atomic.Int64, len(b.chunkStatus))
+		b.chunkProgress = make([]int64, len(b.chunkStatus))
 	}
 }
 
@@ -84,13 +81,8 @@ func (b *BitmapTracker) SetChunkProgress(progress []int64) {
 	if len(progress) == 0 {
 		return
 	}
-	if len(b.chunkProgress) != len(progress) {
-		b.chunkProgress = make([]atomic.Int64, len(progress))
-	}
 	b.completedRanges = nil
-	for i, v := range progress {
-		b.chunkProgress[i].Store(v)
-	}
+	b.chunkProgress = slices.Clone(progress)
 }
 
 // SetChunkState sets the state for a specific chunk index.
@@ -98,29 +90,20 @@ func (b *BitmapTracker) SetChunkState(index int, status types.ChunkStatus) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.completedRanges = nil
-	b.setChunkState(index, status)
-}
-
-// setChunkState sets the state (internal, lock-free on the atomic).
-func (b *BitmapTracker) setChunkState(index int, status types.ChunkStatus) {
 	if index < 0 || index >= len(b.chunkStatus) {
 		return
 	}
-	b.chunkStatus[index].Store(int32(status))
+	b.chunkStatus[index] = status
 }
 
 // GetChunkState gets the state for a specific chunk index.
 func (b *BitmapTracker) GetChunkState(index int) types.ChunkStatus {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.getChunkState(index)
-}
-
-func (b *BitmapTracker) getChunkState(index int) types.ChunkStatus {
 	if index < 0 || index >= len(b.chunkStatus) {
 		return types.ChunkPending
 	}
-	return types.ChunkStatus(b.chunkStatus[index].Load())
+	return b.chunkStatus[index]
 }
 
 // UpdateChunkStatus updates the bitmap based on byte range and returns the incremented progress.
@@ -171,38 +154,17 @@ func (b *BitmapTracker) UpdateChunkStatus(offset, length int64, status types.Chu
 			overlap = 0
 		}
 
-		switch status {
-		case types.ChunkCompleted:
-			// Lock-free CAS loop to avoid overcounting under concurrent updates
-			for {
-				currentProg := b.chunkProgress[i].Load()
-				remainingSpace := (chunkEnd - chunkStart) - currentProg
-
-				inc := overlap
-				if inc > remainingSpace {
-					inc = remainingSpace
-				}
-
-				if inc <= 0 {
-					// We might have already reached the end or overlap is zero.
-					if currentProg >= (chunkEnd - chunkStart) {
-						b.chunkStatus[i].Store(int32(types.ChunkCompleted))
-					}
-					break
-				}
-
-				if b.chunkProgress[i].CompareAndSwap(currentProg, currentProg+inc) {
-					totalIncrement += inc
-					if currentProg+inc >= (chunkEnd - chunkStart) {
-						b.chunkStatus[i].Store(int32(types.ChunkCompleted))
-					} else {
-						b.chunkStatus[i].CompareAndSwap(int32(types.ChunkPending), int32(types.ChunkDownloading))
-					}
-					break
-				}
+		if status == types.ChunkCompleted {
+			size := chunkEnd - chunkStart
+			inc := min(overlap, max(0, size-b.chunkProgress[i]))
+			b.chunkProgress[i] += inc
+			totalIncrement += inc
+			if b.chunkProgress[i] >= size {
+				b.chunkStatus[i] = types.ChunkCompleted
 			}
-		case types.ChunkDownloading:
-			b.chunkStatus[i].CompareAndSwap(int32(types.ChunkPending), int32(types.ChunkDownloading))
+		}
+		if b.chunkStatus[i] == types.ChunkPending && (status == types.ChunkDownloading || status == types.ChunkCompleted && overlap > 0) {
+			b.chunkStatus[i] = types.ChunkDownloading
 		}
 	}
 
@@ -219,7 +181,7 @@ func (b *BitmapTracker) RecalculateProgress(remainingTasks []types.Task) (totalV
 		return 0
 	}
 
-	b.chunkProgress = make([]atomic.Int64, len(b.chunkStatus))
+	b.chunkProgress = make([]int64, len(b.chunkStatus))
 	var total int64
 	for i := 0; i < len(b.chunkStatus); i++ {
 		chunkStart := int64(i) * b.actualChunkSize
@@ -228,7 +190,7 @@ func (b *BitmapTracker) RecalculateProgress(remainingTasks []types.Task) (totalV
 			chunkEnd = totalSize
 		}
 		prog := chunkEnd - chunkStart
-		b.chunkProgress[i].Store(prog)
+		b.chunkProgress[i] = prog
 		total += prog
 	}
 
@@ -265,12 +227,13 @@ func (b *BitmapTracker) RecalculateProgress(remainingTasks []types.Task) (totalV
 
 			overlap := taskEnd - taskStart
 			if overlap > 0 {
-				newProg := b.chunkProgress[i].Add(-overlap)
+				b.chunkProgress[i] -= overlap
+				newProg := b.chunkProgress[i]
 				total -= overlap
 
 				if newProg < 0 {
 					total += -newProg
-					b.chunkProgress[i].Store(0)
+					b.chunkProgress[i] = 0
 				}
 			}
 		}
@@ -297,7 +260,7 @@ func (b *BitmapTracker) RecalculateProgress(remainingTasks []types.Task) (totalV
 	// Restore-time ChunkCompleted bits mean the bytes are already on disk.
 	// Remaining coverage must not un-complete them before the status rewrite.
 	for i := 0; i < len(b.chunkStatus); i++ {
-		if types.ChunkStatus(b.chunkStatus[i].Load()) != types.ChunkCompleted {
+		if b.chunkStatus[i] != types.ChunkCompleted {
 			continue
 		}
 		chunkStart := int64(i) * b.actualChunkSize
@@ -307,10 +270,10 @@ func (b *BitmapTracker) RecalculateProgress(remainingTasks []types.Task) (totalV
 		}
 		b.addCompletedRange(chunkStart, chunkEnd)
 		chunkSize := chunkEnd - chunkStart
-		current := b.chunkProgress[i].Load()
+		current := b.chunkProgress[i]
 		if current < chunkSize {
 			total += chunkSize - current
-			b.chunkProgress[i].Store(chunkSize)
+			b.chunkProgress[i] = chunkSize
 		}
 	}
 
@@ -322,15 +285,15 @@ func (b *BitmapTracker) RecalculateProgress(remainingTasks []types.Task) (totalV
 		}
 		chunkSize := chunkEnd - chunkStart
 
-		prog := b.chunkProgress[i].Load()
+		prog := b.chunkProgress[i]
 		if prog >= chunkSize {
-			b.chunkProgress[i].Store(chunkSize)
-			b.chunkStatus[i].Store(int32(types.ChunkCompleted))
+			b.chunkProgress[i] = chunkSize
+			b.chunkStatus[i] = types.ChunkCompleted
 		} else if prog > 0 {
-			b.chunkStatus[i].Store(int32(types.ChunkDownloading))
+			b.chunkStatus[i] = types.ChunkDownloading
 		} else {
-			b.chunkProgress[i].Store(0)
-			b.chunkStatus[i].Store(int32(types.ChunkPending))
+			b.chunkProgress[i] = 0
+			b.chunkStatus[i] = types.ChunkPending
 		}
 	}
 	return total
@@ -347,20 +310,13 @@ func (b *BitmapTracker) GetBitmapSnapshot(includeProgress bool) ([]byte, int, in
 
 	result := make([]byte, (len(b.chunkStatus)+3)/4)
 
-	for i := 0; i < len(b.chunkStatus); i++ {
-		status := b.chunkStatus[i].Load()
-		byteIndex := i / 4
-		bitOffset := (i % 4) * 2
-		val := byte(status) << bitOffset
-		result[byteIndex] |= val
+	for i, status := range b.chunkStatus {
+		result[i/4] |= byte(status) << ((i % 4) * 2)
 	}
 
 	var progressResult []int64
 	if includeProgress {
-		progressResult = make([]int64, len(b.chunkProgress))
-		for i := 0; i < len(b.chunkProgress); i++ {
-			progressResult[i] = b.chunkProgress[i].Load()
-		}
+		progressResult = slices.Clone(b.chunkProgress)
 	}
 
 	return result, len(b.chunkStatus), b.totalSize, b.actualChunkSize, progressResult

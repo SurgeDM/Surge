@@ -178,131 +178,6 @@ func TestBitmapTracker_RecalculateProgress_RestoredCompletedStaysFull(t *testing
 	}
 }
 
-// =============================================================================
-// Benchmarks
-// =============================================================================
-
-// Old implementation simulation for benchmarking
-type OldBitmapTracker struct {
-	mu              sync.Mutex
-	bitmap          []byte
-	chunkProgress   []int64
-	actualChunkSize int64
-	width           int
-}
-
-func (b *OldBitmapTracker) InitBitmap(totalSize int64, chunkSize int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	numChunks := int((totalSize + chunkSize - 1) / chunkSize)
-	bytesNeeded := (numChunks + 3) / 4
-	b.actualChunkSize = chunkSize
-	b.width = numChunks
-	b.bitmap = make([]byte, bytesNeeded)
-	b.chunkProgress = make([]int64, numChunks)
-}
-
-func (b *OldBitmapTracker) UpdateChunkStatus(totalSize, offset, length int64, status types.ChunkStatus) int64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	startIdx := int(offset / b.actualChunkSize)
-	endIdx := int((offset + length - 1) / b.actualChunkSize)
-	if startIdx < 0 {
-		startIdx = 0
-	}
-	if endIdx >= b.width {
-		endIdx = b.width - 1
-	}
-
-	var totalIncrement int64
-	for i := startIdx; i <= endIdx; i++ {
-		chunkStart := int64(i) * b.actualChunkSize
-		chunkEnd := chunkStart + b.actualChunkSize
-		if chunkEnd > totalSize {
-			chunkEnd = totalSize
-		}
-
-		updateStart := offset
-		if updateStart < chunkStart {
-			updateStart = chunkStart
-		}
-		updateEnd := offset + length
-		if updateEnd > chunkEnd {
-			updateEnd = chunkEnd
-		}
-
-		overlap := updateEnd - updateStart
-		if overlap < 0 {
-			overlap = 0
-		}
-
-		if status == types.ChunkCompleted {
-			inc := overlap
-			remainingSpace := (chunkEnd - chunkStart) - b.chunkProgress[i]
-			if inc > remainingSpace {
-				inc = remainingSpace
-			}
-
-			if inc > 0 {
-				b.chunkProgress[i] += inc
-				totalIncrement += inc
-			}
-		}
-	}
-	return totalIncrement
-}
-
-func BenchmarkBitmap_OldMutexImplementation(b *testing.B) {
-	totalSize := int64(100 * 1024 * 1024)
-	chunkSize := int64(1024 * 1024)
-	bt := &OldBitmapTracker{}
-	bt.InitBitmap(totalSize, chunkSize)
-
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		var i int64
-		for pb.Next() {
-			offset := (i * 1024) % totalSize
-			bt.UpdateChunkStatus(totalSize, offset, 1024, types.ChunkCompleted)
-			i++
-		}
-	})
-}
-
-func BenchmarkBitmap_NewAtomicImplementation(b *testing.B) {
-	totalSize := int64(100 * 1024 * 1024)
-	chunkSize := int64(1024 * 1024)
-	bt := &BitmapTracker{}
-	bt.InitBitmap(totalSize, chunkSize)
-
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		var i int64
-		for pb.Next() {
-			offset := (i * 1024) % totalSize
-			bt.UpdateChunkStatus(offset, 1024, types.ChunkCompleted)
-			i++
-		}
-	})
-}
-
-// To stress the snapshot rebuilding
-func BenchmarkBitmap_NewAtomic_GetSnapshot(b *testing.B) {
-	totalSize := int64(100 * 1024 * 1024)
-	chunkSize := int64(1024 * 1024)
-	bt := &BitmapTracker{}
-	bt.InitBitmap(totalSize, chunkSize)
-
-	// Simulate some downloaded state
-	bt.UpdateChunkStatus(0, totalSize/2, types.ChunkCompleted)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		bt.GetBitmapSnapshot(true)
-	}
-}
-
 func TestCompletedRangesPreserveFilePositions(t *testing.T) {
 	var b BitmapTracker
 	b.InitBitmap(1000, 1000)
@@ -335,5 +210,37 @@ func TestCompletedRangesReconstructedAfterResume(t *testing.T) {
 	want = []types.Task{{Offset: 100, Length: 700}}
 	if got := b.GetCompletedRanges(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("merged ranges = %v, want %v", got, want)
+	}
+}
+
+func BenchmarkBitmap_UpdateChunkStatus(b *testing.B) {
+	totalSize := int64(100 * 1024 * 1024)
+	chunkSize := int64(1024 * 1024)
+	bt := &BitmapTracker{}
+	bt.InitBitmap(totalSize, chunkSize)
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var i int64
+		for pb.Next() {
+			offset := (i * 1024) % totalSize
+			bt.UpdateChunkStatus(offset, 1024, types.ChunkCompleted)
+			i++
+		}
+	})
+}
+
+func BenchmarkBitmap_GetSnapshot(b *testing.B) {
+	totalSize := int64(100 * 1024 * 1024)
+	chunkSize := int64(1024 * 1024)
+	bt := &BitmapTracker{}
+	bt.InitBitmap(totalSize, chunkSize)
+
+	// Simulate some downloaded state
+	bt.UpdateChunkStatus(0, totalSize/2, types.ChunkCompleted)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		bt.GetBitmapSnapshot(true)
 	}
 }
