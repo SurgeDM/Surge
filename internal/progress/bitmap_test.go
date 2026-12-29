@@ -17,7 +17,7 @@ func TestBitmapTracker_InitAndSnapshot(t *testing.T) {
 
 	bt.InitBitmap(totalSize, chunkSize)
 
-	bitmap, width, ts, acs, prog := bt.GetBitmapSnapshot(totalSize, true)
+	bitmap, width, ts, acs, prog := bt.GetBitmapSnapshot(true)
 
 	if width != 4 {
 		t.Errorf("expected width 4, got %d", width)
@@ -43,7 +43,7 @@ func TestBitmapTracker_UpdateChunkStatus(t *testing.T) {
 	bt.InitBitmap(totalSize, chunkSize) // 4 chunks
 
 	// Update first half of chunk 0
-	inc := bt.UpdateChunkStatus(totalSize, 0, 125, types.ChunkCompleted)
+	inc := bt.UpdateChunkStatus(0, 125, types.ChunkCompleted)
 	if inc != 125 {
 		t.Errorf("expected increment 125, got %d", inc)
 	}
@@ -54,7 +54,7 @@ func TestBitmapTracker_UpdateChunkStatus(t *testing.T) {
 	}
 
 	// Update second half of chunk 0
-	inc = bt.UpdateChunkStatus(totalSize, 125, 125, types.ChunkCompleted)
+	inc = bt.UpdateChunkStatus(125, 125, types.ChunkCompleted)
 	if inc != 125 {
 		t.Errorf("expected increment 125, got %d", inc)
 	}
@@ -65,7 +65,7 @@ func TestBitmapTracker_UpdateChunkStatus(t *testing.T) {
 	}
 
 	// Try to update chunk 0 again, should return 0 increment
-	inc = bt.UpdateChunkStatus(totalSize, 0, 250, types.ChunkCompleted)
+	inc = bt.UpdateChunkStatus(0, 250, types.ChunkCompleted)
 	if inc != 0 {
 		t.Errorf("expected increment 0, got %d", inc)
 	}
@@ -87,14 +87,14 @@ func TestBitmapTracker_ConcurrentUpdates(t *testing.T) {
 			for j := 0; j < 1000; j++ {
 				offset := rng.Int63n(totalSize)
 				length := int64(1024) // 1 KB writes
-				bt.UpdateChunkStatus(totalSize, offset, length, types.ChunkCompleted)
+				bt.UpdateChunkStatus(offset, length, types.ChunkCompleted)
 			}
 		}(i)
 	}
 	wg.Wait()
 
 	// Ensure we didn't panic and that the max bytes per chunk are strictly enforced
-	_, _, _, _, prog := bt.GetBitmapSnapshot(totalSize, true)
+	_, _, _, _, prog := bt.GetBitmapSnapshot(true)
 	for i, p := range prog {
 		if p > chunkSize {
 			t.Errorf("chunk %d has progress %d exceeding chunk size %d", i, p, chunkSize)
@@ -114,7 +114,7 @@ func TestBitmapTracker_RecalculateProgress(t *testing.T) {
 		{Offset: 250, Length: 125}, // Chunk 1 half missing
 	}
 
-	totalVerified := bt.RecalculateProgress(totalSize, tasks)
+	totalVerified := bt.RecalculateProgress(tasks)
 	// total = 1000, missing = 375, verified should be 625
 	if totalVerified != 625 {
 		t.Errorf("expected totalVerified 625, got %d", totalVerified)
@@ -147,7 +147,7 @@ func TestBitmapTracker_RecalculateProgress_RestoredCompletedStaysFull(t *testing
 		{Offset: 500, Length: 125}, // chunk 2 half remaining
 	}
 
-	totalVerified := bt.RecalculateProgress(totalSize, tasks)
+	totalVerified := bt.RecalculateProgress(tasks)
 	// full-minus-remaining would be 1000-375=625; restoring chunk 1 adds 250 → 875.
 	if totalVerified != 875 {
 		t.Errorf("expected totalVerified 875, got %d", totalVerified)
@@ -166,7 +166,7 @@ func TestBitmapTracker_RecalculateProgress_RestoredCompletedStaysFull(t *testing
 		t.Errorf("chunk 3 should stay completed")
 	}
 
-	_, _, _, _, prog := bt.GetBitmapSnapshot(totalSize, true)
+	_, _, _, _, prog := bt.GetBitmapSnapshot(true)
 	if len(prog) != 4 {
 		t.Fatalf("expected 4 chunk progress entries, got %d", len(prog))
 	}
@@ -281,7 +281,7 @@ func BenchmarkBitmap_NewAtomicImplementation(b *testing.B) {
 		var i int64
 		for pb.Next() {
 			offset := (i * 1024) % totalSize
-			bt.UpdateChunkStatus(totalSize, offset, 1024, types.ChunkCompleted)
+			bt.UpdateChunkStatus(offset, 1024, types.ChunkCompleted)
 			i++
 		}
 	})
@@ -295,20 +295,20 @@ func BenchmarkBitmap_NewAtomic_GetSnapshot(b *testing.B) {
 	bt.InitBitmap(totalSize, chunkSize)
 
 	// Simulate some downloaded state
-	bt.UpdateChunkStatus(totalSize, 0, totalSize/2, types.ChunkCompleted)
+	bt.UpdateChunkStatus(0, totalSize/2, types.ChunkCompleted)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		bt.GetBitmapSnapshot(totalSize, true)
+		bt.GetBitmapSnapshot(true)
 	}
 }
 
 func TestCompletedRangesPreserveFilePositions(t *testing.T) {
 	var b BitmapTracker
 	b.InitBitmap(1000, 1000)
-	b.UpdateChunkStatus(1000, 100, 100, types.ChunkCompleted)
-	b.UpdateChunkStatus(1000, 700, 100, types.ChunkCompleted)
-	b.UpdateChunkStatus(1000, 150, 100, types.ChunkCompleted)
+	b.UpdateChunkStatus(100, 100, types.ChunkCompleted)
+	b.UpdateChunkStatus(700, 100, types.ChunkCompleted)
+	b.UpdateChunkStatus(150, 100, types.ChunkCompleted)
 	want := []types.Task{{Offset: 100, Length: 150}, {Offset: 700, Length: 100}}
 	got := b.GetCompletedRanges()
 	if !reflect.DeepEqual(got, want) {
@@ -324,14 +324,14 @@ func TestCompletedRangesReconstructedAfterResume(t *testing.T) {
 	var b BitmapTracker
 	b.InitBitmap(1000, 250)
 	remaining := []types.Task{{Offset: 800, Length: 200}, {Offset: 250, Length: 450}, {Offset: 0, Length: 100}}
-	if got := b.RecalculateProgress(1000, remaining); got != 250 {
+	if got := b.RecalculateProgress(remaining); got != 250 {
 		t.Fatalf("verified = %d, want 250", got)
 	}
 	want := []types.Task{{Offset: 100, Length: 150}, {Offset: 700, Length: 100}}
 	if got := b.GetCompletedRanges(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("completed ranges = %v, want %v", got, want)
 	}
-	b.UpdateChunkStatus(1000, 250, 450, types.ChunkCompleted)
+	b.UpdateChunkStatus(250, 450, types.ChunkCompleted)
 	want = []types.Task{{Offset: 100, Length: 700}}
 	if got := b.GetCompletedRanges(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("merged ranges = %v, want %v", got, want)

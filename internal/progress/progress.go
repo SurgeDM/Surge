@@ -283,14 +283,14 @@ func (ps *DownloadProgress) GetChunkState(index int) types.ChunkStatus {
 }
 
 func (ps *DownloadProgress) UpdateChunkStatus(offset, length int64, status types.ChunkStatus) {
-	increment := ps.Bitmap.UpdateChunkStatus(ps.Bytes.TotalSize.Load(), offset, length, status)
+	increment := ps.Bitmap.UpdateChunkStatus(offset, length, status)
 	if increment > 0 {
 		ps.Bytes.VerifiedProgress.Add(increment)
 	}
 }
 
 func (ps *DownloadProgress) RecalculateProgress(remainingTasks []types.Task) {
-	totalVerified := ps.Bitmap.RecalculateProgress(ps.Bytes.TotalSize.Load(), remainingTasks)
+	totalVerified := ps.Bitmap.RecalculateProgress(remainingTasks)
 	ps.Bytes.VerifiedProgress.Store(totalVerified)
 }
 
@@ -299,5 +299,5 @@ func (ps *DownloadProgress) GetBitmap() ([]byte, int, int64, int64, []int64) {
 }
 
 func (ps *DownloadProgress) GetBitmapSnapshot(includeProgress bool) ([]byte, int, int64, int64, []int64) {
-	return ps.Bitmap.GetBitmapSnapshot(ps.Bytes.TotalSize.Load(), includeProgress)
+	return ps.Bitmap.GetBitmapSnapshot(includeProgress)
 }

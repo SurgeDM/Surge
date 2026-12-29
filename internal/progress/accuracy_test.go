@@ -7,6 +7,24 @@ import (
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
+func TestBitmapLayoutSurvivesTotalChange(t *testing.T) {
+	state := progress.New("layout", 500)
+	state.InitBitmap(500, 100)
+	state.SetTotalSize(0)
+	state.UpdateChunkStatus(400, 100, types.ChunkCompleted)
+	bitmap, width, total, _, counts := state.GetBitmap()
+	if len(bitmap) != 2 || width != 5 || total != 500 || counts[4] != 100 {
+		t.Fatalf("inconsistent snapshot: %x, width %d, total %d, counts %v", bitmap, width, total, counts)
+	}
+
+	state.SetTotalSize(150)
+	state.InitBitmap(150, 100)
+	bitmap, width, total, _, counts = state.GetBitmap()
+	if len(bitmap) != 1 || width != 2 || total != 150 || len(counts) != 2 || counts[0] != 0 {
+		t.Fatalf("unexpected resized snapshot: %x, width %d, total %d, counts %v", bitmap, width, total, counts)
+	}
+}
+
 func TestChunkAccuracy(t *testing.T) {
 	state := progress.New("test", 100*1024*1024) // 100MB
 
