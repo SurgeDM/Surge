@@ -14,9 +14,26 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/SurgeDM/Surge/internal/version"
 )
+
+func TestAssetClientRespectsUpdateDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	var opts Options
+	if timeout := opts.assetClient(ctx).Timeout; timeout != 0 {
+		t.Fatalf("caller deadline capped by client timeout %v", timeout)
+	}
+	if timeout := opts.assetClient(context.Background()).Timeout; timeout != 2*time.Minute {
+		t.Fatalf("fallback timeout = %v, want 2m", timeout)
+	}
+	opts.Client = &http.Client{Timeout: time.Second}
+	if opts.assetClient(ctx) != opts.Client {
+		t.Fatal("injected download client was replaced")
+	}
+}
 
 func TestSelectReleaseAsset(t *testing.T) {
 	assets := []version.GitHubAsset{

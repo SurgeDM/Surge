@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/SurgeDM/Surge/internal/version"
 )
@@ -63,10 +64,7 @@ func Update(ctx context.Context, opts Options) (*version.UpdateInfo, error) {
 		return info, fmt.Errorf("release is missing %s", checksumsAssetName)
 	}
 
-	client := opts.Client
-	if client == nil {
-		client = &http.Client{Timeout: version.RequestTimeout}
-	}
+	client := opts.assetClient(ctx)
 
 	tmpDir, err := os.MkdirTemp("", "surge-update-*")
 	if err != nil {
@@ -182,6 +180,17 @@ func binaryName(goos string) string {
 		return "surge.exe"
 	}
 	return "surge"
+}
+
+func (opts Options) assetClient(ctx context.Context) *http.Client {
+	if opts.Client != nil {
+		return opts.Client
+	}
+	// The TUI sets a deadline for the whole update, including asset transfers.
+	if _, ok := ctx.Deadline(); ok {
+		return http.DefaultClient
+	}
+	return &http.Client{Timeout: 2 * time.Minute}
 }
 
 func download(ctx context.Context, client *http.Client, url, dest string) error {
