@@ -208,6 +208,11 @@ func TestLegacyBitmapCapsProgressWithoutInferringRanges(t *testing.T) {
 	if b.GetCompletedRanges() != nil {
 		t.Fatal("legacy counts cannot identify exact file positions")
 	}
+	event := types.DownloadEvent{Downloaded: 123}
+	b.FillChunkSnapshot(&event)
+	if event.Downloaded != 123 || event.CompletedRanges != nil {
+		t.Fatalf("legacy snapshot changed verified bytes or inferred ranges: %+v", event)
+	}
 }
 
 func TestReplayCreditsOnlyNewBytes(t *testing.T) {

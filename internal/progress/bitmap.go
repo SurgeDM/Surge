@@ -206,23 +206,40 @@ func (b *BitmapTracker) RecalculateProgress(remainingTasks []types.Task) int64 {
 func (b *BitmapTracker) GetBitmapSnapshot(includeProgress bool) ([]byte, int, int64, int64, []int64) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	return b.bitmapSnapshot(includeProgress)
+}
 
+// The caller holds b.mu for reading.
+func (b *BitmapTracker) bitmapSnapshot(includeProgress bool) ([]byte, int, int64, int64, []int64) {
 	if len(b.chunkStatus) == 0 {
 		return nil, 0, 0, 0, nil
 	}
-
 	result := make([]byte, (len(b.chunkStatus)+3)/4)
-
 	for i, status := range b.chunkStatus {
 		result[i/4] |= byte(status) << ((i % 4) * 2)
 	}
-
-	var progressResult []int64
+	var counts []int64
 	if includeProgress {
-		progressResult = slices.Clone(b.chunkProgress)
+		counts = slices.Clone(b.chunkProgress)
 	}
+	return result, len(b.chunkStatus), b.totalSize, b.actualChunkSize, counts
+}
 
-	return result, len(b.chunkStatus), b.totalSize, b.actualChunkSize, progressResult
+// FillChunkSnapshot captures all chunk fields at the same point in time.
+// Legacy bitmaps lack exact coverage, so keep the caller's downloaded count.
+func (b *BitmapTracker) FillChunkSnapshot(event *types.DownloadEvent) {
+	b.mu.RLock()
+	event.ChunkBitmap, event.BitmapWidth, _, event.ChunkSize, event.ChunkProgress = b.bitmapSnapshot(true)
+	event.CompletedRanges = slices.Clone(b.completedRanges)
+	b.mu.RUnlock()
+
+	if event.CompletedRanges == nil || event.BitmapWidth == 0 {
+		return
+	}
+	event.Downloaded = 0
+	for _, r := range event.CompletedRanges {
+		event.Downloaded += r.Length
+	}
 }
 
 // addCompletedRange credits only gaps in [start, end) and merges adjacent ranges.
