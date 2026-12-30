@@ -751,10 +751,16 @@ func TestRemoteDownloadService_ListAndHistory(t *testing.T) {
 
 	t.Run("ListContext honors service shutdown", func(t *testing.T) {
 		started := make(chan struct{})
+		// Deferred calls run before t.Cleanup, so this unblocks the handler before the server closes.
+		release := make(chan struct{})
+		defer close(release)
 		var once sync.Once
 		svc := newTestRemoteService(t, func(w http.ResponseWriter, r *http.Request) {
 			once.Do(func() { close(started) })
-			<-r.Context().Done()
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
 		})
 
 		errCh := make(chan error, 1)
@@ -763,13 +769,23 @@ func TestRemoteDownloadService_ListAndHistory(t *testing.T) {
 			errCh <- err
 		}()
 
-		<-started
+		select {
+		case <-started:
+		case err := <-errCh:
+			t.Fatalf("ListContext returned before the request reached the server: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the ListContext request")
+		}
 		if err := svc.Shutdown(); err != nil {
 			t.Fatalf("Shutdown: %v", err)
 		}
-		err := <-errCh
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("ListContext after Shutdown = %v, want context.Canceled", err)
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ListContext after Shutdown = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ListContext did not return after Shutdown")
 		}
 	})
 
@@ -963,6 +979,12 @@ func TestRemoteDownloadService_AddAndAddWithID(t *testing.T) {
 				}
 				if payload["filename"] != "file.bin" {
 					t.Errorf("payload filename = %v", payload["filename"])
+				}
+				if want := []any{mirrors[0]}; !reflect.DeepEqual(payload["mirrors"], want) {
+					t.Errorf("payload mirrors = %v, want %v", payload["mirrors"], want)
+				}
+				if want := map[string]any{"X-Test": headers["X-Test"]}; !reflect.DeepEqual(payload["headers"], want) {
+					t.Errorf("payload headers = %v, want %v", payload["headers"], want)
 				}
 				if payload["skip_approval"] != true {
 					t.Errorf("payload skip_approval = %v, want true", payload["skip_approval"])
