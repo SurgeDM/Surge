@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/progress"
+	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/testutil"
 	"github.com/SurgeDM/Surge/internal/transport"
 	"github.com/SurgeDM/Surge/internal/types"
@@ -159,6 +161,163 @@ func TestScheduler_AddAfterShutdownRefused(t *testing.T) {
 	if queued || orderLen != 0 {
 		t.Fatalf("post-shutdown Add left queue state: queued=%v orderLen=%d", queued, orderLen)
 	}
+}
+
+func TestScheduler_CancelAfterFailureSuppressesRetryAndError(t *testing.T) {
+	// An unbuffered send must be observed before the worker can settle.
+	ch := make(chan types.DownloadEvent)
+	pool := New(ch, 1)
+	t.Cleanup(pool.GracefulShutdown)
+
+	// A refused connection fails immediately and is retryable.
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+
+	const id = "cancel-after-failure"
+	// Cancel after the transfer exits but before the worker decides to retry.
+	gate := func() {
+		pool.workerDoneGate.Store(nil)
+		if result := pool.Cancel(id); !result.Found || result.WasQueued {
+			t.Errorf("expected to cancel the finished active download, got %+v", result)
+		}
+	}
+	pool.workerDoneGate.Store(&gate)
+	if !pool.Add(types.DownloadRecord{
+		ID:            id,
+		URL:           server.URL,
+		OutputPath:    t.TempDir(),
+		Filename:      "cancel.bin",
+		ProgressState: progress.New(id, 0),
+	}) {
+		t.Fatal("Add was refused")
+	}
+
+	settled := make(chan struct{})
+	go func() {
+		pool.wg.Wait()
+		close(settled)
+	}()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == types.EventQueued || ev.Type == types.EventError {
+				t.Fatalf("canceled worker emitted %s", types.EventTypeToString(ev.Type))
+			}
+		case <-settled:
+			if status := pool.GetStatus(id); status != nil {
+				t.Fatalf("canceled download still tracked: %+v", status)
+			}
+			return
+		case <-deadline:
+			t.Fatal("canceled worker never settled")
+		}
+	}
+}
+
+func TestScheduler_StopDuringRetryPublication(t *testing.T) {
+	for _, action := range []string{"cancel", "pause"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ch := make(chan types.DownloadEvent)
+				pool := New(ch, 1)
+				defer pool.GracefulShutdown()
+
+				// An invalid path fails before network I/O with a retryable stat error.
+				const id = "blocked-retry"
+				if !pool.Add(types.DownloadRecord{ID: id, Filename: "invalid\x00.bin"}) {
+					t.Fatal("Add was refused")
+				}
+				synctest.Wait() // The worker is blocked publishing EventQueued.
+				if action == "cancel" {
+					if result := pool.Cancel(id); !result.WasQueued {
+						t.Fatalf("expected to cancel a queued retry, got %+v", result)
+					}
+				} else if result := pool.Pause(id); !result.Found || result.QueuedConfig == nil {
+					t.Fatalf("expected to pause a queued retry, got %+v", result)
+				}
+				select {
+				case ev := <-ch:
+					t.Fatalf("received %s after %s returned", types.EventTypeToString(ev.Type), action)
+				default:
+				}
+			})
+		})
+	}
+}
+
+func blockErrorPublication(t *testing.T, pool *Scheduler, cfg types.DownloadRecord) {
+	t.Helper()
+	cfg.Filename = "invalid\x00.bin"
+	accepted, err := pool.AddWithBeforeStart(cfg, func() error {
+		pool.mu.Lock()
+		pool.queued[cfg.ID].retries = 10 // Exhaust retries before the stat failure.
+		pool.mu.Unlock()
+		return nil
+	})
+	if err != nil || !accepted {
+		t.Fatalf("admission failed: %v", err)
+	}
+	synctest.Wait() // The worker is blocked publishing EventError.
+}
+
+func TestScheduler_CancelDuringErrorPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ch := make(chan types.DownloadEvent)
+		pool := New(ch, 1)
+		defer pool.GracefulShutdown()
+		const id = "blocked-error"
+		blockErrorPublication(t, pool, types.DownloadRecord{ID: id})
+		start := time.Now()
+		pool.Cancel(id)
+		select {
+		case ev := <-ch:
+			t.Fatalf("received %s after Cancel returned", types.EventTypeToString(ev.Type))
+		default:
+		}
+		pool.wg.Wait()
+		if time.Since(start) >= terminalSendTimeout {
+			t.Fatal("worker waited for the send timeout")
+		}
+	})
+}
+
+func TestScheduler_PausePreservesBlockedErrorSnapshot(t *testing.T) {
+	const id = "pause-blocked-error"
+	dir := testutil.SetupStateDB(t)
+	if err := os.WriteFile(filepath.Join(dir, "details"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := progress.New(id, 1000)
+	snapshot := &types.DownloadRecord{ID: id, URL: "https://example.com/file", DestPath: filepath.Join(dir, "file"), Downloaded: 400}
+	// The downloader stashes the snapshot before attempting the initial write.
+	state.SetPendingResumeState(snapshot)
+	if err := store.SaveStateWithOptions(snapshot.URL, snapshot.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err == nil {
+		t.Fatal("expected the blocked details directory to prevent the snapshot write")
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		ch := make(chan types.DownloadEvent)
+		pool := New(ch, 1)
+		defer pool.GracefulShutdown()
+		blockErrorPublication(t, pool, types.DownloadRecord{ID: id, ProgressState: state})
+
+		paused := make(chan PauseResult, 1)
+		go func() { paused <- pool.Pause(id) }()
+		synctest.Wait()
+		select {
+		case <-paused:
+			t.Fatal("Pause returned before the terminal error was delivered")
+		default:
+		}
+		ev := <-ch
+		if ev.Type != types.EventError || ev.Err == nil || ev.State != snapshot || ev.Downloaded != 400 {
+			t.Fatalf("expected terminal error with the pending snapshot, got %+v", ev)
+		}
+		if result := <-paused; !result.Found || result.QueuedConfig != nil {
+			t.Fatalf("Pause would synthesize a paused event: %+v", result)
+		}
+	})
 }
 
 // The requeue write must not clobber a same-ID queued replacement: a worker
@@ -410,5 +569,26 @@ func TestScheduler_TerminalDeleteKeepsRegisteredReplacement(t *testing.T) {
 
 			awaitShutdown(t, pool)
 		})
+	}
+}
+
+func TestScheduler_AddRefusesIDUntilFinalizationSettles(t *testing.T) {
+	pool := newTestSchedulerWithoutWorkers(nil)
+	t.Cleanup(pool.GracefulShutdown)
+	pool.TrackFinalization()
+	cfg := types.DownloadRecord{ID: "finalizing"}
+	owner := &activeDownload{}
+	pool.downloads[cfg.ID] = owner
+	if tracked, err := pool.beginFinalization(cfg.ID, owner); !tracked || err != nil {
+		t.Fatalf("could not reserve finalization: %t, %v", tracked, err)
+	}
+	delete(pool.downloads, cfg.ID)
+
+	if pool.Add(cfg) || pool.ActiveCount() != 1 {
+		t.Fatal("pending finalization should own the ID and count as active")
+	}
+	pool.FinishFinalization(cfg.ID)
+	if pool.ActiveCount() != 0 || !pool.Add(cfg) {
+		t.Fatal("settled finalization should release the ID")
 	}
 }

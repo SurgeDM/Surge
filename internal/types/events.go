@@ -26,6 +26,8 @@ const (
 type DownloadEvent struct {
 	Phase            string         `json:"phase,omitempty"`
 	Artifact         ArtifactPolicy `json:"artifact,omitzero"`
+	Processing       *bool          `json:"processing,omitempty"`
+	HookError        string         `json:"hook_error,omitempty"`
 	Moving           *bool          `json:"moving,omitempty"`
 	CategoryOverride *string        `json:"category_override,omitempty"`
 	Type             EventType      `json:"type"`
@@ -45,10 +47,16 @@ type DownloadEvent struct {
 	ChunkSize     int64   `json:"chunk_size,omitempty"`
 	ChunkProgress []int64 `json:"chunk_progress,omitempty"`
 
+	// CompletedRanges preserves file positions within partially downloaded chunks.
+	CompletedRanges []Task `json:"completed_ranges"`
+
 	// Completion
 	Elapsed   time.Duration `json:"elapsed,omitempty"`
 	AvgSpeed  float64       `json:"avg_speed,omitempty"`
 	Completed bool          `json:"completed,omitempty"`
+
+	// Only local, ownership-checked purge requests can delete a completed file.
+	PurgeArtifact bool `json:"-"`
 
 	// Error
 	Err error `json:"-"`

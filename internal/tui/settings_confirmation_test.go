@@ -23,6 +23,26 @@ func TestSettingsFooterKeepsCategoryPaneHeightStable(t *testing.T) {
 	}
 }
 
+func TestCategoryGuidanceScrollsInShortDetailPane(t *testing.T) {
+	m := confirmationSettingsModel(t, "Categories", "category_enabled")
+	meta := m.buildSettingsMetaForCategory("Categories")
+	values := m.getSettingsValues("Categories")
+	var seen strings.Builder
+	for i := 0; i < 50; i++ {
+		detail := m.renderSettingsDetailBlock(meta, m.SettingsSelectedRow, values, 40, 10)
+		if lipgloss.Height(detail) != 10 {
+			t.Fatalf("detail height = %d, want 10", lipgloss.Height(detail))
+		}
+		seen.WriteString(ansiEscapeRE.ReplaceAllString(detail, ""))
+		m = settingsPress(t, m, tea.KeyPressMsg{Code: tea.KeyPgDown})
+	}
+	for _, text := range []string{"Manage categories", "Toggle:", "Sort downloads", "first match wins", "optional", "Command", "$d is the download", "7z x", "Leave Command empty", "PgUp/PgDn scroll"} {
+		if !strings.Contains(seen.String(), text) {
+			t.Errorf("scrolling never showed %q", text)
+		}
+	}
+}
+
 func confirmationSettingsModel(t *testing.T, category, setting string) RootModel {
 	t.Helper()
 	dir := t.TempDir()
@@ -56,7 +76,7 @@ func settingsPress(t *testing.T, m RootModel, msg tea.KeyPressMsg) RootModel {
 func settingRune(ch rune) tea.KeyPressMsg { return tea.KeyPressMsg{Code: ch, Text: string(ch)} }
 
 func TestSelectedSettingResetRequiresConfirmation(t *testing.T) {
-	m := confirmationSettingsModel(t, "Network", "max_concurrent_downloads")
+	m := confirmationSettingsModel(t, "Downloads", "max_concurrent_downloads")
 	m.Settings.Network.MaxConcurrentDownloads.Value = 7
 	m.Settings.General.ClipboardMonitor.Value = false
 	before := m.Settings.Clone()
@@ -190,7 +210,7 @@ func TestResetOneFromSearchTargetsOriginalCategory(t *testing.T) {
 	m.settingsSearchQuery = "max_concurrent_downloads"
 	m.SettingsSelectedRow = 0
 	m = settingsPress(t, m, settingRune('r'))
-	if m.settingsAction.category != "Network" {
+	if m.settingsAction.category != "Downloads" {
 		t.Fatal("search reset captured the visible tab instead of the setting category")
 	}
 	m = settingsPress(t, m, settingRune('y'))
@@ -200,7 +220,7 @@ func TestResetOneFromSearchTargetsOriginalCategory(t *testing.T) {
 }
 
 func TestResetAllServiceFailurePreservesOtherSettings(t *testing.T) {
-	m := confirmationSettingsModel(t, "Network", "max_concurrent_downloads")
+	m := confirmationSettingsModel(t, "Downloads", "max_concurrent_downloads")
 	m.Settings.General.AutoStart.Value = true
 	m.Settings.Network.MaxConcurrentDownloads.Value = 7
 	before := m.Settings.Clone()

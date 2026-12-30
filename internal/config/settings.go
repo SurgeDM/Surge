@@ -25,6 +25,72 @@ import (
 
 var ErrCategoryExists = errors.New("category already exists")
 
+const (
+	// DefaultBindHost exposes the HTTP API on all interfaces.
+	DefaultBindHost = "0.0.0.0"
+	// LoopbackBindHost restricts the HTTP API to this machine.
+	LoopbackBindHost = "127.0.0.1"
+)
+
+func validateBindHost(val any) error {
+	sVal, ok := val.(string)
+	if !ok {
+		return fmt.Errorf("must be a string")
+	}
+	// Local CLI commands and the browser extension always connect
+	// through 127.0.0.1, so other addresses would lock them out.
+	switch strings.TrimSpace(sVal) {
+	case DefaultBindHost, LoopbackBindHost:
+		return nil
+	}
+	return fmt.Errorf("must be %s (all interfaces) or %s (this machine only)", DefaultBindHost, LoopbackBindHost)
+}
+
+// LoadBindHost reads network.bind_host for the server's bind decision. Unlike
+// LoadSettings it does not fall back to defaults on errors, so an unreadable
+// settings file or an invalid value cannot silently expose the API on all
+// interfaces. A missing file or key still means DefaultBindHost.
+func LoadBindHost() (string, error) {
+	path := GetSettingsPath()
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return DefaultBindHost, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", path, err)
+	}
+
+	var raw map[string]any
+	if err := toml.Unmarshal(data, &raw); err != nil {
+		return "", fmt.Errorf("parse %s: %w", path, err)
+	}
+	// Match sections case-insensitively and the key exactly, as LoadSettings
+	// does, so both loaders agree on the value in effect.
+	var host any
+	found := false
+	for section, sectionRaw := range raw {
+		values, ok := sectionRaw.(map[string]any)
+		if !ok || !strings.EqualFold(section, "network") {
+			continue
+		}
+		val, ok := values["bind_host"]
+		if !ok {
+			continue
+		}
+		if found {
+			return "", fmt.Errorf("%s: network.bind_host is set in more than one network section", path)
+		}
+		host, found = val, true
+	}
+	if !found {
+		return DefaultBindHost, nil
+	}
+	if err := validateBindHost(host); err != nil {
+		return "", fmt.Errorf("%s: network.bind_host %v: %w", path, host, err)
+	}
+	return strings.TrimSpace(host.(string)), nil
+}
+
 type Settings struct {
 	General     GeneralSettings     `json:"general"`
 	Network     NetworkSettings     `json:"network"`
@@ -51,6 +117,7 @@ type GeneralSettings struct {
 	ClipboardMonitor             *Setting `json:"clipboard_monitor"`
 	Theme                        *Setting `json:"theme"`
 	ThemePath                    *Setting `json:"theme_path"`
+	TransparentBackground        *Setting `json:"transparent_background"`
 	LogRetentionCount            *Setting `json:"log_retention_count"`
 	LiveSpeedGraph               *Setting `json:"live_speed_graph"`
 	ShowSpeedGraph               *Setting `json:"show_speed_graph"`
@@ -70,6 +137,7 @@ type NetworkSettings struct {
 	DialHedgeCount           *Setting `json:"dial_hedge_count"`
 	GlobalRateLimit          *Setting `json:"global_rate_limit"`
 	DefaultDownloadRateLimit *Setting `json:"default_download_rate_limit"`
+	BindHost                 *Setting `json:"bind_host"`
 }
 
 type PerformanceSettings struct {
@@ -257,84 +325,91 @@ func (s *Setting) Resolve() any {
 
 func (s *Settings) initializeCategoriesList() {
 	s.CategoriesList = []*SettingsCategory{
-		{
-			Name: "General",
-			Settings: []*Setting{
-				s.General.DefaultDownloadDir,
-				s.General.WarnOnDuplicate,
-				s.General.BlockWebpageDownloads,
-				s.General.DownloadCompleteNotification,
-				s.General.AutoShutdownAfterDownloads,
-				s.General.AllowRemoteOpenActions,
-				s.General.AutoResume,
-				s.General.AutoStart,
-				s.General.SkipUpdateCheck,
-				s.General.ClipboardMonitor,
-				s.General.Theme,
-				s.General.ThemePath,
-				s.General.LogRetentionCount,
-				s.General.LiveSpeedGraph,
-				s.General.ShowSpeedGraph,
-			},
-		},
-		{
-			Name: "Network",
-			Settings: []*Setting{
-				s.Network.MaxConnectionsPerDownload,
-				s.Network.MaxConcurrentDownloads,
-				s.Network.MaxConcurrentProbes,
-				s.Network.UserAgent,
-				s.Network.ProxyURL,
-				s.Network.CustomDNS,
-				s.Network.SequentialDownload,
-				s.Network.MinChunkSize,
-				s.Network.WorkerBufferSize,
-				s.Network.DialHedgeCount,
-				s.Network.GlobalRateLimit,
-				s.Network.DefaultDownloadRateLimit,
-			},
-		},
-
-		{
-			Name: "Performance",
-			Settings: []*Setting{
-				s.Performance.MaxTaskRetries,
-				s.Performance.SlowWorkerThreshold,
-				s.Performance.SlowWorkerGracePeriod,
-				s.Performance.StallTimeout,
-				s.Performance.SpeedEmaAlpha,
-				s.Performance.AdaptiveConcurrencyInterval,
-			},
-		},
-		{
-			Name: "Categories",
-			Settings: []*Setting{
-				s.Categories.CategoryEnabled,
-			},
-		},
-		{
-			Name: "Extension",
-			Settings: []*Setting{
-				s.Extension.ExtensionPrompt,
-				s.Extension.ChromeExtensionURL,
-				s.Extension.FirefoxExtensionURL,
-				s.Extension.AuthToken,
-				s.Extension.InstructionsURL,
-			},
-		},
+		{Name: "General", Settings: []*Setting{
+			s.General.DefaultDownloadDir,
+			s.General.WarnOnDuplicate,
+			s.General.BlockWebpageDownloads,
+			s.General.DownloadCompleteNotification,
+			s.General.AutoShutdownAfterDownloads,
+			s.General.AllowRemoteOpenActions,
+			s.General.AutoResume,
+			s.General.AutoStart,
+			s.General.SkipUpdateCheck,
+			s.General.ClipboardMonitor,
+			s.General.Theme,
+			s.General.ThemePath,
+			s.General.TransparentBackground,
+			s.General.LogRetentionCount,
+			s.General.LiveSpeedGraph,
+			s.General.ShowSpeedGraph,
+		}},
+		{Name: "Network", Settings: []*Setting{
+			s.Network.MaxConnectionsPerDownload,
+			s.Network.MaxConcurrentDownloads,
+			s.Network.MaxConcurrentProbes,
+			s.Network.UserAgent,
+			s.Network.ProxyURL,
+			s.Network.CustomDNS,
+			s.Network.SequentialDownload,
+			s.Network.MinChunkSize,
+			s.Network.WorkerBufferSize,
+			s.Network.DialHedgeCount,
+			s.Network.GlobalRateLimit,
+			s.Network.DefaultDownloadRateLimit,
+			s.Network.BindHost,
+		}},
+		{Name: "Performance", Settings: []*Setting{
+			s.Performance.MaxTaskRetries,
+			s.Performance.SlowWorkerThreshold,
+			s.Performance.SlowWorkerGracePeriod,
+			s.Performance.StallTimeout,
+			s.Performance.SpeedEmaAlpha,
+			s.Performance.AdaptiveConcurrencyInterval,
+		}},
+		{Name: "Categories", Settings: []*Setting{
+			s.Categories.CategoryEnabled,
+		}},
+		{Name: "Extension", Settings: []*Setting{
+			s.Extension.ExtensionPrompt,
+			s.Extension.ChromeExtensionURL,
+			s.Extension.FirefoxExtensionURL,
+			s.Extension.AuthToken,
+			s.Extension.InstructionsURL,
+		}},
 	}
+}
+
+// settingsDisplayGroups is independent of the stable config and API sections.
+var settingsDisplayGroups = map[string][]string{
+	"General":    {"auto_start", "auto_resume", "auto_shutdown_after_downloads", "clipboard_monitor", "download_complete_notification", "skip_update_check"},
+	"Downloads":  {"default_download_dir", "warn_on_duplicate", "max_concurrent_downloads", "max_connections_per_host", "global_rate_limit", "default_download_rate_limit", "sequential_download"},
+	"Appearance": {"theme", "theme_path", "transparent_background", "show_speed_graph", "live_speed_graph"},
+	"Network":    {"proxy_url", "custom_dns", "user_agent", "allow_remote_open_actions", "bind_host"},
+	"Categories": {"category_enabled"},
+	"Extension":  {"extension_prompt", "auth_token", "chrome_extension_url", "firefox_extension_url", "instructions_url"},
+	"Advanced":   {"max_concurrent_probes", "min_chunk_size", "worker_buffer_size", "max_task_retries", "slow_worker_threshold", "slow_worker_grace_period", "stall_timeout", "speed_ema_alpha", "adaptive_concurrency_interval", "log_retention_count"},
 }
 
 // FindSetting returns a setting by its category and JSON key without using reflection.
 func (s *Settings) FindSetting(categoryName, key string) *Setting {
-	for _, cat := range s.CategoriesList {
-		if cat.Name == categoryName {
+	// A display category can contain settings from several storage sections.
+	if keys, ok := settingsDisplayGroups[categoryName]; ok && slices.Contains(keys, key) {
+		for _, cat := range s.CategoriesList {
 			for _, set := range cat.Settings {
-				if set.Key == key {
+				if set != nil && set.Key == key {
 					return set
 				}
 			}
-			return nil
+		}
+	}
+	// Preserve direct lookups using existing config and API section names.
+	for _, cat := range s.CategoriesList {
+		if cat.Name == categoryName {
+			for _, set := range cat.Settings {
+				if set != nil && set.Key == key {
+					return set
+				}
+			}
 		}
 	}
 	return nil
@@ -411,6 +486,9 @@ func LoadSettings() (*Settings, error) {
 								if p, ok := cMap["path"].(string); ok {
 									parsed.Path = p
 								}
+								if command, ok := cMap["post_download_command"].(string); ok {
+									parsed.PostDownloadCommand = command
+								}
 								parsedCats = append(parsedCats, parsed)
 							}
 						}
@@ -470,19 +548,14 @@ func GetSettingsMetadata() map[string][]SettingMeta {
 	settingsMetadataOnce.Do(func() {
 		s := DefaultSettings()
 		cachedSettingsMetadata = make(map[string][]SettingMeta)
-		for _, cat := range s.CategoriesList {
-			list := make([]SettingMeta, 0, len(cat.Settings))
-			for _, set := range cat.Settings {
-				list = append(list, SettingMeta{
-					Key:             set.Key,
-					Label:           set.Label,
-					Description:     set.Description,
-					Type:            set.Type,
-					Unit:            set.Unit,
-					RequiresRestart: set.NeedsRestart,
+		for _, category := range CategoryOrder() {
+			for _, key := range settingsDisplayGroups[category] {
+				set := s.FindSetting(category, key)
+				cachedSettingsMetadata[category] = append(cachedSettingsMetadata[category], SettingMeta{
+					Key: set.Key, Label: set.Label, Description: set.Description,
+					Type: set.Type, Unit: set.Unit, RequiresRestart: set.NeedsRestart,
 				})
 			}
-			cachedSettingsMetadata[cat.Name] = list
 		}
 	})
 	return cachedSettingsMetadata
@@ -490,13 +563,7 @@ func GetSettingsMetadata() map[string][]SettingMeta {
 
 // CategoryOrder returns the display order of settings categories.
 func CategoryOrder() []string {
-	return []string{
-		"General",
-		"Network",
-		"Performance",
-		"Categories",
-		"Extension",
-	}
+	return []string{"General", "Downloads", "Appearance", "Network", "Categories", "Extension", "Advanced"}
 }
 
 const (
@@ -648,6 +715,14 @@ func DefaultSettings() *Settings {
 				Type:         TypeString,
 				DefaultValue: "",
 				Value:        "",
+			},
+			TransparentBackground: &Setting{
+				Key:          "transparent_background",
+				Label:        "Transparent background",
+				Description:  "Use the terminal background throughout the UI.",
+				Type:         TypeBool,
+				DefaultValue: false,
+				Value:        false,
 			},
 			LogRetentionCount: &Setting{
 				Key:          "log_retention_count",
@@ -877,6 +952,16 @@ func DefaultSettings() *Settings {
 					_, err := utils.ParseRateLimitValue(val)
 					return err
 				},
+			},
+			BindHost: &Setting{
+				Key:          "bind_host",
+				Label:        "API bind address",
+				Description:  "Address the HTTP API listens on. Use 127.0.0.1 to accept connections from this machine only.",
+				Type:         TypeString,
+				NeedsRestart: true,
+				DefaultValue: DefaultBindHost,
+				Value:        DefaultBindHost,
+				ValidateFunc: validateBindHost,
 			},
 		},
 		Performance: PerformanceSettings{
@@ -1382,10 +1467,11 @@ func SaveSettings(s *Settings) error {
 			catsRaw := make([]map[string]any, 0, len(s.Categories.Categories))
 			for _, c := range s.Categories.Categories {
 				cMap := map[string]any{
-					"name":        c.Name,
-					"description": c.Description,
-					"pattern":     c.Pattern,
-					"path":        c.Path,
+					"name":                  c.Name,
+					"description":           c.Description,
+					"pattern":               c.Pattern,
+					"path":                  c.Path,
+					"post_download_command": c.PostDownloadCommand,
 				}
 				catsRaw = append(catsRaw, cMap)
 			}
@@ -1394,7 +1480,10 @@ func SaveSettings(s *Settings) error {
 			continue
 		}
 
-		catMap := make(map[string]any)
+		catMap, ok := raw[catKey].(map[string]any)
+		if !ok {
+			catMap = make(map[string]any)
+		}
 		for _, set := range cat.Settings {
 			if set.Type == TypeDuration {
 				if d, ok := set.Value.(time.Duration); ok {

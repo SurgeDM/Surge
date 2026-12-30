@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"path"
+	"runtime"
 	"strings"
 	"time"
 
@@ -46,17 +47,24 @@ func formatDurationForUI(d time.Duration) string {
 
 // renderModalWithOverlay renders a modal centered on the themed surface.
 func (m RootModel) renderModalWithOverlay(modal string) string {
-	// Place modal centered with dark gray background fill for overlay effect
+	style := lipgloss.NewStyle()
+	if !m.transparentBackground() {
+		style = style.Background(colors.Background())
+	}
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal,
-		lipgloss.WithWhitespaceChars(" "), // Changed from "░" to avoid terminal rendering glitches
-		lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(colors.Background())),
-	)
+		lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceStyle(style))
+}
+
+func (m RootModel) transparentBackground() bool {
+	return m.Settings != nil && m.Settings.General.TransparentBackground != nil && config.Resolve[bool](m.Settings.General.TransparentBackground)
 }
 
 func (m RootModel) wrapView(content string) tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
-	v.BackgroundColor = colors.Background()
+	if !m.transparentBackground() {
+		v.BackgroundColor = colors.Background()
+	}
 	v.ForegroundColor = colors.Foreground()
 	return v
 }
@@ -92,6 +100,10 @@ func (m RootModel) View() tea.View {
 
 	// === Handle Modal States First ===
 	// These overlays sit on top of the dashboard or replace it
+
+	if m.state == LogMessageState {
+		return m.wrapView(m.renderModalWithOverlay(m.renderLogMessage()))
+	}
 
 	if m.state == InputState {
 		var activeInputs []textinput.Model
@@ -350,10 +362,14 @@ func (m RootModel) View() tea.View {
 	}
 
 	if m.state == UpdateAvailableState && m.UpdateInfo != nil {
+		detail := fmt.Sprintf("Current: %s", m.UpdateInfo.CurrentVersion)
+		if runtime.GOOS == "windows" {
+			detail += "\nInstall update downloads and runs Windows Setup."
+		}
 		modal := components.ConfirmationModal{
-			Title:       "\u2b06 Update Available",
+			Title:       "\u2191 Update Available",
 			Message:     fmt.Sprintf("A new version of Surge is available: %s", m.UpdateInfo.LatestVersion),
-			Detail:      fmt.Sprintf("Current: %s", m.UpdateInfo.CurrentVersion),
+			Detail:      detail,
 			Keys:        m.keys.Update,
 			Help:        m.help,
 			BorderColor: colors.Cyan(),
@@ -416,7 +432,7 @@ func (m RootModel) View() tea.View {
 
 	// Global speed indicator
 	speedBps := m.cachedTotalSpeed
-	speedGlyph := lipgloss.NewStyle().Foreground(colors.Cyan()).Render("\u2B07")
+	speedGlyph := lipgloss.NewStyle().Foreground(colors.Cyan()).Render("\u2193")
 	var speedVal string
 	if speedBps <= 0 {
 		speedVal = lipgloss.NewStyle().Foreground(colors.Gray()).Render("0 B/s")
@@ -678,6 +694,18 @@ func renderFocusedDetails(d *DownloadModel, w int, spinnerView string) string {
 		field("URL:", d.URL, detailValueStyle.Hyperlink(d.URL)),
 	)
 
+	if d.processing || d.processed {
+		result := "Done"
+		resultStyle := detailValueStyle
+		if d.processing {
+			result = "Running"
+		} else if d.hookError != "" {
+			reason := strings.TrimPrefix(d.hookError, "Post-download command failed: ")
+			result = "Failed (" + reason + ")"
+			resultStyle = resultStyle.Foreground(colors.StateError())
+		}
+		fileInfoContent = lipgloss.JoinVertical(lipgloss.Left, fileInfoContent, detailValueStyle.Render("Processing: ")+resultStyle.Render(result))
+	}
 	fileSection := sectionStyle.Render(fileInfoContent)
 
 	// --- 3. Progress Section ---
@@ -874,6 +902,9 @@ func getDownloadStatus(d *DownloadModel, spinnerView string) string {
 	// The spinner's own ANSI reset must not terminate the surrounding status
 	// color before the label is rendered.
 	spinnerView = ansi.Strip(spinnerView)
+	if d.processing {
+		return lipgloss.NewStyle().Foreground(colors.Cyan()).Render(spinnerView + " Running post-download hooks")
+	}
 	if d.moving {
 		return lipgloss.NewStyle().Foreground(colors.Cyan()).Render(spinnerView + " Moving")
 	}

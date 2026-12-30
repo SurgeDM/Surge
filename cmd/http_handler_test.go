@@ -324,6 +324,7 @@ func TestHandleDownload_SkipApprovalUsesLifecycleEnqueue(t *testing.T) {
 	})
 
 	firstRange := make(chan string, 1)
+	inspectDone := make(chan struct{})
 	probeServer := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rangeHeader := r.Header.Get("Range")
 		select {
@@ -337,12 +338,19 @@ func TestHandleDownload_SkipApprovalUsesLifecycleEnqueue(t *testing.T) {
 			_, _ = w.Write([]byte("x"))
 			return
 		}
+		// Keep the transfer in the scheduler until its configuration has been checked.
+		select {
+		case <-inspectDone:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Range", "bytes 0-6/7")
 		w.Header().Set("Content-Length", "7")
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write([]byte("content"))
 	}))
 	defer probeServer.Close()
+	defer close(inspectDone)
 
 	tempDir := t.TempDir()
 	expectedFile := "from-extension.bin"

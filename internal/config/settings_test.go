@@ -256,30 +256,33 @@ func TestEveryValidatorIsInCategoriesList(t *testing.T) {
 	}
 }
 
-func TestCategoriesListMatchesCategoryOrder(t *testing.T) {
+func TestDisplayCategoriesCoverSettings(t *testing.T) {
 	settings := DefaultSettings()
-	order := CategoryOrder()
-
-	// 1. Verify every category in CategoriesList is present in CategoryOrder
-	orderMap := make(map[string]bool)
-	for _, name := range order {
-		orderMap[name] = true
-	}
-	for _, cat := range settings.CategoriesList {
-		if !orderMap[cat.Name] {
-			t.Errorf("Category %q is in CategoriesList but missing from CategoryOrder()", cat.Name)
+	seen := map[string]bool{}
+	for _, category := range CategoryOrder() {
+		entries := GetSettingsMetadata()[category]
+		if len(entries) == 0 {
+			t.Errorf("display category %s is empty", category)
+		}
+		for _, entry := range entries {
+			if seen[entry.Key] {
+				t.Errorf("setting %s appears more than once", entry.Key)
+			}
+			seen[entry.Key] = true
+			if settings.FindSetting(category, entry.Key) == nil {
+				t.Errorf("cannot find %s in %s", entry.Key, category)
+			}
 		}
 	}
-
-	// 2. Verify every category in CategoryOrder is present in CategoriesList
-	listMap := make(map[string]bool)
-	for _, cat := range settings.CategoriesList {
-		listMap[cat.Name] = true
-	}
-	for _, name := range order {
-		if !listMap[name] {
-			t.Errorf("Category %q is in CategoryOrder() but missing from CategoriesList", name)
+	for _, category := range settings.CategoriesList {
+		for _, setting := range category.Settings {
+			if setting.Key != "dial_hedge_count" && !seen[setting.Key] {
+				t.Errorf("setting %s is missing from display", setting.Key)
+			}
 		}
+	}
+	if seen["dial_hedge_count"] {
+		t.Error("deprecated dial hedge count is visible")
 	}
 }
 
@@ -364,6 +367,56 @@ func TestLoadSettings_MissingFile(t *testing.T) {
 		if Resolve[int](settings.Network.MaxConnectionsPerDownload) <= 0 {
 			t.Error("Should return default settings with valid values")
 		}
+	}
+}
+
+func TestLoadBindHost(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string // empty means no settings file
+		want    string
+		wantErr bool
+	}{
+		{name: "no settings file", want: DefaultBindHost},
+		{name: "key not set", content: "[network]\nproxy_url = ''\n", want: DefaultBindHost},
+		{name: "loopback", content: "[network]\nbind_host = '127.0.0.1'\n", want: "127.0.0.1"},
+		{name: "section name case", content: "[Network]\nbind_host = '127.0.0.1'\n", want: "127.0.0.1"},
+		{name: "key name case ignored like LoadSettings", content: "[network]\nBIND_HOST = '127.0.0.1'\n", want: DefaultBindHost},
+		{name: "set in two sections", content: "[network]\nbind_host = '127.0.0.1'\n[Network]\nbind_host = '0.0.0.0'\n", wantErr: true},
+		{name: "invalid value", content: "[network]\nbind_host = '192.168.1.10'\n", wantErr: true},
+		{name: "not a string", content: "[network]\nbind_host = 1\n", wantErr: true},
+		{name: "corrupt file", content: "[network\nbind_host = '127.0.0.1'\n", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", tmpDir)
+			t.Setenv("APPDATA", tmpDir)
+			if tt.content != "" {
+				path := GetSettingsPath()
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(tt.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got, err := LoadBindHost()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("LoadBindHost() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -454,6 +507,10 @@ func TestSaveSettings_RealFunction(t *testing.T) {
 	original := DefaultSettings()
 	original.Network.MaxConnectionsPerDownload.Value = 48
 	original.General.AutoResume.Value = true
+	original.General.Theme.Value = ThemeDark
+	original.General.TransparentBackground.Value = true
+	manual := Category{Name: "Manual", Path: tmpDir}
+	original.Categories.Categories = []Category{manual}
 
 	err := SaveSettings(original)
 	if err != nil {
@@ -470,6 +527,15 @@ func TestSaveSettings_RealFunction(t *testing.T) {
 	}
 	if !Resolve[bool](loaded.General.AutoResume) {
 		t.Error("AutoResume should be true")
+	}
+	if Resolve[int](loaded.General.Theme) != ThemeDark || !Resolve[bool](loaded.General.TransparentBackground) {
+		t.Error("appearance settings did not survive save and load")
+	}
+	if !reflect.DeepEqual(loaded.Categories.Categories, []Category{manual}) {
+		t.Errorf("manual-only category did not survive save and load: %+v", loaded.Categories.Categories)
+	}
+	if loaded.FindSetting("Appearance", "theme") != loaded.FindSetting("General", "theme") {
+		t.Error("legacy general lookup must address the appearance setting")
 	}
 }
 
@@ -519,6 +585,28 @@ func TestSettings_Validate(t *testing.T) {
 			validate: func(t *testing.T, s *Settings) {
 				if Resolve[int](s.Network.MaxConnectionsPerDownload) != Resolve[int](defaults.Network.MaxConnectionsPerDownload) {
 					t.Errorf("Expected default %d, got %d", Resolve[int](defaults.Network.MaxConnectionsPerDownload), Resolve[int](s.Network.MaxConnectionsPerDownload))
+				}
+			},
+		},
+		{
+			name: "Loopback Bind Host Kept",
+			modify: func(s *Settings) {
+				s.Network.BindHost.Value = "127.0.0.1"
+			},
+			validate: func(t *testing.T, s *Settings) {
+				if got := s.Network.BindHost.Value; got != "127.0.0.1" {
+					t.Errorf("Expected 127.0.0.1, got %v", got)
+				}
+			},
+		},
+		{
+			name: "Unreachable Bind Host Reset",
+			modify: func(s *Settings) {
+				s.Network.BindHost.Value = "192.168.1.10"
+			},
+			validate: func(t *testing.T, s *Settings) {
+				if got := s.Network.BindHost.Value; got != defaults.Network.BindHost.Value {
+					t.Errorf("Expected default %v, got %v", defaults.Network.BindHost.Value, got)
 				}
 			},
 		},

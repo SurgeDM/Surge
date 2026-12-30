@@ -30,11 +30,11 @@ type statusInfo struct {
 
 var statusMap = map[DownloadStatus]statusInfo{
 	StatusQueued:      {icon: "\u22ef", label: "Queued"},
-	StatusDownloading: {icon: "\u2b07", label: "Downloading"},
-	StatusPaused:      {icon: "\u23f8", label: "Paused"},
-	StatusComplete:    {icon: "\u2714", label: "Completed"},
-	StatusMissing:     {icon: "\u2716", label: "File missing"},
-	StatusError:       {icon: "\u2716", label: "Error"},
+	StatusDownloading: {icon: "\u2193", label: "Downloading"},
+	StatusPaused:      {icon: "\u2016", label: "Paused"},
+	StatusComplete:    {icon: "\u2713", label: "Completed"},
+	StatusMissing:     {icon: "\u2717", label: "File missing"},
+	StatusError:       {icon: "\u2717", label: "Error"},
 }
 
 var (

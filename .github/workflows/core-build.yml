@@ -12,8 +12,7 @@ on:
       - main
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,11 +20,16 @@ concurrency:
 
 jobs:
   changes:
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     outputs:
       core: ${{ steps.filter.outputs.core }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -43,8 +47,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      # Posts and removes the test failure comment on same-repository PRs.
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -122,17 +132,40 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
+  test-freebsd:
+    name: Test and Check (FreeBSD)
+    needs: changes
+    if: needs.changes.outputs.core == 'true' || github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.3'
+          prepare: pkg install -y go git
+          run: |
+            set -eu
+            git config --global --add safe.directory "$GITHUB_WORKSPACE"
+            go build -v ./...
+            go test ./...
+
   prepare-unix-release:
     name: Prepare Unix Release
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, test-freebsd]
     # Extra guard: only core tags (v*), never extension tags (ext-v*)
     if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/ext-v')
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -165,10 +198,25 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
 
+      - name: Save macOS release artifacts
+        shell: bash
+        run: mv dist/darwin "$RUNNER_TEMP/goreleaser-darwin"
+
+      - name: Prepare FreeBSD release artifacts
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser-pro
+          version: latest
+          args: release --clean --split --skip=chocolatey
+        env:
+          GGOOS: freebsd
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+
       - name: Combine Unix release artifacts
         shell: bash
         run: |
-          mv dist/darwin "$RUNNER_TEMP/goreleaser-darwin"
           mkdir -p dist
           mv "$RUNNER_TEMP/goreleaser-linux" dist/linux
           mv "$RUNNER_TEMP/goreleaser-darwin" dist/darwin
@@ -190,11 +238,14 @@ jobs:
     name: Publish Windows Release
     runs-on: windows-latest
     needs: prepare-unix-release
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -225,6 +276,16 @@ jobs:
       - name: Combine Windows release artifacts
         shell: bash
         run: mv "$RUNNER_TEMP/goreleaser-windows" dist/windows
+      - name: Build and verify Windows Setup
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', ''
+          $output = Join-Path $env:RUNNER_TEMP 'surge-setup'
+          ./packaging/windows/build-setup.ps1 -Version $version -Archives dist/windows -FontsArchive .goreleaser-extra/fonts.zip -OutputDir $output
+          $setup = Join-Path $output "Surge_${version}_windows_setup.exe"
+          ./packaging/windows/test-setup.ps1 -Setup $setup -Version $version
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $setup)" | Set-Content -Encoding ascii -LiteralPath "$setup.sha256"
       - name: Merge and publish GoReleaser release
         uses: goreleaser/goreleaser-action@v6
         with:
@@ -236,14 +297,26 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+      - name: Upload Windows Setup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', ''
+          $setup = Join-Path $env:RUNNER_TEMP "surge-setup/Surge_${version}_windows_setup.exe"
+          gh release upload $env:GITHUB_REF_NAME $setup "$setup.sha256" --clobber
 
   appimage:
     name: Package AppImage
     runs-on: ubuntu-latest
     needs: publish-windows-release
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download GoReleaser artifacts
         uses: actions/download-artifact@v4

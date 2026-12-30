@@ -96,12 +96,20 @@ type MasterList struct {
 	Downloads []DownloadRecord `json:"downloads"`
 }
 
+const (
+	PhaseRemovalCleanup = "removal_cleanup"
+	PhasePurgeCleanup   = "purge_cleanup"
+)
+
 // DownloadStatus is the transient view returned to the TUI and API clients.
 type DownloadStatus struct {
 	Phase            string         `json:"phase,omitempty"`
 	MaxConnections   int            `json:"max_connections,omitempty"`
 	Artifact         ArtifactPolicy `json:"artifact,omitzero"`
 	ErrorCode        string         `json:"error_code,omitempty"`
+	Processing       bool           `json:"processing,omitempty"`
+	Processed        bool           `json:"processed,omitempty"`
+	HookError        string         `json:"hook_error,omitempty"`
 	Moving           bool           `json:"moving,omitempty"`
 	FileMissing      bool           `json:"file_missing,omitempty"`
 	CategoryOverride *string        `json:"category_override,omitempty"`

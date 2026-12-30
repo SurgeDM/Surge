@@ -2,8 +2,10 @@ package concurrent
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/SurgeDM/Surge/internal/progress"
@@ -26,10 +28,9 @@ func TestHandlePause_Normal(t *testing.T) {
 		Runtime: &types.RuntimeConfig{},
 	}
 
-	queue := NewTaskQueue()
-	queue.Push(types.Task{Offset: 500, Length: 500})
+	remaining := []types.Task{{Offset: 500, Length: 500}}
 
-	err := downloader.handlePause(destPath, fileSize, queue, nil)
+	err := downloader.handlePause(destPath, fileSize, remaining, nil)
 	if !errors.Is(err, types.ErrPaused) {
 		t.Fatalf("Expected ErrPaused, got %v", err)
 	}
@@ -48,10 +49,9 @@ func TestHandlePause_PersistsWithoutLifecycleConsumer(t *testing.T) {
 		ProgressChan: progressCh,
 		Runtime:      &types.RuntimeConfig{},
 	}
-	queue := NewTaskQueue()
-	queue.Push(types.Task{Offset: 500, Length: 500})
+	remaining := []types.Task{{Offset: 500, Length: 500}}
 
-	if err := download.handlePause(destPath, 1000, queue, nil); !errors.Is(err, types.ErrPaused) {
+	if err := download.handlePause(destPath, 1000, remaining, nil); !errors.Is(err, types.ErrPaused) {
 		t.Fatalf("handlePause = %v, want ErrPaused", err)
 	}
 	if snapshot := state.TakePendingResumeState(); snapshot == nil {
@@ -79,10 +79,9 @@ func TestHandlePause_UsesLiveRateLimitFromState(t *testing.T) {
 		RateLimitSet: false,
 	}
 
-	queue := NewTaskQueue()
-	queue.Push(types.Task{Offset: 500, Length: 500})
+	remaining := []types.Task{{Offset: 500, Length: 500}}
 
-	err := downloader.handlePause(destPath, fileSize, queue, nil)
+	err := downloader.handlePause(destPath, fileSize, remaining, nil)
 	if !errors.Is(err, types.ErrPaused) {
 		t.Fatalf("Expected ErrPaused, got %v", err)
 	}
@@ -246,18 +245,17 @@ func TestSetupTasks_BitmapRestoration(t *testing.T) {
 	}
 }
 
-func TestSaveStateSnapshot_PersistsActiveAndQueuedTasks(t *testing.T) {
+func TestSaveStateSnapshot_PersistsReturnedAndStolenRangesOnce(t *testing.T) {
 	tmpDir := testutil.SetupStateDB(t)
-	cleanup := func() {}
-	defer cleanup()
 
-	fileSize := int64(1000)
+	const fileSize = 16 * types.AlignSize
+	const downloaded = 4 * types.AlignSize
 	destPath := filepath.Join(tmpDir, "snapshot.bin")
 	state := progress.New("test-id", fileSize)
 	downloader := &ConcurrentDownloader{
 		ID:          "test-id",
 		State:       state,
-		Runtime:     &types.RuntimeConfig{},
+		Runtime:     &types.RuntimeConfig{MinChunkSize: types.AlignSize},
 		URL:         "http://example.com/snapshot.bin",
 		activeTasks: make(map[int]*ActiveTask),
 	}
@@ -273,18 +271,25 @@ func TestSaveStateSnapshot_PersistsActiveAndQueuedTasks(t *testing.T) {
 	}
 
 	queue := NewTaskQueue()
-
-	queue.Push(types.Task{Offset: 500, Length: 500})
-
-	// Simulate an active worker that has advanced to 600
-	active := &ActiveTask{}
-	active.CurrentOffset.Store(600)
-	active.StopAt.Store(1000)
-
+	active := &ActiveTask{Task: types.Task{Length: fileSize}}
+	active.CurrentOffset.Store(downloaded)
+	active.StopAt.Store(fileSize)
 	downloader.activeTasks[0] = active
+	state.ActiveWorkers.Add(1)
+	if !downloader.StealWork(queue) {
+		t.Fatal("balancer did not split the active task")
+	}
+	if downloader.finishTask(0, active, queue, fileSize, true) {
+		t.Fatal("unfinished task reported complete")
+	}
+	if len(downloader.activeTasks) != 0 || state.ActiveWorkers.Load() != 0 {
+		t.Fatal("worker cleanup left the task registered")
+	}
+	if task, ok := queue.Pop(); ok {
+		t.Fatalf("worker received a task after dispatch stopped: %+v", task)
+	}
 
-	// Run saveStateSnapshot directly (false to not emit EventPaused, just write to store)
-	err := downloader.saveStateSnapshot(destPath, fileSize, queue, nil, false)
+	err := downloader.saveStateSnapshot(destPath, fileSize, queue.DrainRemaining(), nil, false)
 	if err != nil {
 		t.Fatalf("saveStateSnapshot failed: %v", err)
 	}
@@ -295,11 +300,69 @@ func TestSaveStateSnapshot_PersistsActiveAndQueuedTasks(t *testing.T) {
 		t.Fatalf("failed to load saved state: %v", err)
 	}
 
-	if len(saved.Tasks) != 2 {
-		t.Fatalf("Expected active and queued tasks, got %d", len(saved.Tasks))
+	want := []types.Task{
+		{Offset: 10 * types.AlignSize, Length: 6 * types.AlignSize},
+		{Offset: downloaded, Length: 6 * types.AlignSize},
 	}
-	if saved.Tasks[0].Offset != 600 || saved.Tasks[0].Length != 400 {
-		t.Errorf("active remaining task = %+v, want offset=600 length=400", saved.Tasks[0])
+	if !slices.Equal(saved.Tasks, want) {
+		t.Errorf("saved tasks = %+v, want %+v", saved.Tasks, want)
 	}
+	if saved.Downloaded != downloaded {
+		t.Errorf("saved downloaded bytes = %d, want %d", saved.Downloaded, downloaded)
+	}
+}
 
+func TestResumeRebuildsBitmapForCurrentConnectionLimit(t *testing.T) {
+	const size = int64(128 * 1024 * 1024)
+	for _, limits := range [][2]int{{1, 8}, {8, 1}} {
+		t.Run(fmt.Sprintf("%d_to_%d", limits[0], limits[1]), func(t *testing.T) {
+			oldRuntime := &types.RuntimeConfig{MaxConnectionsPerDownload: limits[0]}
+			state := progress.New("resume-map", size)
+			d := &ConcurrentDownloader{State: state, Runtime: oldRuntime}
+			oldChunkSize := d.determineChunkSize(size, d.getInitialConnections(size))
+			state.InitBitmap(size, oldChunkSize)
+			bitmap, _, _, _, _ := state.GetBitmapSnapshot(false)
+			saved := &types.DownloadRecord{
+				TotalSize: size, Downloaded: size / 4,
+				ActualChunkSize: oldChunkSize, ChunkBitmap: bitmap,
+				Tasks: []types.Task{{Offset: size / 4, Length: size * 3 / 4}},
+			}
+			d.Runtime = &types.RuntimeConfig{MaxConnectionsPerDownload: limits[1]}
+			conns := d.getInitialConnections(d.getEffectiveSizeForWorkers(size, saved, true))
+			chunkSize := d.determineChunkSize(size, conns)
+			state.InitBitmap(size, chunkSize)
+			tasks, err := d.setupTasks("", size, chunkSize, conns, nil, saved, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, width, _, actualChunkSize, _ := state.GetBitmapSnapshot(false)
+			if actualChunkSize != chunkSize || width != int((size-1)/chunkSize+1) {
+				t.Fatalf("layout = %d chunks of %d bytes, want chunk size %d", width, actualChunkSize, chunkSize)
+			}
+			if got := state.Bytes.VerifiedProgress.Load(); got != size/4 {
+				t.Fatalf("verified progress = %d, want %d", got, size/4)
+			}
+			if len(tasks) != 1 || tasks[0] != saved.Tasks[0] {
+				t.Fatalf("remaining ranges changed: %v", tasks)
+			}
+		})
+	}
+}
+
+func TestResumeChangedLayoutPreservesCompletedBitmapRanges(t *testing.T) {
+	const size int64 = 100
+	state := progress.New("resume-overlap", size)
+	state.InitBitmap(size, 25)
+	d := &ConcurrentDownloader{State: state}
+	saved := &types.DownloadRecord{TotalSize: size, ActualChunkSize: 20, ChunkBitmap: []byte{byte(types.ChunkCompleted)}, Tasks: []types.Task{{Offset: 0, Length: 100}}}
+	tasks, err := d.setupTasks("", size, 25, 1, nil, saved, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 1 || tasks[0] != (types.Task{Offset: 20, Length: 80}) {
+		t.Fatalf("remaining tasks = %v", tasks)
+	}
+	if got := state.Bytes.VerifiedProgress.Load(); got != 20 {
+		t.Fatalf("verified progress = %d, want 20", got)
+	}
 }
