@@ -36,7 +36,6 @@ func (b *BitmapTracker) InitBitmap(totalSize, chunkSize int64) {
 	}
 	if b.initLayout(totalSize, chunkSize) {
 		b.completedRanges = []types.Task{}
-		b.chunkProgress = make([]int64, len(b.chunkStatus))
 	}
 }
 
@@ -52,6 +51,11 @@ func (b *BitmapTracker) initLayout(totalSize, chunkSize int64) bool {
 	b.totalSize = totalSize
 	b.actualChunkSize = chunkSize
 	b.chunkStatus = make([]types.ChunkStatus, width)
+	if len(b.chunkProgress) == width {
+		clear(b.chunkProgress)
+	} else {
+		b.chunkProgress = make([]int64, width)
+	}
 	return true
 }
 
@@ -67,9 +71,6 @@ func (b *BitmapTracker) RestoreBitmap(totalSize int64, bitmap []byte, chunkSize 
 	for i := range min(len(b.chunkStatus), len(bitmap)*4) {
 		status := (bitmap[i/4] >> ((i % 4) * 2)) & 3
 		b.chunkStatus[i] = types.ChunkStatus(status)
-	}
-	if len(b.chunkProgress) != len(b.chunkStatus) {
-		b.chunkProgress = make([]int64, len(b.chunkStatus))
 	}
 }
 

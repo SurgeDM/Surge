@@ -35,6 +35,19 @@ func TestBitmapTracker_InitAndSnapshot(t *testing.T) {
 	}
 }
 
+func TestRestoreBitmapDropsPreviousChunkProgress(t *testing.T) {
+	var tracker BitmapTracker
+	tracker.InitBitmap(100, 100)
+	tracker.UpdateChunkStatus(0, 60, types.ChunkCompleted)
+
+	// A legacy snapshot can omit byte counts even when the layout is unchanged.
+	tracker.RestoreBitmap(100, []byte{0}, 100)
+	_, _, _, _, counts := tracker.GetBitmapSnapshot(true)
+	if counts[0] != 0 || tracker.GetCompletedRanges() != nil {
+		t.Fatalf("restored pending chunk retained counts %v or exact ranges", counts)
+	}
+}
+
 func TestBitmapTracker_UpdateChunkStatus(t *testing.T) {
 	bt := &BitmapTracker{}
 	totalSize := int64(1000)
