@@ -1,7 +1,6 @@
 package clipboard
 
 import (
-	"regexp"
 	"strings"
 
 	"github.com/atotto/clipboard"
@@ -20,27 +19,60 @@ func Write(text string) error {
 	return clipboardWriteAll(text)
 }
 
-// ParseCurl parses a standard cURL command string into a URL and headers.
+// ParseCurl extracts the first HTTP(S) URL and request headers from a copied cURL command.
 func ParseCurl(text string) (string, map[string]string) {
 	headers := make(map[string]string)
-	text = strings.TrimSpace(text)
-	if !strings.HasPrefix(text, "curl ") {
+	args, ok := strings.CutPrefix(strings.TrimSpace(text), "curl ")
+	if !ok {
 		return "", headers
 	}
 
-	headerRe := regexp.MustCompile(`(?:-H|--header)\s+(?:'([^:]+):\s*([^']+)'|"([^:]+):\s*([^"]+)")`)
-	for _, m := range headerRe.FindAllStringSubmatch(text, -1) {
-		if m[1] != "" {
-			headers[strings.TrimSpace(m[1])] = strings.TrimSpace(m[2])
-		} else if m[3] != "" {
-			headers[strings.TrimSpace(m[3])] = strings.TrimSpace(m[4])
+	var url string
+	for args != "" {
+		var arg string
+		arg, args = nextCurlArg(args)
+		if arg == "-H" || arg == "--header" {
+			arg, args = nextCurlArg(args)
+			if name, value, ok := strings.Cut(arg, ":"); ok {
+				headers[strings.TrimSpace(name)] = strings.TrimSpace(value)
+			}
+			continue
+		}
+		if url == "" && (strings.HasPrefix(arg, "http://") || strings.HasPrefix(arg, "https://")) {
+			url = arg
 		}
 	}
+	return url, headers
+}
 
-	textWithoutHeaders := headerRe.ReplaceAllString(text, "")
-	urlRe := regexp.MustCompile(`(?:^|\s)['"]?(https?://[^'"\s]+)['"]?`)
-	if match := urlRe.FindStringSubmatch(textWithoutHeaders); len(match) > 1 {
-		return match[1], headers
+// nextCurlArg reads one argument without evaluating shell expressions.
+func nextCurlArg(args string) (string, string) {
+	args = strings.TrimLeft(args, " \t\r\n")
+	var word strings.Builder
+	var quote byte
+	for i := 0; i < len(args); i++ {
+		c := args[i]
+		switch {
+		case c == '\\' && quote != '\'' && i+1 < len(args):
+			i++
+			if args[i] == '\n' {
+				continue
+			}
+			if quote == '"' && !strings.ContainsRune("\\\"$`", rune(args[i])) {
+				word.WriteByte('\\')
+			}
+			word.WriteByte(args[i])
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote != 0:
+			word.WriteByte(c)
+		case c == '\'' || c == '"':
+			quote = c
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			return word.String(), args[i+1:]
+		default:
+			word.WriteByte(c)
+		}
 	}
-	return "", headers
+	return word.String(), ""
 }
