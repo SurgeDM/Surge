@@ -945,28 +945,36 @@ func UpdateRateLimit(id string, rate int64) error {
 	return saveMasterListLocked(list)
 }
 
-// UpdateDefaultRateLimit updates the inherited rate limit of a download
-// only if the download does not have a user-set override.
-func UpdateDefaultRateLimit(id string, rate int64) error {
+// UpdateDefaultRateLimits persists inherited limits in one master-list write.
+// Admission may still be in progress, and an override may have been set since
+// the scheduler snapshot. Only update matching records that still inherit.
+func UpdateDefaultRateLimits(ids map[string]struct{}, rate int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	masterMu.Lock()
 	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return types.ErrMoving
-	}
+
 	list, err := loadMasterListUnlocked()
 	if err != nil {
 		return err
 	}
-	for i, e := range list.Downloads {
-		if e.ID == id {
-			if e.RateLimitSet {
-				return nil // user override takes precedence, no write needed
-			}
-			list.Downloads[i].RateLimit = rate
-			return saveMasterListLocked(list)
+	changed := false
+	for i := range list.Downloads {
+		entry := &list.Downloads[i]
+		if _, ok := ids[entry.ID]; !ok || entry.RateLimitSet || entry.RateLimit == rate {
+			continue
 		}
+		if movingDownloads[entry.ID] {
+			return fmt.Errorf("%w: %s", types.ErrMoving, entry.ID)
+		}
+		entry.RateLimit = rate
+		changed = true
 	}
-	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
+	if !changed {
+		return nil
+	}
+	return saveMasterListLocked(list)
 }
 
 // ClearRateLimit removes a download-specific rate limit override.

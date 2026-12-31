@@ -1209,11 +1209,38 @@ func TestValidateIntegrity_SkipsLegacyInvalidID(t *testing.T) {
 	}
 }
 
+func TestUpdateDefaultRateLimitsCommitsTogetherAndHonorsOverrides(t *testing.T) {
+	setupTestDB(t)
+	for _, id := range []string{"first", "second", "override", "inactive"} {
+		if err := AddToMasterList(types.DownloadRecord{ID: id, RateLimit: 512, RateLimitSet: id == "override"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := map[string]struct{}{"first": {}, "second": {}, "override": {}, "removed": {}}
+	movingDownloads["second"] = true
+	err := UpdateDefaultRateLimits(ids, 1024)
+	delete(movingDownloads, "second")
+	if !errors.Is(err, types.ErrMoving) {
+		t.Fatalf("expected move conflict, got %v", err)
+	}
+	if first, err := GetDownload("first"); err != nil || first == nil || first.RateLimit != 512 {
+		t.Fatalf("partial batch persisted: %+v, %v", first, err)
+	}
+	if err := UpdateDefaultRateLimits(ids, 1024); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]int64{"first": 1024, "second": 1024, "override": 512, "inactive": 512} {
+		if got, err := GetDownload(id); err != nil || got == nil || got.RateLimit != want {
+			t.Fatalf("rate for %s: %+v, %v, want %d", id, got, err, want)
+		}
+	}
+}
+
 func TestInsertToMasterList_SerializesRateCaptureWithDefaultWrites(t *testing.T) {
 	setupTestDB(t)
 	const id = "reservation"
-	if err := UpdateDefaultRateLimit(id, 8192); !errors.Is(err, types.ErrNotFound) {
-		t.Fatalf("update before admission returned %v, want ErrNotFound", err)
+	if err := UpdateDefaultRateLimits(map[string]struct{}{id: {}}, 8192); err != nil {
+		t.Fatalf("update before admission: %v", err)
 	}
 	if err := InsertToMasterList(context.Background(), types.DownloadRecord{
 		ID: id, Status: "queued", RateLimit: 4096,
