@@ -5,9 +5,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/SurgeDM/Surge/internal/types"
+	"github.com/SurgeDM/Surge/internal/utils"
 )
 
 func TestNetworkPool_ClientSessionCache_SharedAcrossPoolKeys(t *testing.T) {
@@ -84,6 +88,37 @@ func assertHTTP2Disabled(t *testing.T, tr *http.Transport) {
 	}
 	if tr.DialContext == nil {
 		t.Error("expected custom DialContext")
+	}
+}
+
+func TestNetworkPool_LogsOmitProxySecrets(t *testing.T) {
+	dir := t.TempDir()
+	utils.ConfigureDebug(dir)
+	defer utils.CloseDebug()
+
+	pool := &NetworkPool{}
+	defer pool.CloseAll()
+	tr := pool.AcquireTransport("http://alice:password@proxy.example/private?token=secret", "", 0)
+	pool.ReleaseTransport(tr)
+
+	logs, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("expected one debug log, got %v, err=%v", logs, err)
+	}
+	data, err := os.ReadFile(logs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(data)
+	for _, action := range []string{"AcquireTransport", "ReleaseTransport"} {
+		if !strings.Contains(log, action) {
+			t.Errorf("missing %s log", action)
+		}
+	}
+	for _, secret := range []string{"alice", "password", "private", "secret"} {
+		if strings.Contains(log, secret) {
+			t.Errorf("pool log contains %q", secret)
+		}
 	}
 }
 

@@ -78,7 +78,9 @@ func (p *NetworkPool) AcquireTransport(proxyURL, customDNS string, maxConns int)
 	}
 
 	lease.refs++
-	utils.Debug("NetworkPool: AcquireTransport (key=%+v, refs=%d)", key, lease.refs)
+	if utils.IsLoggingEnabled() {
+		utils.Debug("NetworkPool: AcquireTransport (proxy host=%s, refs=%d)", utils.URLHostForLog(key.proxyURL), lease.refs)
+	}
 
 	return lease.transport
 }
@@ -102,7 +104,9 @@ func (p *NetworkPool) ReleaseTransport(t *http.Transport) {
 	if lease.refs < 0 {
 		lease.refs = 0
 	}
-	utils.Debug("NetworkPool: ReleaseTransport (key=%+v, refs=%d)", lease.key, lease.refs)
+	if utils.IsLoggingEnabled() {
+		utils.Debug("NetworkPool: ReleaseTransport (proxy host=%s, refs=%d)", utils.URLHostForLog(lease.key.proxyURL), lease.refs)
+	}
 
 	if lease.refs == 0 {
 		lease.timerGen++
