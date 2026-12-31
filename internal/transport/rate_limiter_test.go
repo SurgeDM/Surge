@@ -121,6 +121,38 @@ func TestMultiLimiterCancellationRefundsOnlyChargedBuckets(t *testing.T) {
 	})
 }
 
+func TestMultiLimiterCancellationAfterRateChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		firstRate int64
+		want      int64
+	}{
+		{"disable then re-enable", 0, 0},
+		{"positive rate changes", 2, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				global := NewRateLimiter(1, 10)
+				download := NewRateLimiter(1, 0)
+				limiter := NewMultiLimiter(global, download)
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() { done <- limiter.WaitN(ctx, 10) }()
+				synctest.Wait() // The global charge is held while the download waits.
+				global.SetRate(tc.firstRate, tc.firstRate*10)
+				global.SetRate(3, 30)
+				cancel()
+				if err := <-done; err != context.Canceled {
+					t.Fatalf("WaitN returned %v, want context.Canceled", err)
+				}
+				if global.tokens != tc.want {
+					t.Fatalf("global tokens after cancellation = %d, want %d", global.tokens, tc.want)
+				}
+			})
+		})
+	}
+}
+
 func TestRateLimiterRefillAcrossRateChange(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		limiter := NewRateLimiter(10, 2)

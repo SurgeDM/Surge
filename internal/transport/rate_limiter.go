@@ -20,6 +20,7 @@ type RateLimiter struct {
 	tokens     int64
 	bucketSize int64
 	lastRefill time.Time
+	generation uint64
 	mu         sync.Mutex
 	wakeCh     chan struct{}
 }
@@ -42,11 +43,15 @@ func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
 	return err
 }
 
-// waitN reports whether this call debited tokens. A later rate change can
-// happen before another limiter finishes waiting.
-func (r *RateLimiter) waitN(ctx context.Context, n int64) (bool, error) {
+// A charge can be refunded while the same bucket remains enabled.
+type tokenCharge struct {
+	limiter    *RateLimiter
+	generation uint64
+}
+
+func (r *RateLimiter) waitN(ctx context.Context, n int64) (tokenCharge, error) {
 	if n <= 0 {
-		return false, nil
+		return tokenCharge{}, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -58,7 +63,7 @@ func (r *RateLimiter) waitN(ctx context.Context, n int64) (bool, error) {
 
 		if r.rate <= 0 {
 			r.mu.Unlock()
-			return false, nil
+			return tokenCharge{}, nil
 		}
 
 		bucketCap := r.bucketSize
@@ -76,8 +81,9 @@ func (r *RateLimiter) waitN(ctx context.Context, n int64) (bool, error) {
 		r.tokens = min(r.tokens, bucketCap)
 		if r.tokens >= n {
 			r.tokens -= n
+			charge := tokenCharge{limiter: r, generation: r.generation}
 			r.mu.Unlock()
-			return true, nil
+			return charge, nil
 		}
 
 		firstLoop = false
@@ -108,7 +114,7 @@ func (r *RateLimiter) waitN(ctx context.Context, n int64) (bool, error) {
 				default:
 				}
 			}
-			return false, ctx.Err()
+			return tokenCharge{}, ctx.Err()
 		case <-wakeCh:
 			if !timer.Stop() {
 				select {
@@ -168,7 +174,9 @@ func (r *RateLimiter) SetRate(rate int64, bucketSize int64) {
 	r.rate = rate
 	r.bucketSize = bucketSize
 
-	if rate == 0 {
+	if rate <= 0 {
+		// Disabling clears outstanding charges even if the limit is re-enabled.
+		r.generation++
 		r.tokens = 0
 	} else if r.tokens > bucketSize {
 		r.tokens = bucketSize
@@ -193,14 +201,18 @@ func (r *RateLimiter) wakeWaitersLocked() {
 	r.wakeCh = make(chan struct{})
 }
 
+// Refund returns tokens directly to the current bucket.
 func (r *RateLimiter) Refund(n int64) {
+	r.refund(n, nil)
+}
+
+func (r *RateLimiter) refund(n int64, generation *uint64) {
 	if n <= 0 {
 		return
 	}
 	r.mu.Lock()
-	// Disabling the limit clears the bucket, including outstanding charges.
-	if r.rate <= 0 {
-		r.mu.Unlock()
+	defer r.mu.Unlock()
+	if r.rate <= 0 || (generation != nil && *generation != r.generation) {
 		return
 	}
 	r.tokens += n
@@ -208,5 +220,4 @@ func (r *RateLimiter) Refund(n int64) {
 		r.tokens = r.bucketSize
 	}
 	r.wakeWaitersLocked()
-	r.mu.Unlock()
 }
