@@ -963,7 +963,6 @@ func (p *Scheduler) worker() {
 		}
 		ad.running.Store(true)
 
-		ad.config = qt.cfg
 		delete(p.queued, id)
 		p.removeQueueOrderLocked(id)
 		p.downloads[id] = ad
@@ -1043,105 +1042,89 @@ func (p *Scheduler) worker() {
 			delete(p.downloads, id)
 
 			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) {
-				qt.retries++
-				retryDelay := time.Second * time.Duration(qt.retries)
-				qt.retryAt = time.Now().Add(retryDelay)
-				qt.inFlight = true // Keep in-flight while sending progress outside lock
-				qt.cfg = localCfg
-				p.queued[localCfg.ID] = qt
-
-				p.removeQueueOrderLocked(localCfg.ID)
-				p.queueOrder = append(p.queueOrder, localCfg.ID)
-
-				p.publishFailureLocked(localCfg.ProgressCh, types.DownloadEvent{
-					Type:         types.EventQueued,
-					DownloadID:   localCfg.ID,
-					Filename:     localCfg.Filename,
-					URL:          localCfg.URL,
-					DestPath:     localCfg.DestPath,
-					Mirrors:      localCfg.Mirrors,
-					RateLimit:    localCfg.RateLimit,
-					RateLimitSet: localCfg.RateLimitSet,
-					Workers:      localCfg.Runtime.GetWorkers(),
-					MinChunkSize: localCfg.Runtime.GetMinChunkSize(),
-				})
-
-				// The entry must still be this task, not a same-ID replacement.
-				if current, ok := p.queued[localCfg.ID]; ok && current == qt {
-					qt.inFlight = false
-
-					now := time.Now()
-					var earliestPending time.Time
-					for _, qid := range p.queueOrder {
-						if t, ok := p.queued[qid]; ok && !t.inFlight && !t.retryAt.IsZero() {
-							if t.retryAt.After(now) {
-								if earliestPending.IsZero() || t.retryAt.Before(earliestPending) {
-									earliestPending = t.retryAt
-								}
-							}
-						}
-					}
-					p.armRetryTimerLocked(earliestPending)
-				} else {
-					// GracefulShutdown or Cancel removed it while we were unlocked.
-					// Since we were in-flight, they didn't decrement wg, so we must.
-					p.wg.Done()
-				}
-				p.taskCond.Broadcast()
+				p.requeueLocked(qt, localCfg)
 				p.mu.Unlock()
 				continue
 			}
 
-			// All retries exhausted (or error is permanent/canceled): collect event
-			// metadata under the lock, then send outside it so a full progress
-			// channel cannot block the scheduler mutex.
+			delete(p.downloadLimiters, id)
 			// A transport timeout can match DeadlineExceeded while the worker context is still live.
 			isCancel := ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
-			var errEvent *types.DownloadEvent
-			if !isCancel && localCfg.ProgressCh != nil {
-				var finalDestPath string
-				var finalFilename string
-				if localCfg.ProgressState != nil {
-					p := progress.CfgProgress(&localCfg)
-					finalDestPath = p.GetDestPath()
-					finalFilename = p.GetFilename()
+			if !isCancel {
+				if state := progress.CfgProgress(&localCfg); state != nil {
+					state.SetError(err)
 				}
-				if finalDestPath == "" {
-					finalDestPath = resolveDestPath(&localCfg)
+				if localCfg.ProgressCh != nil {
+					p.publishFailureLocked(localCfg.ProgressCh, failureEvent(&localCfg, err))
 				}
-				if finalFilename == "" {
-					finalFilename = localCfg.Filename
-				}
-				errEvent = &types.DownloadEvent{Artifact: localCfg.Artifact,
-					Type:       types.EventError,
-					DownloadID: localCfg.ID,
-					Filename:   finalFilename,
-					DestPath:   finalDestPath,
-					Err:        err,
-				}
-				if localCfg.ProgressState != nil {
-					errEvent.Downloaded = progress.CfgProgress(&localCfg).Bytes.Downloaded.Load()
-					if pending := progress.CfgProgress(&localCfg).TakePendingResumeState(); pending != nil {
-						errEvent.State = pending
-						if pending.Downloaded > 0 {
-							errEvent.Downloaded = pending.Downloaded
-						}
-					}
-				}
-			}
-
-			if !isCancel && localCfg.ProgressState != nil {
-				progress.CfgProgress(&localCfg).SetError(err)
-			}
-			delete(p.downloadLimiters, id)
-			if errEvent != nil {
-				p.publishFailureLocked(localCfg.ProgressCh, *errEvent)
 			}
 			p.mu.Unlock()
 		}
-		// If paused, we keep it in downloads map for potential resume
 		p.wg.Done()
 	}
+}
+
+// requeueLocked transfers the worker's wait-group count to the queued attempt.
+// publishFailureLocked releases p.mu while sending, so recheck ownership afterwards.
+func (p *Scheduler) requeueLocked(qt *queuedTask, cfg types.DownloadRecord) {
+	qt.retries++
+	retryDelay := time.Second * time.Duration(qt.retries)
+	qt.retryAt = time.Now().Add(retryDelay)
+	qt.inFlight = true // Keep in-flight while sending progress outside lock
+	qt.cfg = cfg
+	p.queued[cfg.ID] = qt
+
+	p.removeQueueOrderLocked(cfg.ID)
+	p.queueOrder = append(p.queueOrder, cfg.ID)
+
+	p.publishFailureLocked(cfg.ProgressCh, types.DownloadEvent{
+		Type:         types.EventQueued,
+		DownloadID:   cfg.ID,
+		Filename:     cfg.Filename,
+		URL:          cfg.URL,
+		DestPath:     cfg.DestPath,
+		Mirrors:      cfg.Mirrors,
+		RateLimit:    cfg.RateLimit,
+		RateLimitSet: cfg.RateLimitSet,
+		Workers:      cfg.Runtime.GetWorkers(),
+		MinChunkSize: cfg.Runtime.GetMinChunkSize(),
+	})
+
+	// The entry must still be this task, not a same-ID replacement.
+	if current, ok := p.queued[cfg.ID]; ok && current == qt {
+		qt.inFlight = false
+	} else {
+		// GracefulShutdown or Cancel removed it while we were unlocked.
+		// Since we were in-flight, they didn't decrement wg, so we must.
+		p.wg.Done()
+	}
+
+	// The next idle worker computes the earliest retry deadline in waitForTask.
+	p.taskCond.Broadcast()
+}
+
+func failureEvent(cfg *types.DownloadRecord, err error) types.DownloadEvent {
+	event := types.DownloadEvent{
+		Type: types.EventError, DownloadID: cfg.ID, Artifact: cfg.Artifact, Err: err,
+	}
+	if state := progress.CfgProgress(cfg); state != nil {
+		event.DestPath = state.GetDestPath()
+		event.Filename = state.GetFilename()
+		event.Downloaded = state.Bytes.Downloaded.Load()
+		if pending := state.TakePendingResumeState(); pending != nil {
+			event.State = pending
+			if pending.Downloaded > 0 {
+				event.Downloaded = pending.Downloaded
+			}
+		}
+	}
+	if event.DestPath == "" {
+		event.DestPath = resolveDestPath(cfg)
+	}
+	if event.Filename == "" {
+		event.Filename = cfg.Filename
+	}
+	return event
 }
 
 func sendPausedFallback(ch chan<- types.DownloadEvent, cfg *types.DownloadRecord, runErr error, doneCh <-chan struct{}) {

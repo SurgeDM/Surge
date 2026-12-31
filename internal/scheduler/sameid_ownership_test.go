@@ -314,6 +314,9 @@ func TestScheduler_PausePreservesBlockedErrorSnapshot(t *testing.T) {
 		if ev.Type != types.EventError || ev.Err == nil || ev.State != snapshot || ev.Downloaded != 400 {
 			t.Fatalf("expected terminal error with the pending snapshot, got %+v", ev)
 		}
+		if state.TakePendingResumeState() != nil {
+			t.Fatal("published error left a pending snapshot")
+		}
 		if result := <-paused; !result.Found || result.QueuedConfig != nil {
 			t.Fatalf("Pause would synthesize a paused event: %+v", result)
 		}
