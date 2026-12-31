@@ -330,7 +330,11 @@ func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
 	cfg.ChunkBitmap = nil
 	cfg.Downloaded = 0
 	if state := progress.CfgProgress(cfg); state != nil {
-		state.SessionReset()
+		// We are restarting the same download. SessionReset would also
+		// clear a pause requested while the checkpoint was being saved.
+		state.ResetCoverage()
+		state.Session.SessionReset()
+		state.TakePendingResumeState()
 	}
 	return nil
 }
