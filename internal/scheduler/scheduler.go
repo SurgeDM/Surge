@@ -1330,24 +1330,23 @@ func (p *Scheduler) GetStatus(id string) *types.DownloadStatus {
 // GracefulShutdown pauses all downloads and waits for them to save state
 func (p *Scheduler) GracefulShutdown() {
 	p.shutdownOnce.Do(func() {
-		p.PauseAll()
-
-		// Discard all queued-but-not-yet-started downloads so that idle workers
-		// do not pick them up and begin downloading after shutdown is initiated.
-		// Workers already guard against this with the p.queued check at loop entry,
-		// so clearing the map here is sufficient; draining taskChan is belt-and-suspenders.
+		// Close admission and invalidate outstanding claims before PauseAll
+		// snapshots active owners. A worker must fall on one side of this lock.
 		p.mu.Lock()
+		p.isShuttingDown = true
 		p.armRetryTimerLocked(time.Time{})
 		for id, qt := range p.queued {
 			delete(p.queued, id)
+			delete(p.downloadLimiters, id)
 			if !qt.inFlight {
 				p.wg.Done()
 			}
 		}
 		p.queueOrder = nil
-		p.isShuttingDown = true
 		p.taskCond.Broadcast()
 		p.mu.Unlock()
+
+		p.PauseAll()
 
 		// Wait for any downloads in "Pausing" state to finish transitioning
 		// This ensures we don't exit while a database write is pending/active

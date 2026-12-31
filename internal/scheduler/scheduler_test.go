@@ -518,6 +518,23 @@ func TestScheduler_Cancel_QueuedDownload_RemovesFromQueueAndReturnsResult(t *tes
 // or types. Tests for pool-level extraction live below; LifecycleManager integration
 // tests live in internal/processing/manager_test.go (see TestLifecycleManager_Cancel_NotFound).
 
+func TestShutdownClosesAdmissionBeforePausingWorkers(t *testing.T) {
+	state := progress.New("active", 100)
+	pool := newTestSchedulerWithoutWorkers(map[string]types.DownloadRecord{
+		"active": {ID: "active", ProgressState: state},
+	})
+	pool.downloads["active"].cancel = func() {
+		state.SetPausing(false)
+		if pool.Add(types.DownloadRecord{ID: "late"}) {
+			t.Error("accepted work after the shutdown pause sweep began")
+		}
+	}
+	pool.GracefulShutdown()
+	if !state.IsPaused() {
+		t.Fatal("active worker missed the shutdown pause")
+	}
+}
+
 func TestScheduler_GracefulShutdown_PausesAll(t *testing.T) {
 	ch := make(chan types.DownloadEvent, 10)
 	pool := New(ch, 3)
