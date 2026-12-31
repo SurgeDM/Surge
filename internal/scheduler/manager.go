@@ -74,42 +74,10 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		cfg.Runtime = types.DefaultRuntimeConfig()
 	}
 	// Engine expects cfg.OutputPath and cfg.Filename to be fully resolved by the processing layer
-	destPath := cfg.OutputPath
 	finalFilename := cfg.Filename
-	finalDestPath := filepath.Join(destPath, finalFilename)
-
-	// Local mirrors slice to avoid modifying config (race condition)
-	mirrors := append([]string(nil), cfg.Mirrors...)
-
-	// Check if this is a resume (explicitly marked by TUI)
-	var savedState *types.DownloadRecord
-
+	finalDestPath := filepath.Join(cfg.OutputPath, finalFilename)
 	if cfg.IsResume && cfg.DestPath != "" {
-		savedState = cfg
-
-		// Restore mirrors from state if found
-		if savedState != nil && len(savedState.Mirrors) > 0 {
-			// Create map of existing mirrors to avoid duplicates
-			existing := make(map[string]bool)
-			for _, m := range mirrors {
-				existing[m] = true
-			}
-
-			// Add restored mirrors
-			for _, m := range savedState.Mirrors {
-				if !existing[m] {
-					mirrors = append(mirrors, m)
-					existing[m] = true
-				}
-			}
-			utils.Debug("Restored %d mirrors from state", len(savedState.Mirrors))
-		}
-	}
-	isResume := cfg.IsResume && savedState != nil && savedState.DestPath != ""
-
-	if isResume {
-		// Resume: use saved destination path directly (don't generate new unique name)
-		finalDestPath = savedState.DestPath
+		finalDestPath = cfg.DestPath
 		finalFilename = filepath.Base(finalDestPath)
 		utils.Debug("Resuming download, using saved destPath: %s", finalDestPath)
 	}
@@ -177,7 +145,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	if useConcurrent {
 		utils.Debug("Using concurrent downloader")
 
-		// We probe all candidate mirrors (mirrors) to filter out invalid ones
+		mirrors := append([]string(nil), cfg.Mirrors...)
 		var activeMirrors []string
 		if len(mirrors) > 0 {
 			utils.Debug("Probing %d mirrors", len(mirrors))
@@ -217,13 +185,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 			effectiveTotalSize = d.TotalSize
 		}
 
-		var downloaded int64
-		if progState != nil {
-			downloaded = progState.Bytes.Downloaded.Load()
-		}
-
-		// Only confirmed lack of range support warrants restarting from byte zero.
-		if shouldFallbackToSingle(downloadErr, downloaded) {
+		if shouldFallbackToSingle(downloadErr) {
 			utils.Debug("Concurrent download failed: %v - falling back to single-threaded", downloadErr)
 			useConcurrent = false // Trigger sequential block below
 			if err := resetForSingle(cfg, finalDestPath); err != nil {
@@ -375,23 +337,12 @@ func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
 
 // shouldFallbackToSingle permits a restart only for confirmed range rejection.
 // Pause, cancellation and disk-full errors take precedence in joined errors.
-func shouldFallbackToSingle(downloadErr error, downloaded int64) bool {
-	if downloadErr == nil {
-		return false
-	}
-	if errors.Is(downloadErr, types.ErrPaused) {
-		return false
-	}
-	if errors.Is(downloadErr, context.Canceled) || errors.Is(downloadErr, context.DeadlineExceeded) {
-		return false
-	}
-	if types.IsInsufficientDiskSpace(downloadErr) {
-		return false
-	}
-	if errors.Is(downloadErr, types.ErrRangeUnsupported) {
-		return true
-	}
-	return false
+func shouldFallbackToSingle(err error) bool {
+	return errors.Is(err, types.ErrRangeUnsupported) &&
+		!errors.Is(err, types.ErrPaused) &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!types.IsInsufficientDiskSpace(err)
 }
 
 // Download is the CLI entry point (non-TUI) - convenience wrapper
