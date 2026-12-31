@@ -1095,7 +1095,8 @@ func (p *Scheduler) worker() {
 			// All retries exhausted (or error is permanent/canceled): collect event
 			// metadata under the lock, then send outside it so a full progress
 			// channel cannot block the scheduler mutex.
-			isCancel := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+			// A transport timeout can match DeadlineExceeded while the worker context is still live.
+			isCancel := ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 			var errEvent *types.DownloadEvent
 			if !isCancel && localCfg.ProgressCh != nil {
 				var finalDestPath string

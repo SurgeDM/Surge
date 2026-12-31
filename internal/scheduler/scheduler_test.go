@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -1468,4 +1469,47 @@ func BenchmarkProgressSourcesWithLargeQueue(b *testing.B) {
 			pool.RunningTransfers()
 		}
 	})
+}
+
+type deadlineLimiter struct{}
+
+func (deadlineLimiter) WaitN(context.Context, int64) error {
+	return fmt.Errorf("transfer timed out: %w", context.DeadlineExceeded)
+}
+
+func TestWorkerReportsDeadlineWithLiveContext(t *testing.T) {
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("body"))
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file")+types.IncompleteSuffix, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan types.DownloadEvent, 8)
+	pool := New(ch, 1)
+	defer pool.GracefulShutdown()
+	if !pool.Add(types.DownloadRecord{
+		ID: "timeout", URL: server.URL, OutputPath: dir, Filename: "file",
+		ProgressState: progress.New("timeout", 0), Limiter: deadlineLimiter{},
+	}) {
+		t.Fatal("admission refused")
+	}
+	pool.wg.Wait()
+	close(ch)
+	var failures int
+	for event := range ch {
+		switch event.Type {
+		case types.EventQueued:
+			t.Fatal("unexpected retry after deadline")
+		case types.EventError:
+			failures++
+			if !errors.Is(event.Err, context.DeadlineExceeded) {
+				t.Fatalf("unexpected failure: %v", event.Err)
+			}
+		}
+	}
+	if failures != 1 {
+		t.Fatalf("got %d terminal errors, want one", failures)
+	}
 }
