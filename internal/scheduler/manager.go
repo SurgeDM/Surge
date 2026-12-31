@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/probe"
@@ -63,52 +61,6 @@ func sendCompletion(ch chan<- types.DownloadEvent, msg types.DownloadEvent, mana
 	defer func() { _ = recover() }()
 	ch <- msg
 	return true
-}
-
-// uniqueFilePath returns a unique file path by appending (1), (2), etc. if the file exists
-func uniqueFilePath(path string) string {
-	// Check if file exists (both final and incomplete)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		if _, err := os.Stat(path + types.IncompleteSuffix); os.IsNotExist(err) {
-			return path // Neither exists, use original
-		}
-	}
-
-	// File exists, generate unique name
-	dir := filepath.Dir(path)
-	ext := filepath.Ext(path)
-	name := strings.TrimSuffix(filepath.Base(path), ext)
-
-	// Check if name already has a counter like "file(1)"
-	base := name
-	counter := 1
-
-	// Clean name to ensure parsing works even with trailing spaces
-	cleanName := strings.TrimSpace(name)
-	if len(cleanName) > 3 && cleanName[len(cleanName)-1] == ')' {
-		if openParen := strings.LastIndexByte(cleanName, '('); openParen != -1 {
-			// Try to parse number between parens
-			numStr := cleanName[openParen+1 : len(cleanName)-1]
-			if num, err := strconv.Atoi(numStr); err == nil && num > 0 {
-				base = cleanName[:openParen]
-				// Parsing "file (1)" -> "file " preserves original whitespace.
-				counter = num + 1
-			}
-		}
-	}
-
-	for i := 0; i < 100; i++ { // Try next 100 numbers
-		candidate := filepath.Join(dir, fmt.Sprintf("%s(%d)%s", base, counter+i, ext))
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			if _, err := os.Stat(candidate + types.IncompleteSuffix); os.IsNotExist(err) {
-				return candidate
-			}
-		}
-	}
-
-	// Fallback: if all 100 numbered candidates are taken, return an empty string so
-	// callers can detect the failure rather than silently receiving a conflicting path.
-	return ""
 }
 
 // RunDownload is the main entry point for downloads executed by the Engine pool
