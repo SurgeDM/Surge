@@ -28,6 +28,7 @@ func newTestSchedulerWithoutWorkers(configs map[string]types.DownloadRecord) *Sc
 	p := &Scheduler{
 		downloads:        downloads,
 		queued:           make(map[string]*queuedTask),
+		globalLimiter:    transport.NewRateLimiter(0, 0),
 		downloadLimiters: make(map[string]*transport.RateLimiter),
 		publishing:       make(map[string]*pendingPublication),
 		progressDone:     make(chan struct{}),
