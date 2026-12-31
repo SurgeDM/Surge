@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,7 +49,7 @@ func TestRemoteAddPreservesRequestID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer svc.Shutdown()
+	t.Cleanup(func() { _ = svc.Shutdown() })
 	id, err := svc.Add("https://example.org/file", ".", "", nil, nil, false, 0, 0)
 	if err != nil || id != "generated" {
 		t.Fatalf("Add returned %q, %v", id, err)
@@ -115,6 +116,74 @@ func TestRemoteDownloadService_RejectsNullSetting(t *testing.T) {
 	t.Cleanup(func() { _ = svc.Shutdown() })
 	if _, err := svc.GetSettings(); err == nil {
 		t.Fatal("expected null remote setting to be rejected")
+	}
+}
+
+func TestRemoteResumeBatch(t *testing.T) {
+	ids := []string{"one", "two", "one"}
+	for _, tc := range []struct {
+		name string
+		code int
+		body string
+		want []string
+	}{
+		{"ordered duplicates", 200, `{"results":[{"id":"one"},{"id":"two","error":"missing"},{"id":"one","error":"active"}]}`, []string{"", "missing", "active"}},
+		{"legacy route", 404, "", []string{"", "missing", ""}},
+		{"server failure", 503, "busy", nil},
+		{"truncated", 200, `{"results":[`, nil},
+		{"missing result", 200, `{"results":[{"id":"one"}]}`, nil},
+		{"wrong order", 200, `{"results":[{"id":"two"},{"id":"one"},{"id":"one"}]}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if r.Method != http.MethodPost {
+					t.Errorf("method %s", r.Method)
+				}
+				if n == 1 {
+					var req struct {
+						IDs []string `json:"ids"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !slices.Equal(req.IDs, ids) || r.URL.Path != "/resume/batch" {
+						t.Errorf("batch request %s: %v, %v", r.URL, req.IDs, err)
+					}
+					w.WriteHeader(tc.code)
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				if tc.code != 404 || n > 4 || r.URL.Path != "/resume" || r.URL.Query().Get("id") != ids[n-2] {
+					t.Errorf("unexpected replay %s", r.URL)
+				}
+				if n == 3 {
+					http.Error(w, "missing", http.StatusNotFound)
+				}
+			}))
+			defer ts.Close()
+			svc, err := NewRemoteDownloadService(ts.URL, "token", HTTPClientOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = svc.Shutdown() })
+			if got := svc.ResumeBatch(nil); len(got) != 0 || calls.Load() != 0 {
+				t.Fatalf("empty batch: %v, calls=%d", got, calls.Load())
+			}
+			got := svc.ResumeBatch(ids)
+			if len(got) != len(ids) || calls.Load() == 0 {
+				t.Fatalf("calls=%d results=%v", calls.Load(), got)
+			}
+			for i, err := range got {
+				if tc.want == nil {
+					if err == nil {
+						t.Errorf("ambiguous result %d reported success", i)
+					}
+					continue
+				}
+				if want := tc.want[i]; (err == nil) != (want == "") || (err != nil && !strings.Contains(err.Error(), want)) {
+					t.Errorf("result %d = %v, want %q", i, err, want)
+				}
+			}
+		})
 	}
 }
 
@@ -267,7 +336,7 @@ func TestRemoteStreamFailedHandshakeStopsReadingStalledBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer svc.Shutdown()
+	t.Cleanup(func() { _ = svc.Shutdown() })
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_, _, err = svc.StreamEvents(ctx)

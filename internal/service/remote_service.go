@@ -263,10 +263,56 @@ func (s *RemoteDownloadService) Resume(id string) error {
 // ResumeBatch resumes multiple paused downloads efficiently.
 func (s *RemoteDownloadService) ResumeBatch(ids []string) []error {
 	errs := make([]error, len(ids))
-	for i, id := range ids {
-		errs[i] = s.Resume(id)
+	if len(ids) == 0 {
+		return errs
+	}
+
+	resp, err := s.doRequest(http.MethodPost, "/resume/batch", map[string][]string{"ids": ids})
+	var apiErr *apiError
+	if errors.As(err, &apiErr) {
+		// Older daemons lack this route. Never replay an ambiguous batch failure.
+		switch apiErr.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			for i, id := range ids {
+				errs[i] = s.Resume(id)
+			}
+			return errs
+		}
+	}
+	if err == nil {
+		defer func() { _ = resp.Body.Close() }()
+		err = decodeResumeResults(resp.Body, ids, errs)
+	}
+	if err != nil {
+		for i := range errs {
+			errs[i] = err
+		}
 	}
 	return errs
+}
+
+func decodeResumeResults(body io.Reader, ids []string, errs []error) error {
+	var reply struct {
+		Results []struct {
+			ID    string `json:"id"`
+			Error string `json:"error"`
+		} `json:"results"`
+	}
+	if err := json.NewDecoder(body).Decode(&reply); err != nil {
+		return err
+	}
+	if len(reply.Results) != len(ids) {
+		return fmt.Errorf("resume batch: received %d results for %d downloads", len(reply.Results), len(ids))
+	}
+	for i, result := range reply.Results {
+		if result.ID != ids[i] {
+			return fmt.Errorf("resume batch: expected ID %q at position %d, got %q", ids[i], i, result.ID)
+		}
+		if result.Error != "" {
+			errs[i] = errors.New(result.Error)
+		}
+	}
+	return nil
 }
 
 // UpdateURL updates the URL of a paused or errored download via the remote API.
