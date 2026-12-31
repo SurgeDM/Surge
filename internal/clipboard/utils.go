@@ -7,7 +7,6 @@ import (
 )
 
 var clipboardReadAll = clipboard.ReadAll
-var clipboardWriteAll = clipboard.WriteAll
 
 // Read returns the current text content of the system clipboard.
 func Read() (string, error) {
@@ -16,7 +15,7 @@ func Read() (string, error) {
 
 // Write copies the given text to the system clipboard.
 func Write(text string) error {
-	return clipboardWriteAll(text)
+	return clipboard.WriteAll(text)
 }
 
 // ParseCurl extracts the first HTTP(S) URL and request headers from a copied cURL command.
