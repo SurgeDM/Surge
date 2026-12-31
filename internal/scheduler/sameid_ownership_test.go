@@ -29,6 +29,7 @@ func newTestSchedulerWithoutWorkers(configs map[string]types.DownloadRecord) *Sc
 		downloads:        downloads,
 		queued:           make(map[string]*queuedTask),
 		downloadLimiters: make(map[string]*transport.RateLimiter),
+		publishing:       make(map[string]*pendingPublication),
 		progressDone:     make(chan struct{}),
 		progressCh:       make(chan types.DownloadEvent, 8),
 	}
@@ -240,6 +241,54 @@ func TestScheduler_StopDuringRetryPublication(t *testing.T) {
 				case ev := <-ch:
 					t.Fatalf("received %s after %s returned", types.EventTypeToString(ev.Type), action)
 				default:
+				}
+			})
+		})
+	}
+}
+
+func TestScheduler_BlockedPausePrecedesResumeOrRemoval(t *testing.T) {
+	// Keep the canceled request's idle transport timer inside its synctest bubble.
+	transport.DefaultNetworkPool.CloseAll()
+	for _, action := range []string{"resume", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ch := make(chan types.DownloadEvent)
+				pool := New(ch, 1)
+				defer pool.GracefulShutdown()
+				defer transport.DefaultNetworkPool.CloseAll()
+				const id = "pause-delivery"
+				state := progress.New(id, 1000)
+				cfg := types.DownloadRecord{ID: id, URL: "http://example.com/file", Filename: "file", ProgressState: state}
+				if !pool.Add(cfg) {
+					t.Fatal("admission refused")
+				}
+				synctest.Wait() // EventStarted is blocked. Pause cancels the request before dialing.
+				if !pool.Pause(id).Found {
+					t.Fatal("active download missing")
+				}
+				synctest.Wait() // The fallback is waiting for the same channel.
+				if action == "cancel" {
+					if !pool.Cancel(id).Found {
+						t.Fatal("cancel missed the pausing transfer")
+					}
+					synctest.Wait()
+					select {
+					case event := <-ch:
+						t.Fatalf("event after cancel: %v", event.Type)
+					default:
+					}
+					return
+				}
+				if got := pool.ExtractPausedConfig(id); got != nil {
+					t.Fatal("resume overtook the blocked pause")
+				}
+				if event := <-ch; event.Type != types.EventPaused {
+					t.Fatalf("expected pause, got %v", event.Type)
+				}
+				pool.wg.Wait()
+				if pool.ExtractPausedConfig(id) == nil {
+					t.Fatal("resume still blocked after delivery")
 				}
 			})
 		})

@@ -898,10 +898,9 @@ func (p *Scheduler) waitForTask() *queuedTask {
 	}
 }
 
-// publishFailureLocked keeps the ID reserved while sending outside p.mu.
-// Both retry and terminal failures must be visible to Cancel and Pause even
-// after the active download is gone. Returns with p.mu held.
-func (p *Scheduler) publishFailureLocked(ch chan<- types.DownloadEvent, event types.DownloadEvent) {
+// publishLocked reserves the ID while sending outside p.mu. Cancel can
+// interrupt the send and wait for it to settle. Returns with p.mu held.
+func (p *Scheduler) publishLocked(ch chan<- types.DownloadEvent, event types.DownloadEvent) {
 	if ch == nil {
 		return
 	}
@@ -986,62 +985,40 @@ func (p *Scheduler) worker() {
 			(*g)()
 		}
 
-		// Sync mutated fields back only into a slot this worker still owns.
 		p.mu.Lock()
-		if p.downloads[localCfg.ID] == ad {
-			ad.config.TotalSize = localCfg.TotalSize
-			ad.config.SupportsRange = localCfg.SupportsRange
-			ad.config.Runtime = localCfg.Runtime
-		}
-		p.mu.Unlock()
-
-		// Outcome priority:
-		// 1. If err == nil (successful download): Clear stale pause, mark Done, remove from downloads.
-		// 2. If paused (ErrPaused or pause requested with cancel): Keep in downloads for potential resume.
-		// 3. If other error: Retry or emit EventError.
-
-		isPaused := localCfg.ProgressState != nil && progress.CfgProgress(&localCfg).IsPaused()
-
-		// Clear "Pausing" transition state now that worker has exited
-		if localCfg.ProgressState != nil {
-			progress.CfgProgress(&localCfg).SetPausing(false)
-		}
-
-		// A clean pause outcome only occurs on typed ErrPaused or when a pause was requested
-		// and the download terminated due to context cancellation.
-		isPauseResult := errors.Is(err, types.ErrPaused) || (isPaused && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)))
-
-		if err == nil {
-			// Physical success takes precedence over late-arriving pause signals.
-			// Clear any stale paused flag, mark Done, and remove from tracking maps.
-			if localCfg.ProgressState != nil {
-				prog := progress.CfgProgress(&localCfg)
-				prog.Paused.Store(false)
-				prog.Done.Store(true)
-			}
-			p.mu.Lock()
-			// A same-ID replacement registered after our claim keeps its slot.
-			if p.downloads[localCfg.ID] == ad {
-				delete(p.downloads, localCfg.ID)
-				delete(p.downloadLimiters, localCfg.ID)
-			}
+		if p.downloads[id] != ad {
+			// Cancel or a same-ID replacement already settled ownership.
 			p.mu.Unlock()
-		} else if isPauseResult {
-			utils.Debug("Scheduler: Download %s paused cleanly", localCfg.ID)
-			sendPausedFallback(localCfg.ProgressCh, &localCfg, err, p.progressDone)
-		} else {
-			p.mu.Lock()
-			// Cancel can remove the worker after the transfer fails. Only the
-			// current owner may retry or publish a failure for this ID.
-			if _, queued := p.queued[id]; p.downloads[id] != ad || queued {
-				p.wg.Done()
-				p.taskCond.Broadcast()
-				p.mu.Unlock()
-				continue
+			p.wg.Done()
+			continue
+		}
+		ad.config.TotalSize = localCfg.TotalSize
+		ad.config.SupportsRange = localCfg.SupportsRange
+		ad.config.Runtime = localCfg.Runtime
+
+		state := progress.CfgProgress(&localCfg)
+		paused := state != nil && state.IsPaused()
+		interrupted := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		switch {
+		case err == nil:
+			// Physical success takes precedence over a late pause.
+			if state != nil {
+				state.Paused.Store(false)
+				state.Done.Store(true)
 			}
+			delete(p.downloads, id)
+			delete(p.downloadLimiters, id)
+		case errors.Is(err, types.ErrPaused) || (paused && interrupted):
+			// Keep the owner pausing until its last event settles. Resume reuses
+			// the same progress state and must not overtake the old snapshot.
+			p.publishPausedFallbackLocked(&localCfg, err)
+		default:
 			delete(p.downloads, id)
 
 			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) {
+				if state != nil {
+					state.SetPausing(false)
+				}
 				p.requeueLocked(qt, localCfg)
 				p.mu.Unlock()
 				continue
@@ -1049,23 +1026,26 @@ func (p *Scheduler) worker() {
 
 			delete(p.downloadLimiters, id)
 			// A transport timeout can match DeadlineExceeded while the worker context is still live.
-			isCancel := ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+			isCancel := ctx.Err() != nil && interrupted
 			if !isCancel {
-				if state := progress.CfgProgress(&localCfg); state != nil {
+				if state != nil {
 					state.SetError(err)
 				}
 				if localCfg.ProgressCh != nil {
-					p.publishFailureLocked(localCfg.ProgressCh, failureEvent(&localCfg, err))
+					p.publishLocked(localCfg.ProgressCh, failureEvent(&localCfg, err))
 				}
 			}
-			p.mu.Unlock()
 		}
+		if state != nil {
+			state.SetPausing(false)
+		}
+		p.mu.Unlock()
 		p.wg.Done()
 	}
 }
 
 // requeueLocked transfers the worker's wait-group count to the queued attempt.
-// publishFailureLocked releases p.mu while sending, so recheck ownership afterwards.
+// publishLocked releases p.mu while sending, so recheck ownership afterwards.
 func (p *Scheduler) requeueLocked(qt *queuedTask, cfg types.DownloadRecord) {
 	qt.retries++
 	retryDelay := time.Second * time.Duration(qt.retries)
@@ -1077,7 +1057,7 @@ func (p *Scheduler) requeueLocked(qt *queuedTask, cfg types.DownloadRecord) {
 	p.removeQueueOrderLocked(cfg.ID)
 	p.queueOrder = append(p.queueOrder, cfg.ID)
 
-	p.publishFailureLocked(cfg.ProgressCh, types.DownloadEvent{
+	p.publishLocked(cfg.ProgressCh, types.DownloadEvent{
 		Type:         types.EventQueued,
 		DownloadID:   cfg.ID,
 		Filename:     cfg.Filename,
@@ -1127,8 +1107,8 @@ func failureEvent(cfg *types.DownloadRecord, err error) types.DownloadEvent {
 	return event
 }
 
-func sendPausedFallback(ch chan<- types.DownloadEvent, cfg *types.DownloadRecord, runErr error, doneCh <-chan struct{}) {
-	if ch == nil || cfg == nil {
+func (p *Scheduler) publishPausedFallbackLocked(cfg *types.DownloadRecord, runErr error) {
+	if cfg.ProgressCh == nil {
 		return
 	}
 
@@ -1167,7 +1147,7 @@ func sendPausedFallback(ch chan<- types.DownloadEvent, cfg *types.DownloadRecord
 			event.Filename = pending.Filename
 		}
 	}
-	safeSendProgress(ch, event, doneCh)
+	p.publishLocked(cfg.ProgressCh, event)
 }
 
 // shouldRetryFailedDownload reports whether a failed download should be
@@ -1341,11 +1321,11 @@ func (p *Scheduler) GracefulShutdown() {
 		for {
 			p.mu.Lock()
 			stillPausing := false
-			for _, ad := range p.downloads {
+			for id, ad := range p.downloads {
 				if ad.config.ProgressState != nil && progress.CfgProgress(&ad.config).IsPausing() {
 					// If no worker is running this download anymore, pausing is stale.
 					// Normalize it so shutdown can proceed.
-					if !ad.running.Load() {
+					if !ad.running.Load() && p.publishing[id] == nil {
 						progress.CfgProgress(&ad.config).SetPausing(false)
 						continue
 					}
