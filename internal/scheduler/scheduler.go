@@ -544,134 +544,61 @@ func (p *Scheduler) SetDefaultDownloadRateLimit(rate int64) {
 	defer p.mu.Unlock()
 
 	p.defaultDownloadRateLimitBps = rate
-	if p.downloadLimiters == nil {
-		p.downloadLimiters = make(map[string]*transport.RateLimiter)
-	}
-
-	for _, id := range p.queueOrder {
-		if qd, ok := p.queued[id]; ok {
-			cfg := qd.cfg
-			if cfg.RateLimitSet {
-				continue
-			}
-			cfg.RateLimit = rate
-			qd.cfg = cfg
-			if cfg.ProgressState != nil {
-				progress.CfgProgress(&cfg).SetRateLimit(rate, false)
-			}
-			limiter := p.downloadLimiters[id]
-			if limiter == nil {
-				p.downloadLimiters[id] = transport.NewRateLimiter(rate, rateLimiterBurst(rate))
-			} else {
-				limiter.SetRate(rate, rateLimiterBurst(rate))
-			}
+	for _, qt := range p.queued {
+		if !qt.cfg.RateLimitSet {
+			p.applyRateLocked(&qt.cfg, rate, false)
 		}
 	}
-	for id, ad := range p.downloads {
-		if ad.config.RateLimitSet {
-			continue
-		}
-		ad.config.RateLimit = rate
-		if ad.config.ProgressState != nil {
-			progress.CfgProgress(&ad.config).SetRateLimit(rate, false)
-		}
-		limiter := p.downloadLimiters[id]
-		if limiter == nil {
-			// Note: ensureLimiterForConfigLocked guarantees all active/queued downloads have a limiter.
-			// This nil branch is defensive and should be unreachable in practice.
-			p.downloadLimiters[id] = transport.NewRateLimiter(rate, rateLimiterBurst(rate))
-		} else {
-			limiter.SetRate(rate, rateLimiterBurst(rate))
+	for _, ad := range p.downloads {
+		if !ad.config.RateLimitSet {
+			p.applyRateLocked(&ad.config, rate, false)
 		}
 	}
 }
 
-// SetDownloadRateLimit updates a specific download's rate limit (bytes/sec).
+// SetDownloadRateLimit sets an explicit limit in bytes/sec. Zero means unlimited.
 func (p *Scheduler) SetDownloadRateLimit(downloadID string, rate int64) bool {
-	if downloadID == "" {
+	return p.updateDownloadRate(downloadID, rate, true)
+}
+
+// ClearDownloadRateLimit restores inheritance of the current default.
+func (p *Scheduler) ClearDownloadRateLimit(downloadID string) bool {
+	return p.updateDownloadRate(downloadID, 0, false)
+}
+
+func (p *Scheduler) updateDownloadRate(id string, rate int64, explicit bool) bool {
+	if id == "" {
 		return false
 	}
-
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	found := false
-	if ad, ok := p.downloads[downloadID]; ok {
-		ad.config.RateLimit = rate
-		ad.config.RateLimitSet = true
-		if ad.config.ProgressState != nil {
-			progress.CfgProgress(&ad.config).SetRateLimit(rate, true)
-		}
-		found = true
+	if !explicit {
+		rate = p.defaultDownloadRateLimitBps
 	}
-	if qt, ok := p.queued[downloadID]; ok {
-		qt.cfg.RateLimit = rate
-		qt.cfg.RateLimitSet = true
-		if qt.cfg.ProgressState != nil {
-			progress.CfgProgress(&qt.cfg).SetRateLimit(rate, true)
-		}
-		found = true
-	}
-
-	if !found {
+	switch {
+	case p.downloads[id] != nil:
+		p.applyRateLocked(&p.downloads[id].config, rate, explicit)
+	case p.queued[id] != nil:
+		p.applyRateLocked(&p.queued[id].cfg, rate, explicit)
+	default:
 		return false
-	}
-
-	if p.downloadLimiters == nil {
-		p.downloadLimiters = make(map[string]*transport.RateLimiter)
-	}
-	limiter := p.downloadLimiters[downloadID]
-	if limiter == nil {
-		p.downloadLimiters[downloadID] = transport.NewRateLimiter(rate, rateLimiterBurst(rate))
-	} else {
-		limiter.SetRate(rate, rateLimiterBurst(rate))
 	}
 	return true
 }
 
-// ClearDownloadRateLimit removes a specific download's override so it inherits the current default.
-func (p *Scheduler) ClearDownloadRateLimit(downloadID string) bool {
-	if downloadID == "" {
-		return false
+func (p *Scheduler) applyRateLocked(cfg *types.DownloadRecord, rate int64, explicit bool) {
+	cfg.RateLimit, cfg.RateLimitSet = rate, explicit
+	if state := progress.CfgProgress(cfg); state != nil {
+		state.SetRateLimit(rate, explicit)
 	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	defaultRate := p.defaultDownloadRateLimitBps
-
-	found := false
-	if ad, ok := p.downloads[downloadID]; ok {
-		ad.config.RateLimit = defaultRate
-		ad.config.RateLimitSet = false
-		if ad.config.ProgressState != nil {
-			progress.CfgProgress(&ad.config).SetRateLimit(defaultRate, false)
-		}
-		found = true
-	}
-	if qt, ok := p.queued[downloadID]; ok {
-		qt.cfg.RateLimit = defaultRate
-		qt.cfg.RateLimitSet = false
-		if qt.cfg.ProgressState != nil {
-			progress.CfgProgress(&qt.cfg).SetRateLimit(defaultRate, false)
-		}
-		found = true
-	}
-
-	if !found {
-		return false
-	}
-
 	if p.downloadLimiters == nil {
 		p.downloadLimiters = make(map[string]*transport.RateLimiter)
 	}
-	limiter := p.downloadLimiters[downloadID]
-	if limiter == nil {
-		p.downloadLimiters[downloadID] = transport.NewRateLimiter(defaultRate, rateLimiterBurst(defaultRate))
+	if limiter := p.downloadLimiters[cfg.ID]; limiter != nil {
+		limiter.SetRate(rate, rateLimiterBurst(rate))
 	} else {
-		limiter.SetRate(defaultRate, rateLimiterBurst(defaultRate))
+		p.downloadLimiters[cfg.ID] = transport.NewRateLimiter(rate, rateLimiterBurst(rate))
 	}
-	return true
 }
 
 // PauseAll pauses all active downloads (for graceful shutdown)
@@ -1019,6 +946,8 @@ func (p *Scheduler) worker() {
 				if state != nil {
 					state.SetPausing(false)
 				}
+				// The attempt owns transfer fields. Live rate changes belong to the active slot.
+				localCfg.RateLimit, localCfg.RateLimitSet = ad.config.RateLimit, ad.config.RateLimitSet
 				p.requeueLocked(qt, localCfg)
 				p.mu.Unlock()
 				continue

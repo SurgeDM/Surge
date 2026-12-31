@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/progress"
@@ -388,5 +389,59 @@ func TestWorkerPool_RateLimit_MultiLimiterComposition(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("multi limiter waiter was not woken when all limiters satisfied")
+	}
+}
+
+func TestRateLimitChangesSurviveWorkerRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override bool
+		rate     int64
+	}{
+		{"explicit", true, 4096},
+		{"unlimited", true, 0},
+		{"cleared", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ch := make(chan types.DownloadEvent, 2)
+				pool := New(ch, 1)
+				defer pool.GracefulShutdown()
+				const id = "rate-retry"
+				pool.SetDefaultDownloadRateLimit(1024)
+				// Change the rate while this attempt still owns the active slot.
+				gate := func() {
+					if tc.override {
+						pool.SetDownloadRateLimit(id, tc.rate)
+					} else {
+						pool.ClearDownloadRateLimit(id)
+					}
+				}
+				pool.workerDoneGate.Store(&gate)
+				if !pool.Add(types.DownloadRecord{
+					ID: id, Filename: "invalid\x00.bin", ProgressState: progress.New(id, 0),
+					RateLimit: 512, RateLimitSet: !tc.override,
+				}) {
+					t.Fatal("admission refused")
+				}
+				synctest.Wait()
+				event := <-ch
+				want := tc.rate
+				if !tc.override {
+					want = 1024
+				}
+				if event.Type != types.EventQueued || event.RateLimit != want || event.RateLimitSet != tc.override {
+					t.Fatalf("retry event: rate=%d explicit=%v type=%v", event.RateLimit, event.RateLimitSet, event.Type)
+				}
+				pool.SetDefaultDownloadRateLimit(8192)
+				if !tc.override {
+					want = 8192
+				}
+				status := pool.GetStatus(id)
+				if status == nil || status.RateLimit != want || status.RateLimitSet != tc.override || pool.downloadLimiters[id].Rate() != want {
+					t.Fatalf("retry after default update: %+v, want rate=%d explicit=%v", status, want, tc.override)
+				}
+			})
+		})
 	}
 }
