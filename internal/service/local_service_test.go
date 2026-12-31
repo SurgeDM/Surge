@@ -275,6 +275,23 @@ func TestLocalDownloadService_Purge(t *testing.T) {
 	}
 }
 
+func TestSnapshotReadFailure(t *testing.T) {
+	dir := testutil.SetupStateDB(t)
+	svc := NewLocalDownloadService(nil)
+	if _, err := svc.GetStatus("absent"); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("absent download: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "master.gob"), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.List(); err == nil {
+		t.Fatal("accepted an incomplete snapshot")
+	}
+	if _, err := svc.GetStatus("absent"); err == nil || errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("expected a store read error, got %v", err)
+	}
+}
+
 func TestLocalDownloadService_HistoryAndList(t *testing.T) {
 	svc, ts, tmpDir, _ := setupTestService(t)
 	defer ts.Close()

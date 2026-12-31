@@ -354,12 +354,15 @@ func (s *LocalDownloadService) GetStatus(id string) (*types.DownloadStatus, erro
 		}
 	}
 	entry, err := store.GetDownload(id)
-	if err == nil && entry != nil {
-		status := statusFromDownloadRecord(*entry)
-		s.attachPostDownloadState(&status)
-		return &status, nil
+	if err != nil {
+		return nil, err
 	}
-	return nil, types.ErrNotFound
+	if entry == nil {
+		return nil, types.ErrNotFound
+	}
+	status := statusFromDownloadRecord(*entry)
+	s.attachPostDownloadState(&status)
+	return &status, nil
 }
 
 func (s *LocalDownloadService) History() ([]types.DownloadRecord, error) {
@@ -478,46 +481,47 @@ func (s *LocalDownloadService) List() ([]types.DownloadStatus, error) {
 		}
 	}
 	dbDownloads, err := store.ListAllDownloads()
-	if err == nil {
-		existingIDs := make(map[string]bool)
-		for _, s := range statuses {
-			existingIDs[s.ID] = true
+	if err != nil {
+		return nil, err
+	}
+	existingIDs := make(map[string]bool)
+	for _, s := range statuses {
+		existingIDs[s.ID] = true
+	}
+	for _, d := range dbDownloads {
+		if existingIDs[d.ID] {
+			continue
 		}
-		for _, d := range dbDownloads {
-			if existingIDs[d.ID] {
-				continue
+		if d.Status == "completed" {
+			if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
+				d.TotalSize = info.Size()
+				d.Downloaded = info.Size()
 			}
-			if d.Status == "completed" {
-				if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
-					d.TotalSize = info.Size()
-					d.Downloaded = info.Size()
-				}
-			}
-			var progress float64
-			if d.TotalSize > 0 {
-				progress = float64(d.Downloaded) * 100 / float64(d.TotalSize)
-			} else if d.Status == "completed" {
-				progress = 100.0
-			}
-			statuses = append(statuses, types.DownloadStatus{
-				CategoryOverride: d.CategoryOverride,
-				ID:               d.ID,
-				URL:              d.URL,
-				Filename:         d.Filename,
-				DestPath:         d.DestPath,
-				Status:           d.Status,
-				Error:            d.Error,
-				TotalSize:        d.TotalSize,
-				Downloaded:       d.Downloaded,
-				Progress:         progress,
-				Speed:            completedSpeedBps(d),
-				Connections:      0,
-				TimeTaken:        d.TimeTaken,
-				AvgSpeed:         d.AvgSpeed,
-				RateLimit:        d.RateLimit,
-				RateLimitSet:     d.RateLimitSet,
-			})
 		}
+		var progress float64
+		if d.TotalSize > 0 {
+			progress = float64(d.Downloaded) * 100 / float64(d.TotalSize)
+		} else if d.Status == "completed" {
+			progress = 100.0
+		}
+		statuses = append(statuses, types.DownloadStatus{
+			CategoryOverride: d.CategoryOverride,
+			ID:               d.ID,
+			URL:              d.URL,
+			Filename:         d.Filename,
+			DestPath:         d.DestPath,
+			Status:           d.Status,
+			Error:            d.Error,
+			TotalSize:        d.TotalSize,
+			Downloaded:       d.Downloaded,
+			Progress:         progress,
+			Speed:            completedSpeedBps(d),
+			Connections:      0,
+			TimeTaken:        d.TimeTaken,
+			AvgSpeed:         d.AvgSpeed,
+			RateLimit:        d.RateLimit,
+			RateLimitSet:     d.RateLimitSet,
+		})
 	}
 	persisted := make(map[string]types.DownloadRecord, len(dbDownloads))
 	for _, entry := range dbDownloads {
