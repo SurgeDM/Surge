@@ -198,7 +198,8 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 		if err != nil {
 			return nil, err
 		}
-		if err := probeCtx.Err(); err != nil {
+		// A body timeout can leave usable metadata. Honor caller cancellation even then.
+		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("probe aborted while reading response: %w", err)
 		}
 		return result, nil
