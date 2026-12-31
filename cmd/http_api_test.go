@@ -417,6 +417,16 @@ func (s *batchAddRecordingService) Add(url string, _ string, _ string, _ []strin
 	return "id-" + url, nil
 }
 
+func TestDownloadStatusReadFailure(t *testing.T) {
+	svc := &httpAPITestService{getStatusErr: errors.New("unreadable master list")}
+	req := httptest.NewRequest(http.MethodGet, "/download?id=stored", nil)
+	rec := httptest.NewRecorder()
+	handleDownload(rec, req, "", svc)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected server error, got %d", rec.Code)
+	}
+}
+
 func (s *httpAPITestService) GetStatus(id string) (*types.DownloadStatus, error) {
 	if s.getStatusErr != nil {
 		return nil, s.getStatusErr

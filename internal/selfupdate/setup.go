@@ -3,7 +3,6 @@ package selfupdate
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,10 +42,7 @@ func prepareWindowsSetup(ctx context.Context, opts Options, cache string) (strin
 	}
 	defer func() { _ = os.RemoveAll(staging) }()
 
-	client := opts.Client
-	if client == nil {
-		client = &http.Client{}
-	}
+	client := opts.assetClient(ctx)
 	checksumPath := filepath.Join(staging, "setup.sha256")
 	if err := download(ctx, client, checksum.BrowserDownloadURL, checksumPath); err != nil {
 		return "", err

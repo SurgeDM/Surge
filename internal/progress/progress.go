@@ -214,9 +214,15 @@ func (ps *DownloadProgress) FinalizeSession(downloaded int64) (time.Duration, ti
 	return sessionElapsed, totalElapsed
 }
 
-func (ps *DownloadProgress) SessionReset() {
+// ResetCoverage discards previous writes when a transfer restarts at byte zero.
+func (ps *DownloadProgress) ResetCoverage() {
 	ps.Bytes.Downloaded.Store(0)
 	ps.Bytes.VerifiedProgress.Store(0)
+	ps.Bitmap.Reset()
+}
+
+func (ps *DownloadProgress) SessionReset() {
+	ps.ResetCoverage()
 	ps.ActiveWorkers.Store(0)
 	ps.Done.Store(false)
 	ps.Paused.Store(false)
@@ -225,7 +231,6 @@ func (ps *DownloadProgress) SessionReset() {
 	ps.Error.Store(nil)
 
 	ps.Session.SessionReset()
-	ps.Bitmap.Reset()
 
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
