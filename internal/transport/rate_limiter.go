@@ -72,38 +72,8 @@ func (r *RateLimiter) waitN(ctx context.Context, n int64) (bool, error) {
 			bucketCap = n
 		}
 
-		now := time.Now()
-
-		if r.lastRefill.IsZero() {
-			r.lastRefill = now
-		} else {
-			elapsed := now.Sub(r.lastRefill)
-			if elapsed > 0 {
-				hi, lo := bits.Mul64(uint64(elapsed.Nanoseconds()), uint64(r.rate))
-				if hi >= uint64(time.Second) {
-					r.tokens = bucketCap
-					r.lastRefill = now
-				} else {
-					add, _ := bits.Div64(hi, lo, uint64(time.Second))
-					if add > 0 {
-						if add > uint64(maxInt64) {
-							r.tokens = maxInt64
-						} else {
-							r.tokens += int64(add)
-						}
-						if r.tokens > bucketCap {
-							r.tokens = bucketCap
-						}
-						r.lastRefill = now
-					}
-				}
-			}
-		}
-
-		if r.tokens > bucketCap {
-			r.tokens = bucketCap
-		}
-
+		r.refillLocked(time.Now(), bucketCap)
+		r.tokens = min(r.tokens, bucketCap)
 		if r.tokens >= n {
 			r.tokens -= n
 			r.mu.Unlock()
@@ -151,6 +121,37 @@ func (r *RateLimiter) waitN(ctx context.Context, n int64) (bool, error) {
 	}
 }
 
+// refillLocked advances the clock only when whole tokens accrue.
+// The caller applies its own capacity limit after the refill.
+func (r *RateLimiter) refillLocked(now time.Time, overflowCap int64) {
+	if r.lastRefill.IsZero() {
+		r.lastRefill = now
+		return
+	}
+	elapsed := now.Sub(r.lastRefill)
+	if elapsed <= 0 || r.rate <= 0 {
+		return
+	}
+
+	hi, lo := bits.Mul64(uint64(elapsed), uint64(r.rate))
+	if hi >= uint64(time.Second) {
+		// The quotient would overflow bits.Div64.
+		r.tokens = overflowCap
+		r.lastRefill = now
+		return
+	}
+	add, _ := bits.Div64(hi, lo, uint64(time.Second))
+	if add == 0 {
+		return
+	}
+	if add > uint64(maxInt64-r.tokens) {
+		r.tokens = maxInt64
+	} else {
+		r.tokens += int64(add)
+	}
+	r.lastRefill = now
+}
+
 func (r *RateLimiter) SetRate(rate int64, bucketSize int64) {
 	if bucketSize < 0 {
 		bucketSize = 0
@@ -161,25 +162,8 @@ func (r *RateLimiter) SetRate(rate int64, bucketSize int64) {
 
 	now := time.Now()
 
-	// settle refill using the old rate before changing config
-	if !r.lastRefill.IsZero() && r.rate > 0 {
-		elapsed := now.Sub(r.lastRefill)
-		if elapsed > 0 {
-			hi, lo := bits.Mul64(uint64(elapsed.Nanoseconds()), uint64(r.rate))
-			if hi >= uint64(time.Second) {
-				r.tokens = r.bucketSize
-			} else {
-				add, _ := bits.Div64(hi, lo, uint64(time.Second))
-				if add > 0 {
-					if add > uint64(maxInt64) {
-						r.tokens = maxInt64
-					} else {
-						r.tokens += int64(add)
-					}
-				}
-			}
-		}
-	}
+	// Settle at the old rate before applying the new bucket size.
+	r.refillLocked(now, r.bucketSize)
 
 	r.rate = rate
 	r.bucketSize = bucketSize

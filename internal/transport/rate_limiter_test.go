@@ -120,3 +120,40 @@ func TestMultiLimiterCancellationRefundsOnlyChargedBuckets(t *testing.T) {
 		}
 	})
 }
+
+func TestRateLimiterRefillAcrossRateChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limiter := NewRateLimiter(10, 2)
+		if err := limiter.WaitN(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+
+		// Settle half a second at the previous rate, then use the new capacity.
+		time.Sleep(500 * time.Millisecond)
+		limiter.SetRate(2, 10)
+		if limiter.tokens != 5 {
+			t.Fatalf("after rate change got %d tokens, want 5", limiter.tokens)
+		}
+
+		// A request larger than the new bucket must still finish at the new rate.
+		start := time.Now()
+		if err := limiter.WaitN(t.Context(), 12); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 3500*time.Millisecond {
+			t.Fatalf("waited %v, want 3.5s", elapsed)
+		}
+	})
+}
+
+func TestRateLimiterRefillSaturatesBeforeAdditionOverflows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const capacity = 1 << 62
+		limiter := NewRateLimiter(capacity, capacity)
+		time.Sleep(time.Second)
+		limiter.SetRate(capacity, capacity)
+		if limiter.tokens != capacity {
+			t.Fatalf("full bucket refilled to %d, want %d", limiter.tokens, capacity)
+		}
+	})
+}
