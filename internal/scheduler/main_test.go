@@ -17,7 +17,6 @@ func TestMain(m *testing.M) {
 	transport.DefaultNetworkPool.CloseAll()
 	if code == 0 {
 		if err := goleak.Find(
-			goleak.IgnoreTopFunction("sync.runtime_notifyListWait"),
 			goleak.IgnoreTopFunction("github.com/SurgeDM/Surge/internal/scheduler.safeSendProgress"),
 			goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"),
 			goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"),
