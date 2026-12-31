@@ -58,9 +58,10 @@ func TestProgressAggregator_Loop(t *testing.T) {
 		t.Fatal("scheduler refused queued fixture")
 	}
 
-	// Update state manually to simulate progress
+	// Simulate the interval between crediting a write and publishing the counter.
+	state.InitBitmap(1024, 512)
+	state.Bitmap.UpdateChunkStatus(0, 512, types.ChunkCompleted)
 	state.Bytes.Downloaded.Store(512)
-	state.Bytes.VerifiedProgress.Store(512)
 
 	// 5. Subscribe and check for BatchProgressMsg
 	sub, cleanup := eb.Subscribe()
@@ -76,9 +77,15 @@ func TestProgressAggregator_Loop(t *testing.T) {
 			if len(msg.BatchEvents) != 1 || msg.BatchEvents[0].DownloadID != cfg.ID {
 				t.Fatalf("progress included a non-running transfer: %+v", msg.BatchEvents)
 			}
-			if msg.BatchEvents[0].Downloaded == 512 {
-				return
+			event := msg.BatchEvents[0]
+			if event.BitmapWidth == 0 {
+				continue
 			}
+			if event.Downloaded != 512 || event.ChunkProgress[0] != 512 ||
+				len(event.CompletedRanges) != 1 || event.CompletedRanges[0].Length != 512 {
+				t.Fatalf("inconsistent progress event: %+v", event)
+			}
+			return
 		case <-timeout:
 			t.Fatal("timed out waiting for BatchProgressMsg with 512 bytes downloaded")
 		}

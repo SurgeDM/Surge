@@ -103,10 +103,26 @@ func (pa *ProgressAggregator) reportProgressLoop() {
 			}
 
 			downloaded, total, totalElapsed, _, connections, sessionStart := state.GetProgress()
-			sessionDownloaded := downloaded - sessionStart
-
-			var instantSpeed float64
+			msg := types.DownloadEvent{
+				Type:        types.EventProgress,
+				DownloadID:  transfer.ID,
+				Downloaded:  downloaded,
+				Total:       total,
+				Elapsed:     totalElapsed,
+				Connections: int(connections),
+				RateLimited: state.RateLimited.Load(),
+				Phase:       "downloading",
+			}
 			sample := samples[transfer.ID]
+			if time.Since(sample.chunkSnapshot) >= 500*time.Millisecond {
+				state.Bitmap.FillChunkSnapshot(&msg)
+				if msg.BitmapWidth > 0 {
+					sample.chunkSnapshot = time.Now()
+				}
+			}
+
+			sessionDownloaded := msg.Downloaded - sessionStart
+			var instantSpeed float64
 			if !sample.updatedAt.IsZero() {
 				deltaDownloaded := sessionDownloaded - sample.downloaded
 				deltaElapsed := time.Since(sample.updatedAt).Seconds()
@@ -126,32 +142,10 @@ func (pa *ProgressAggregator) reportProgressLoop() {
 			}
 			sample.speed = currentSpeed
 
-			phase := "downloading"
+			msg.Speed = currentSpeed
 			if state.Verifying.Load() {
-				phase = "verifying"
-				currentSpeed = 0
-			}
-			msg := types.DownloadEvent{Phase: phase,
-				Type:        types.EventProgress,
-				DownloadID:  transfer.ID,
-				Downloaded:  downloaded,
-				Total:       total,
-				Speed:       currentSpeed,
-				Elapsed:     totalElapsed,
-				Connections: int(connections),
-				RateLimited: state.RateLimited.Load(),
-			}
-
-			if time.Since(sample.chunkSnapshot) >= 500*time.Millisecond {
-				bitmap, width, _, chunkSize, chunkProgress := state.GetBitmapSnapshot(true)
-				if width > 0 && len(bitmap) > 0 {
-					msg.ChunkBitmap = bitmap
-					msg.BitmapWidth = width
-					msg.ChunkSize = chunkSize
-					msg.ChunkProgress = chunkProgress
-					msg.CompletedRanges = state.Bitmap.GetCompletedRanges()
-					sample.chunkSnapshot = time.Now()
-				}
+				msg.Phase = "verifying"
+				msg.Speed = 0
 			}
 
 			samples[transfer.ID] = sample
