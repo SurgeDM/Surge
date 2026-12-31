@@ -445,7 +445,7 @@ func TestSettingsReadDuringRateUpdates(t *testing.T) {
 }
 
 func TestUpdateSettingsAppliesInheritedRateLimit(t *testing.T) {
-	testutil.SetupStateDB(t)
+	stateDir := testutil.SetupStateDB(t)
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("APPDATA", dir)
@@ -470,9 +470,29 @@ func TestUpdateSettingsAppliesInheritedRateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool.Add(cfg)
+	// Simulate a failed master-list read after settings have been published.
+	master := filepath.Join(stateDir, "master.gob")
+	if err := os.Rename(master, master+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(master, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	settings.Network.DefaultDownloadRateLimit.Value = "1 KiB/s"
+	if err := svc.UpdateSettings(settings); err == nil {
+		t.Fatal("expected a persistence failure")
+	}
+	if err := os.Remove(master); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(master+".bak", master); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.UpdateSettings(settings); err != nil {
 		t.Fatal(err)
+	}
+	if record, err := store.GetDownload(cfg.ID); err != nil || record == nil || record.RateLimit != 1024 {
+		t.Fatalf("retry did not persist inherited rate: %+v, %v", record, err)
 	}
 	queued := pool.GetAll()
 	if len(queued) != 1 || queued[0].RateLimit != 1024 {

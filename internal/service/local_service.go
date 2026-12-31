@@ -2,11 +2,9 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/SurgeDM/Surge/internal/config"
@@ -31,8 +29,9 @@ func completedSpeedBps(entry types.DownloadRecord) float64 {
 }
 
 type LocalDownloadService struct {
-	lifecycle  *orchestrator.LifecycleManager
-	settingsMu sync.Mutex
+	lifecycle       *orchestrator.LifecycleManager
+	settingsMu      sync.Mutex
+	rateSyncPending bool // guarded by settingsMu
 }
 
 func NewLocalDownloadService(lifecycle *orchestrator.LifecycleManager) *LocalDownloadService {
@@ -83,20 +82,21 @@ func (s *LocalDownloadService) reloadSettings(settings *config.Settings) error {
 		return nil
 	}
 	pool.SetGlobalRateLimit(globalRate)
-	if settings.Network.DefaultDownloadRateLimit.Value == previous.Network.DefaultDownloadRateLimit.Value {
+	if !s.rateSyncPending && settings.Network.DefaultDownloadRateLimit.Value == previous.Network.DefaultDownloadRateLimit.Value {
 		return nil
 	}
-	var dbErrs []string
+	inherited := make(map[string]struct{})
 	for _, cfg := range pool.GetAll() {
 		if !cfg.RateLimitSet {
-			// A reservation may still be in admission, or may have been removed.
-			if err := store.UpdateDefaultRateLimit(cfg.ID, defaultRate); err != nil && !errors.Is(err, types.ErrNotFound) {
-				dbErrs = append(dbErrs, fmt.Sprintf("%s: %v", cfg.ID, err))
-			}
+			inherited[cfg.ID] = struct{}{}
 		}
 	}
-	if len(dbErrs) > 0 {
-		return fmt.Errorf("failed to update default rate limit in DB for some downloads: %s", strings.Join(dbErrs, "; "))
+	// The live snapshot already includes the edit. Retry failed persistence
+	// even when the next reload supplies the same default.
+	err = store.UpdateDefaultRateLimits(inherited, defaultRate)
+	s.rateSyncPending = err != nil
+	if err != nil {
+		return fmt.Errorf("default rate limit is live but could not be saved for inherited downloads: %w", err)
 	}
 	return nil
 }
