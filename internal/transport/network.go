@@ -112,17 +112,23 @@ func (p *NetworkPool) ReleaseTransport(t *http.Transport) {
 		lease.timerGen++
 		gen := lease.timerGen
 		lease.idleTimer = time.AfterFunc(10*time.Second, func() {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-
-			if lease.refs == 0 && lease.timerGen == gen {
-				utils.Debug("NetworkPool: idle timeout reached, evicting transport")
-				lease.transport.CloseIdleConnections()
-				delete(p.configMap, lease.key)
-				delete(p.transportMap, lease.transport)
-			}
+			p.evictIdle(lease, gen)
 		})
 	}
+}
+
+func (p *NetworkPool) evictIdle(lease *transportLease, gen int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// A timer already waiting on the mutex can outlive CloseAll and its pool entry.
+	if lease.refs != 0 || lease.timerGen != gen || p.configMap[lease.key] != lease {
+		return
+	}
+	utils.Debug("NetworkPool: idle timeout reached, evicting transport")
+	lease.transport.CloseIdleConnections()
+	delete(p.configMap, lease.key)
+	delete(p.transportMap, lease.transport)
 }
 
 // CloseAll evicts all transports and closes their idle connections immediately.

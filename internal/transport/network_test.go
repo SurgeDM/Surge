@@ -166,6 +166,29 @@ func TestNetworkPool_Reuse(t *testing.T) {
 	}
 }
 
+func TestNetworkPool_StaleIdleCallbackAfterCloseAll(t *testing.T) {
+	pool := &NetworkPool{}
+	defer pool.CloseAll()
+	old := pool.AcquireTransport("", "", 0)
+	pool.ReleaseTransport(old)
+	pool.mu.Lock()
+	lease := pool.transportMap[old]
+	gen := lease.timerGen
+	pool.mu.Unlock()
+
+	pool.CloseAll()
+	replacement := pool.AcquireTransport("", "", 0)
+	defer pool.ReleaseTransport(replacement)
+
+	// Simulate a timer that fired before CloseAll but acquired the lock after reuse.
+	pool.evictIdle(lease, gen)
+	again := pool.AcquireTransport("", "", 0)
+	defer pool.ReleaseTransport(again)
+	if again != replacement {
+		t.Fatal("stale idle callback evicted the replacement transport")
+	}
+}
+
 func TestNetworkPool_IdleCleanup(t *testing.T) {
 	pool := &NetworkPool{}
 	runtime := &types.RuntimeConfig{}
