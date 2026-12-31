@@ -49,6 +49,14 @@ func registerHTTPRoutes(mux *http.ServeMux, port int, defaultOutputDir string, s
 	})
 
 	mux.HandleFunc("/events", eventsHandler(service))
+	mux.HandleFunc("/capabilities", requireMethod(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
+		_, results := service.(downloadservice.ResultService)
+		artifacts := false
+		if owner, ok := service.(interface{ SupportsArtifactPolicies() bool }); ok {
+			artifacts = owner.SupportsArtifactPolicies()
+		}
+		writeJSONResponse(w, http.StatusOK, serverCapabilities{SchemaVersion: 1, Features: map[string]bool{"finalized_results": results, "artifact_sha256": artifacts, "destination_policy": artifacts}})
+	}))
 
 	// Settings persistence and live application are serialized by the owner.
 	mux.HandleFunc("/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -109,6 +117,10 @@ func registerHTTPRoutes(mux *http.ServeMux, port int, defaultOutputDir string, s
 			http.Error(w, "Invalid settings patch: "+err.Error(), jsonDecodeErrorStatus(err))
 			return
 		}
+		if patch.Categories != nil && categoryCommandsChanged(patch.Categories.Before, patch.Categories.Value) && !isDirectLoopbackRequest(r) {
+			http.Error(w, "post-download commands can only be changed from the local host", http.StatusForbidden)
+			return
+		}
 		updated, err := editor.PatchSettings(patch)
 		if err != nil {
 			status := http.StatusInternalServerError
@@ -132,6 +144,31 @@ func registerHTTPRoutes(mux *http.ServeMux, port int, defaultOutputDir string, s
 	mux.HandleFunc("/download", func(w http.ResponseWriter, r *http.Request) {
 		handleDownload(w, r, defaultOutputDir, service)
 	})
+	mux.HandleFunc("/download/result", requireMethod(http.MethodGet, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
+		owner, ok := service.(downloadservice.ResultService)
+		if !ok {
+			http.Error(w, "Finalized results are unavailable on this server", http.StatusNotImplemented)
+			return
+		}
+		// Only this endpoint certifies the post-finalization status contract.
+		w.Header().Set("X-Surge-Result-Version", "1")
+		status, err := owner.GetResult(id)
+		if err != nil {
+			code := lifecycleErrorStatus(err)
+			if errors.Is(err, downloadservice.ErrArtifactUnavailable) {
+				code = http.StatusConflict
+			}
+			http.Error(w, "Unable to retrieve finalized download result", code)
+			return
+		}
+		if status == nil {
+			http.Error(w, "Result unavailable", http.StatusInternalServerError)
+			return
+		}
+		result := *status
+		result.URL, result.Error = "", "" // No source credentials or raw errors in result snapshots.
+		writeJSONResponse(w, http.StatusOK, result)
+	})))
 	mux.HandleFunc("/download/duplicate", requireMethod(http.MethodPost, handleDuplicateCheck))
 
 	mux.HandleFunc("/download/batch", func(w http.ResponseWriter, r *http.Request) {
@@ -140,20 +177,30 @@ func registerHTTPRoutes(mux *http.ServeMux, port int, defaultOutputDir string, s
 
 	mux.HandleFunc("/pause", requireMethod(http.MethodPost, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
 		if err := service.Pause(id); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, err.Error(), lifecycleErrorStatus(err))
 			return
 		}
-		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "paused", "id": id})
+		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "pause_requested", "id": id})
+	})))
+
+	// Cancellation retains the same resumable checkpoint and record as pause.
+	// Keep the destructive Delete operation separate for existing API clients.
+	mux.HandleFunc("/cancel", requireMethod(http.MethodPost, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
+		if err := service.Pause(id); err != nil {
+			http.Error(w, err.Error(), lifecycleErrorStatus(err))
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "cancel_requested", "id": id})
 	})))
 
 	mux.HandleFunc("/pause-all", requireMethod(http.MethodPost, handlePauseAll(service)))
 
 	mux.HandleFunc("/resume", requireMethod(http.MethodPost, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
 		if err := service.Resume(id); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, err.Error(), lifecycleErrorStatus(err))
 			return
 		}
-		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "resumed", "id": id})
+		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "resume_requested", "id": id})
 	})))
 
 	mux.HandleFunc("/resume/batch", requireMethod(http.MethodPost, handleBatchResume(service)))
@@ -760,6 +807,42 @@ func statusCodeForResolveDownloadError(err error) int {
 	}
 }
 
+// isDirectLoopbackRequest rejects forwarded requests even when the proxy is local.
+func isDirectLoopbackRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() ||
+		strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Real-IP")) != "" {
+		return false
+	}
+	for _, value := range r.Header.Values("Forwarded") {
+		if strings.TrimSpace(value) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func categoryCommandsChanged(before, after []config.Category) bool {
+	commands := make(map[string]string)
+	for _, c := range before {
+		if c.PostDownloadCommand != "" {
+			commands[c.Name] = c.PostDownloadCommand
+		}
+	}
+	for _, c := range after {
+		if c.PostDownloadCommand != commands[c.Name] {
+			return true
+		}
+		delete(commands, c.Name)
+	}
+	return len(commands) != 0
+}
+
 func ensureOpenActionRequestAllowed(r *http.Request) error {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -811,4 +894,19 @@ func jsonDecodeErrorStatus(err error) int {
 
 type downloadCategoryService interface {
 	AssignCategory(string, string, bool) error
+}
+
+// lifecycleErrorStatus gives clients a stable distinction between missing jobs,
+// transition conflicts, and an unavailable engine without parsing diagnostics.
+func lifecycleErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, types.ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, types.ErrCompleted), errors.Is(err, types.ErrPausing), errors.Is(err, types.ErrAlreadyActive), errors.Is(err, types.ErrRemoving):
+		return http.StatusConflict
+	case errors.Is(err, types.ErrServiceUnavailable), errors.Is(err, types.ErrEngineNotInit), errors.Is(err, types.ErrPoolNotInit):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
 }

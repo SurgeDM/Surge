@@ -324,6 +324,7 @@ func TestHandleDownload_SkipApprovalUsesLifecycleEnqueue(t *testing.T) {
 	})
 
 	firstRange := make(chan string, 1)
+	inspectDone := make(chan struct{})
 	probeServer := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rangeHeader := r.Header.Get("Range")
 		select {
@@ -337,12 +338,19 @@ func TestHandleDownload_SkipApprovalUsesLifecycleEnqueue(t *testing.T) {
 			_, _ = w.Write([]byte("x"))
 			return
 		}
+		// Keep the transfer in the scheduler until its configuration has been checked.
+		select {
+		case <-inspectDone:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Range", "bytes 0-6/7")
 		w.Header().Set("Content-Length", "7")
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write([]byte("content"))
 	}))
 	defer probeServer.Close()
+	defer close(inspectDone)
 
 	tempDir := t.TempDir()
 	expectedFile := "from-extension.bin"
@@ -714,8 +722,25 @@ func (s *trackingDownloadService) AddWithID(url, path, filename string, mirrors 
 	return id, nil
 }
 
+func clearGlobalLifecycleForTest(t *testing.T) {
+	t.Helper()
+	globalLifecycleMu.Lock()
+	origLifecycle := GlobalLifecycle
+	origService := GlobalService
+	GlobalLifecycle = nil
+	GlobalService = nil
+	globalLifecycleMu.Unlock()
+	t.Cleanup(func() {
+		globalLifecycleMu.Lock()
+		GlobalLifecycle = origLifecycle
+		GlobalService = origService
+		globalLifecycleMu.Unlock()
+	})
+}
+
 func TestHandleDownload_WithCustomID_CallsAddWithID(t *testing.T) {
 	setupIsolatedCmdState(t)
+	clearGlobalLifecycleForTest(t)
 
 	svc := &trackingDownloadService{}
 	body := `{"url": "https://example.com/test.bin", "id": "custom-id-999", "skip_approval": true}`
@@ -751,6 +776,7 @@ func TestHandleDownload_WithCustomID_CallsAddWithID(t *testing.T) {
 
 func TestHandleDownload_WithoutCustomID_CallsAdd(t *testing.T) {
 	setupIsolatedCmdState(t)
+	clearGlobalLifecycleForTest(t)
 
 	svc := &trackingDownloadService{}
 	body := `{"url": "https://example.com/test.bin", "skip_approval": true}`
@@ -780,6 +806,7 @@ func TestHandleDownload_WithoutCustomID_CallsAdd(t *testing.T) {
 
 func TestHandleDownload_WithQueryParamID_CallsAddWithID(t *testing.T) {
 	setupIsolatedCmdState(t)
+	clearGlobalLifecycleForTest(t)
 
 	svc := &trackingDownloadService{}
 	body := `{"url": "https://example.com/test.bin", "skip_approval": true}`
@@ -880,6 +907,7 @@ func TestHandleDownload_WithCustomID_LifecycleEnqueue(t *testing.T) {
 
 func TestHandleDownload_RejectsInvalidCustomIDs(t *testing.T) {
 	setupIsolatedCmdState(t)
+	clearGlobalLifecycleForTest(t)
 	for _, target := range []struct{ url, body string }{
 		{"/download", `{"url":"https://example.com/file","id":"../bad","skip_approval":true}`},
 		{"/download?id=bad%2Fid", `{"url":"https://example.com/file","skip_approval":true}`},
@@ -902,6 +930,7 @@ func (s *duplicateIDService) AddWithID(url, path, filename string, mirrors []str
 
 func TestHandleDownload_DuplicateIDDoesNotRecordPreflightError(t *testing.T) {
 	setupIsolatedCmdState(t)
+	clearGlobalLifecycleForTest(t)
 	rec := httptest.NewRecorder()
 	handleDownload(rec, httptest.NewRequest(http.MethodPost, "/download", strings.NewReader(`{"url":"https://example.com/file","id":"existing","skip_approval":true}`)), "", &duplicateIDService{})
 	if rec.Code != http.StatusConflict {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,20 +24,24 @@ import (
 	"github.com/google/uuid"
 )
 
+// Leave time to return a definitive failure before the extension's 25-second deadline.
+const browserHandoffTimeout = 20 * time.Second
+
 // DownloadRequest represents a download request from the browser extension
 type DownloadRequest struct {
-	ID                   string            `json:"id,omitempty"`
-	URL                  string            `json:"url"`
-	Filename             string            `json:"filename,omitempty"`
-	Path                 string            `json:"path,omitempty"`
-	RelativeToDefaultDir bool              `json:"relative_to_default_dir,omitempty"`
-	Mirrors              []string          `json:"mirrors,omitempty"`
-	SkipApproval         bool              `json:"skip_approval,omitempty"`          // Extension validated request, skip TUI prompt
-	SkipDuplicateWarning bool              `json:"skip_duplicate_warning,omitempty"` // Client opted out of duplicate warnings
-	Headers              map[string]string `json:"headers,omitempty"`                // Custom HTTP headers from browser (cookies, auth, etc.)
-	IsExplicitCategory   bool              `json:"is_explicit_category,omitempty"`
-	Workers              int               `json:"workers,omitempty"`        // Per-task worker count override (bypasses √size heuristic when >0)
-	MinChunkSize         int64             `json:"min_chunk_size,omitempty"` // Per-task minimum chunk size override
+	ID                   string               `json:"id,omitempty"`
+	Artifact             types.ArtifactPolicy `json:"artifact,omitzero"`
+	URL                  string               `json:"url"`
+	Filename             string               `json:"filename,omitempty"`
+	Path                 string               `json:"path,omitempty"`
+	RelativeToDefaultDir bool                 `json:"relative_to_default_dir,omitempty"`
+	Mirrors              []string             `json:"mirrors,omitempty"`
+	SkipApproval         bool                 `json:"skip_approval,omitempty"`          // Extension validated request, skip TUI prompt
+	SkipDuplicateWarning bool                 `json:"skip_duplicate_warning,omitempty"` // Client opted out of duplicate warnings
+	Headers              map[string]string    `json:"headers,omitempty"`                // Custom HTTP headers from browser (cookies, auth, etc.)
+	IsExplicitCategory   bool                 `json:"is_explicit_category,omitempty"`
+	Workers              int                  `json:"workers,omitempty"`        // Per-task worker count override (bypasses √size heuristic when >0)
+	MinChunkSize         int64                `json:"min_chunk_size,omitempty"` // Per-task minimum chunk size override
 }
 
 type BatchDownloadRequest struct {
@@ -124,7 +129,15 @@ func handleDownload(w http.ResponseWriter, r *http.Request, defaultOutputDir str
 		}
 		recordPreflightDownloadError(resolved.urlForAdd, resolved.outPath, err)
 		publishSystemLog(fmt.Sprintf("Error adding download from %s: %v", utils.URLHostForLog(resolved.urlForAdd), err))
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		var networkErr net.Error
+		switch {
+		case errors.As(err, &networkErr) && networkErr.Timeout():
+			status = http.StatusGatewayTimeout
+		case errors.Is(err, types.ErrDestinationExists):
+			status = http.StatusConflict
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 
@@ -195,6 +208,10 @@ func validateDownloadRequest(req DownloadRequest) (DownloadRequest, error) {
 			return DownloadRequest{}, err
 		}
 	}
+	if err := req.Artifact.Validate(); err != nil {
+		return DownloadRequest{}, err
+	}
+	req.Artifact = req.Artifact.Normalized()
 	if req.URL == "" {
 		return DownloadRequest{}, fmt.Errorf("url is required")
 	}
@@ -223,6 +240,7 @@ func validateDownloadRequest(req DownloadRequest) (DownloadRequest, error) {
 	}
 	return DownloadRequest{
 		ID:                   req.ID,
+		Artifact:             req.Artifact,
 		URL:                  req.URL,
 		Filename:             filename,
 		Path:                 requestPath,
@@ -281,9 +299,14 @@ func handleBatchDownload(w http.ResponseWriter, r *http.Request, defaultOutputDi
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if !req.SkipApproval && validated.Artifact != (types.ArtifactPolicy{}) {
+			http.Error(w, "Interactive approval does not support artifact policies", http.StatusConflict)
+			return
+		}
 		urlForAdd, mirrorsForAdd := normalizeDownloadTargets(validated.URL, validated.Mirrors)
 		itemPath := utils.EnsureAbsPath(resolveOutputDir(validated.Path, validated.RelativeToDefaultDir, defaultOutputDir, settings))
 		requests = append(requests, types.DownloadEvent{
+			Artifact:           validated.Artifact,
 			Type:               types.EventRequest,
 			DownloadID:         uuid.New().String(),
 			URL:                urlForAdd,
@@ -328,6 +351,7 @@ func handleBatchDownload(w http.ResponseWriter, r *http.Request, defaultOutputDi
 	for _, item := range requests {
 		resolved := &resolvedDownloadRequest{
 			request: DownloadRequest{
+				Artifact:           item.Artifact,
 				URL:                item.URL,
 				Filename:           item.Filename,
 				Path:               item.Path,
@@ -458,6 +482,10 @@ func maybeRequireDownloadApproval(ctx context.Context, w http.ResponseWriter, se
 	}
 
 	if serverProgram != nil {
+		if req.Artifact != (types.ArtifactPolicy{}) {
+			http.Error(w, "Interactive approval does not support artifact policies", http.StatusConflict)
+			return true
+		}
 		utils.Debug("Requesting TUI confirmation for host %s (Duplicate: %v)", utils.URLHostForLog(req.URL), resolved.isDuplicate)
 
 		downloadID := req.ID
@@ -554,16 +582,18 @@ func enqueueDownloadRequest(r *http.Request, service service.DownloadService, re
 	}
 
 	if lifecycle != nil {
-		dlReq := &orchestrator.DownloadRequest{
+		dlReq := &orchestrator.DownloadRequest{Artifact: req.Artifact,
 			URL:                resolved.urlForAdd,
 			Filename:           req.Filename,
 			Path:               resolved.outPath,
 			Mirrors:            resolved.mirrorsForAdd,
 			Headers:            req.Headers,
 			IsExplicitCategory: req.IsExplicitCategory,
-			SkipApproval:       req.SkipApproval,
 			Workers:            req.Workers,
 			MinChunkSize:       req.MinChunkSize,
+		}
+		if r.Header.Get("X-Requested-With") == "SurgeExtension" {
+			dlReq.EnqueueTimeout = browserHandoffTimeout
 		}
 		// Use the application-level enqueue context instead of r.Context().
 		// The HTTP request context is cancelled when the handler returns or
@@ -577,6 +607,9 @@ func enqueueDownloadRequest(r *http.Request, service service.DownloadService, re
 		return lifecycle.Enqueue(ctx, dlReq)
 	}
 
+	if req.Artifact != (types.ArtifactPolicy{}) {
+		return "", "", fmt.Errorf("server service does not support artifact policies")
+	}
 	if reqID != "" {
 		id, err := service.AddWithID(resolved.urlForAdd, resolved.outPath, req.Filename, resolved.mirrorsForAdd, req.Headers, reqID, req.IsExplicitCategory, req.Workers, req.MinChunkSize)
 		return id, req.Filename, err

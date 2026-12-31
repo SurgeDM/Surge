@@ -24,9 +24,12 @@ func selfUpdateCmd(currentVersion string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
-		info, err := selfupdate.Update(ctx, selfupdate.Options{
-			CurrentVersion: currentVersion,
-		})
+		opts := selfupdate.Options{CurrentVersion: currentVersion}
+		if runtime.GOOS == "windows" {
+			path, err := selfupdate.PrepareWindowsSetup(ctx, opts)
+			return selfUpdateResultMsg{setupPath: path, err: err}
+		}
+		info, err := selfupdate.Update(ctx, opts)
 		return selfUpdateResultMsg{Info: info, err: err}
 	}
 }

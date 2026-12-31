@@ -21,23 +21,48 @@ import (
 
 const terminalSendTimeout = 3 * time.Second
 
+var errCompletionUndelivered = errors.New("could not deliver download completion")
+
 // safeSendProgress sends msg on ch, recovering from panics caused by sending
 // on a closed channel (which can happen during shutdown).
-func safeSendProgress(ch chan<- types.DownloadEvent, msg types.DownloadEvent, doneCh <-chan struct{}) {
+func safeSendProgress(ch chan<- types.DownloadEvent, msg types.DownloadEvent, doneCh <-chan struct{}) (sent bool) {
+	return sendProgressUntil(ch, msg, doneCh, nil)
+}
+
+func sendProgressUntil(ch chan<- types.DownloadEvent, msg types.DownloadEvent, doneCh, stop <-chan struct{}) (sent bool) {
 	defer func() { _ = recover() }()
 	select {
+	case <-stop:
+		return false
+	default:
+	}
+	select {
 	case ch <- msg:
-		return
+		return true
 	default:
 	}
 	timer := time.NewTimer(terminalSendTimeout)
 	defer timer.Stop()
 	select {
 	case ch <- msg:
+		return true
 	case <-doneCh:
+	case <-stop:
 	case <-timer.C:
 		utils.Debug("safeSendProgress: timed out delivering event %v", msg.Type)
 	}
+	return false
+}
+
+// The lifecycle bus drains ingress until its scheduler has stopped, so a
+// managed completion can wait through backpressure without timing out.
+func sendCompletion(ch chan<- types.DownloadEvent, msg types.DownloadEvent, managed bool) (sent bool) {
+	if !managed {
+		return safeSendProgress(ch, msg, nil)
+	}
+	defer func() { _ = recover() }()
+	ch <- msg
+	return true
 }
 
 // uniqueFilePath returns a unique file path by appending (1), (2), etc. if the file exists
@@ -88,6 +113,10 @@ func uniqueFilePath(path string) string {
 
 // RunDownload is the main entry point for downloads executed by the Engine pool
 func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
+	return runDownload(ctx, cfg, nil)
+}
+
+func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete func(string) (bool, error)) error {
 	start := time.Now()
 	if cfg.Runtime == nil {
 		cfg.Runtime = types.DefaultRuntimeConfig()
@@ -132,6 +161,15 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 		finalFilename = filepath.Base(finalDestPath)
 		utils.Debug("Resuming download, using saved destPath: %s", finalDestPath)
 	}
+	// A cleanup failure or a crash can leave both published and working names
+	// pointing to one inode. Never open that working name for another transfer.
+	published, err := utils.SameFilePaths(finalDestPath, finalDestPath+types.IncompleteSuffix)
+	if err != nil {
+		return err
+	}
+	if published {
+		return types.ErrCompleted
+	}
 	utils.Debug("Destination path: %s", finalDestPath)
 
 	var progState *progress.DownloadProgress
@@ -152,7 +190,7 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 	if cfg.ProgressCh != nil {
 		rateLimit, rateLimitSet := currentRateLimit()
 		safeSendProgress(cfg.ProgressCh, types.DownloadEvent{
-			Type:         types.EventStarted,
+			Type: types.EventStarted, Artifact: cfg.Artifact,
 			DownloadID:   cfg.ID,
 			URL:          cfg.URL,
 			Filename:     finalFilename,
@@ -308,6 +346,29 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 		} else if info, err := os.Stat(finalDestPath); err == nil && info.Mode().IsRegular() {
 			effectiveTotalSize = info.Size()
 		}
+		cfg.TotalSize = effectiveTotalSize
+		if cfg.Artifact.ExpectedSHA256 != "" {
+			if progState != nil {
+				progState.Verifying.Store(true)
+			}
+			cfg.Artifact.Verification = "verifying"
+			if cfg.ProgressCh != nil {
+				safeSendProgress(cfg.ProgressCh, types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: "Verifying SHA-256", Artifact: cfg.Artifact}, ctx.Done())
+			}
+			digest, err := hashArtifact(ctx, finalDestPath+types.IncompleteSuffix)
+			if progState != nil {
+				progState.Verifying.Store(false)
+			}
+			if err != nil {
+				return err
+			}
+			cfg.Artifact.SHA256 = digest
+			if digest != cfg.Artifact.ExpectedSHA256 {
+				cfg.Artifact.Verification = "mismatch"
+				return types.ErrIntegrityMismatch
+			}
+			cfg.Artifact.Verification = "verified"
+		}
 		var elapsed time.Duration
 		if progState != nil {
 			_, elapsed = progState.FinalizeSession(effectiveTotalSize)
@@ -323,10 +384,17 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 		}
 
 		if cfg.ProgressCh != nil {
+			var managed bool
+			if beforeComplete != nil {
+				var err error
+				managed, err = beforeComplete(cfg.ID)
+				if err != nil {
+					return err
+				}
+			}
 			rateLimit, rateLimitSet := currentRateLimit()
-			// EventComplete is terminal-reliable and must not be dropped due to canceled context.
-			safeSendProgress(cfg.ProgressCh, types.DownloadEvent{
-				Type:         types.EventComplete,
+			if !sendCompletion(cfg.ProgressCh, types.DownloadEvent{
+				Type: types.EventComplete, Artifact: cfg.Artifact,
 				DownloadID:   cfg.ID,
 				Filename:     finalFilename,
 				Elapsed:      elapsed,
@@ -334,7 +402,9 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 				AvgSpeed:     avgSpeed,
 				RateLimit:    rateLimit,
 				RateLimitSet: rateLimitSet,
-			}, nil)
+			}, managed) {
+				return errCompletionUndelivered
+			}
 		}
 		return nil
 	}

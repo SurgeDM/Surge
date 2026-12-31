@@ -43,16 +43,12 @@ func InferFilenameFromURL(rawURL string) string {
 	}
 
 	query := parsed.Query()
-	if name := strings.TrimSpace(query.Get("filename")); name != "" {
-		if base := strings.TrimSpace(path.Base(name)); isSafeComponent(base) {
-			utils.Debug("Inferred filename from query param 'filename': %s", base)
-			return base
-		}
-	}
-	if name := strings.TrimSpace(query.Get("file")); name != "" {
-		if base := strings.TrimSpace(path.Base(name)); isSafeComponent(base) {
-			utils.Debug("Inferred filename from query param 'file': %s", base)
-			return base
+	for _, key := range []string{"filename", "file"} {
+		if name := strings.TrimSpace(query.Get(key)); name != "" {
+			if base := strings.TrimSpace(path.Base(name)); isSafeComponent(base) {
+				utils.Debug("Inferred filename from query param '%s': %s", key, base)
+				return base
+			}
 		}
 	}
 
@@ -62,6 +58,10 @@ func InferFilenameFromURL(rawURL string) string {
 	}
 	utils.Debug("Inferred filename from URL path: %s", base)
 	return base
+}
+
+func isDestinationFilename(name string) bool {
+	return filepath.IsLocal(name) && !strings.ContainsAny(name, "/\\:\x00") && name != "."
 }
 
 // GetUniqueFilename keeps final files and .surge working files in the same
@@ -76,12 +76,12 @@ func GetUniqueFilename(dir, filename string, isNameActive func(string, string) b
 	if filename == "" {
 		return filename
 	}
-	if !filepath.IsLocal(filename) || strings.ContainsAny(filename, "/\\:\x00") || filename == "." {
+	if !isDestinationFilename(filename) {
 		return ""
 	}
 
 	existsOnDisk := func(name string) bool {
-		if !filepath.IsLocal(name) || strings.ContainsAny(name, "/\\:\x00") || name == "." {
+		if !isDestinationFilename(name) {
 			return true
 		}
 		targetPath := filepath.Join(dir, name)
@@ -175,10 +175,14 @@ func getBaseFilename(url, candidate string, pr *probing.ProbeResult) string {
 // ResolveDestination centralizes routing and naming so CLI, TUI, and API
 // requests all land on the same final path before the engine starts downloading.
 func ResolveDestination(url, candidateFilename, defaultDir string, routeToCategory bool, settings *config.Settings, pr *probing.ProbeResult, isNameActive func(string, string) bool) (string, string, error) {
+	return resolveDestinationWithPolicy(url, candidateFilename, defaultDir, routeToCategory, settings, pr, isNameActive, "")
+}
+
+func resolveDestinationWithPolicy(url, candidateFilename, defaultDir string, routeToCategory bool, settings *config.Settings, pr *probing.ProbeResult, isNameActive func(string, string) bool, onExists string) (string, string, error) {
 	filename := getBaseFilename(url, candidateFilename, pr)
 
 	destPath := defaultDir
-	if routeToCategory && settings != nil && config.Resolve[bool](settings.Categories.CategoryEnabled) && filename != "" {
+	if routeToCategory {
 		var err error
 		destPath, err = GetCategoryPath(filename, defaultDir, settings)
 		if err != nil {
@@ -189,6 +193,23 @@ func ResolveDestination(url, candidateFilename, defaultDir string, routeToCatego
 	// Safety: Truncate early so GetUniqueFilename has room to append a suffix
 	filename = utils.TruncateFilename(filename)
 
+	if onExists == "fail" {
+		if !isDestinationFilename(filename) {
+			return "", "", fmt.Errorf("invalid filename")
+		}
+		target := filepath.Join(destPath, filename)
+		for _, path := range []string{target, target + types.IncompleteSuffix} {
+			if _, err := os.Lstat(path); err == nil {
+				return "", "", types.ErrDestinationExists
+			} else if !os.IsNotExist(err) {
+				return "", "", err
+			}
+		}
+		if isNameActive != nil && isNameActive(destPath, filename) {
+			return "", "", types.ErrDestinationExists
+		}
+		return destPath, filename, nil
+	}
 	finalFilename := GetUniqueFilename(destPath, filename, isNameActive)
 	if finalFilename == "" {
 		return "", "", fmt.Errorf("could not determine a unique filename for %s in %q; check directory access and existing filenames", url, destPath)
@@ -197,15 +218,6 @@ func ResolveDestination(url, candidateFilename, defaultDir string, routeToCatego
 	return destPath, finalFilename, nil
 }
 
-// RemoveIncompleteFile drops only the reserved working file, leaving any
-// promoted final file untouched.
-func RemoveIncompleteFile(destPath string) error {
-	if destPath == "" {
-		return nil
-	}
-	surgePath := destPath + types.IncompleteSuffix
-	if err := retryRemove(surgePath); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
+func retryRemove(path string) error {
+	return retryFileRemoval(path, os.Remove)
 }

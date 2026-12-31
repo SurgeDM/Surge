@@ -4,7 +4,6 @@
 
 **Blazing fast TUI download manager built in Go for power users**
 
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/SurgeDM/Surge)
 [![Release](https://img.shields.io/github/v/release/SurgeDM/Surge?style=flat-square&color=blue)](https://github.com/SurgeDM/Surge/releases)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/SurgeDM/Surge?style=flat-square&color=cyan)](go.mod)
 [![License](https://img.shields.io/badge/License-MIT-grey.svg?style=flat-square)](LICENSE)
@@ -61,16 +60,21 @@ Surge is available on multiple platforms. Choose the method that works best for 
 
 | Platform / Method                  | Command / Instructions                                                           | Notes                                        |
 | :--------------------------------- | :------------------------------------------------------------------------------- | :------------------------------------------- |
-| **Prebuilt Binary**          | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Easiest method. Just download and run.       |
+| **Windows Setup** | [Download Setup from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Recommended for Windows. Run `Surge_<version>_windows_setup.exe` to get the right build for your PC, add Surge to your user `PATH`, and set up the bundled Nerd Font. |
+| **macOS / Linux (Homebrew)** | `brew install SurgeDM/tap/surge`                                      | Recommended for Mac/Linux users.             |
+| **macOS / Linux (Install Script)** | `curl -fsSL https://surgedm.github.io/install \| sh` | Verifies the release checksum and installs to `~/.local/bin`. Run again to update. [Script options](docs/getting-started.md#install-surge). |
+| **Windows package managers** | `winget install surge-downloader.surge`<br />or<br />`scoop install surge`<br />or<br />`choco install surge` | Use the same package manager for updates. |
+| **Prebuilt Binary**          | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Extract the archive for your platform and run Surge.       |
 | **Linux AppImage**           | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Run `chmod +x Surge_..._linux_x86_64.AppImage`, then `./Surge_..._linux_x86_64.AppImage`. Supports delta updates. |
 | **Arch Linux (AUR)**         | `yay -S surge`                                                                 | Managed via AUR.                             |
-| **macOS / Linux (Homebrew)** | `brew install SurgeDM/tap/surge`                                      | Recommended for Mac/Linux users.             |
-| **Nix / NixOS**              | `nix profile install --refresh github:SurgeDM/Surge`                   | Installs the official release and adds `surge` to your Nix profile. [Nix instructions](docs/getting-started.md#nix-installation-and-updates). |
-| **Windows**         | `winget install surge-downloader.surge`<br />or<br />`scoop install surge`<br />or<br />`choco install surge` | Recommended for Windows users.               |
+| **Nix / NixOS**              | `nix profile install nixpkgs#surge-downloader`                         | Installs `surge` from your Nixpkgs channel. [Nix instructions](docs/getting-started.md#nix-installation-and-updates). |
+| **FreeBSD**                  | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Extract the `freebsd` archive for your architecture and run `surge`. User service management and power actions are unavailable. |
 | **Dockerfile**               | [See instructions](#4-server-mode-with-docker-compose)                              | Run Surge in server mode with Docker Compose |
 | **Go Install**               | `go install github.com/SurgeDM/Surge@latest`                          | Requires Go 1.25+                           |
 
 ---
+
+To upgrade a Windows Setup installation, choose **Install update** in Surge. Surge downloads and verifies the newer Setup, then closes so Setup can run. To uninstall, use **Settings → Apps → Installed apps**. Your settings and history stay in `%APPDATA%\surge`, and your downloads stay in their chosen folders. Windows ZIP archives are also available on the release page.
 
 ## Usage
 
@@ -145,6 +149,7 @@ surge service uninstall
 
 `surge` and `surge server` bind the HTTP API to `0.0.0.0` (all interfaces) by default.
 This means the server is accessible via `localhost` (127.0.0.1) as well as your local network IP.
+To accept connections from this machine only, run `surge config Network.bind_host 127.0.0.1` and restart Surge.
 
 The API is token-protected. Generate/read your token by running:
 

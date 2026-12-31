@@ -5,6 +5,7 @@ import {
   buildEventStreamHeaders,
   coerceStoredBoolean,
   extractPathInfo,
+  filenameHintForSurge,
   filterPendingDuplicates,
   findReachableCandidate,
   openEventStream,
@@ -115,12 +116,14 @@ describe('background logic', () => {
     const openPopup = vi.fn().mockResolvedValue(undefined);
     const sendPrompt = vi.fn().mockResolvedValue(undefined);
 
-    const nextCounter = await queueDuplicateDownload({
+    await queueDuplicateDownload({
       pendingDuplicates,
-      pendingDuplicateCounter: 0,
+      pendingId: 'dup_1',
       url: 'https://example.com/file.zip',
       filename: 'file.zip',
+      browserFilename: 'renamed.zip',
       directory: '/downloads',
+      headers: { 'X-Download-Token': 'snapshot' },
       persistPendingDuplicates,
       updateBadge,
       openPopup,
@@ -128,13 +131,14 @@ describe('background logic', () => {
       now: () => 1234,
     });
 
-    expect(nextCounter).toBe(1);
     expect([...pendingDuplicates]).toEqual([[
       'dup_1',
       {
         url: 'https://example.com/file.zip',
         filename: 'file.zip',
+        browserFilename: 'renamed.zip',
         directory: '/downloads',
+        headers: { 'X-Download-Token': 'snapshot' },
         timestamp: 1234,
       },
     ]]);
@@ -166,10 +170,10 @@ describe('background logic', () => {
 
   it('filters expired pending duplicates during rehydration', () => {
     expect(filterPendingDuplicates([
-      ['dup_1', { url: 'a', filename: 'a', directory: '', timestamp: 50 }],
-      ['dup_2', { url: 'b', filename: 'b', directory: '', timestamp: 150 }],
+      ['dup_1', { url: 'a', filename: 'a', directory: '', headers: {}, timestamp: 50 }],
+      ['dup_2', { url: 'b', filename: 'b', directory: '', headers: {}, timestamp: 150 }],
     ], 200, 100)).toEqual([
-      ['dup_2', { url: 'b', filename: 'b', directory: '', timestamp: 150 }],
+      ['dup_2', { url: 'b', filename: 'b', directory: '', headers: {}, timestamp: 150 }],
     ]);
   });
 
@@ -190,5 +194,26 @@ describe('background logic', () => {
       filename: 'plain.txt',
       directory: '',
     });
+  });
+
+  it('drops filename hints that the Surge server would reject', () => {
+    expect(filenameHintForSurge('renamed.zip')).toBe('renamed.zip');
+    expect(filenameHintForSurge('report v1.2.pdf')).toBe('report v1.2.pdf');
+    expect(filenameHintForSurge('')).toBe('');
+    for (const rejected of ['report..pdf', '..', '.', 'a:b.zip', 'a/b.zip', 'a\\b.zip', 'a\u0000b.zip']) {
+      expect(filenameHintForSurge(rejected)).toBe('');
+    }
+  });
+
+  it('drops Windows device names, with or without an extension', () => {
+    for (const rejected of [
+      'CON', 'con', 'PRN', 'AUX', 'NUL', 'COM1', 'lpt9', 'COM\u00b9', 'LPT\u00b3', 'CONIN$', 'conout$', 'AUX ', 'NUL.', 'CON. ',
+      'con.txt', 'aux.js', 'nul.txt', 'CON.zip', 'com1.bin', 'PRN.pdf', 'con .txt', 'nul.tar.gz',
+    ]) {
+      expect(filenameHintForSurge(rejected)).toBe('');
+    }
+    for (const accepted of ['COM0', 'COM10', 'LPT10', 'CLOCK$', 'console.log', 'nullable.txt', 'conx.txt', 'auxiliary.js']) {
+      expect(filenameHintForSurge(accepted)).toBe(accepted);
+    }
   });
 });

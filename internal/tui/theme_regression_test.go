@@ -96,7 +96,7 @@ func TestThemeSwitchRefreshesExistingUI(t *testing.T) {
 					}
 				}
 				// Also exercise cached status colors after changing a named theme.
-				if !strings.Contains(components.StatusError.Render(), lipgloss.NewStyle().Foreground(colors.StateError()).Render("\u2716 Error")) {
+				if !strings.Contains(components.StatusError.Render(), lipgloss.NewStyle().Foreground(colors.StateError()).Render("\u2717 Error")) {
 					t.Fatal("status cache retained its old palette")
 				}
 			})

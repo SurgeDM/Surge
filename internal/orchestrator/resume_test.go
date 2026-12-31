@@ -1,0 +1,268 @@
+package orchestrator
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/SurgeDM/Surge/internal/config"
+	"github.com/SurgeDM/Surge/internal/progress"
+	"github.com/SurgeDM/Surge/internal/scheduler"
+	"github.com/SurgeDM/Surge/internal/testutil"
+	"github.com/SurgeDM/Surge/internal/types"
+)
+
+func TestResumeBatchRespectsMaxConcurrentDownloads(t *testing.T) {
+	tmpDir := testutil.SetupStateDB(t)
+
+	var activeRequests atomic.Int64
+	var peakRequests atomic.Int64
+	handler := func(started chan<- struct{}, release <-chan struct{}) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			active := activeRequests.Add(1)
+			for peak := peakRequests.Load(); active > peak && !peakRequests.CompareAndSwap(peak, active); peak = peakRequests.Load() {
+			}
+			defer activeRequests.Add(-1)
+
+			started <- struct{}{}
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusOK)
+			<-release
+			_, _ = w.Write([]byte("x"))
+		}
+	}
+
+	activeStarted := make(chan struct{}, 1)
+	resumeAStarted := make(chan struct{}, 1)
+	resumeBStarted := make(chan struct{}, 1)
+	activeRelease := make(chan struct{})
+	resumeARelease := make(chan struct{})
+	resumeBRelease := make(chan struct{})
+
+	activeServer := httptest.NewServer(handler(activeStarted, activeRelease))
+	defer activeServer.Close()
+	resumeAServer := httptest.NewServer(handler(resumeAStarted, resumeARelease))
+	defer resumeAServer.Close()
+	resumeBServer := httptest.NewServer(handler(resumeBStarted, resumeBRelease))
+	defer resumeBServer.Close()
+
+	releaseActive := sync.OnceFunc(func() { close(activeRelease) })
+	releaseResumeA := sync.OnceFunc(func() { close(resumeARelease) })
+	releaseResumeB := sync.OnceFunc(func() { close(resumeBRelease) })
+
+	pool := scheduler.New(make(chan types.DownloadEvent, 64), 1)
+	mgr := NewLifecycleManager(pool, nil, nil)
+	defer mgr.Shutdown()
+	defer func() {
+		releaseActive()
+		releaseResumeA()
+		releaseResumeB()
+	}()
+
+	activeDest := filepath.Join(tmpDir, "active.bin")
+	if err := os.WriteFile(activeDest+types.IncompleteSuffix, nil, 0o644); err != nil {
+		t.Fatalf("failed to pre-create active working file: %v", err)
+	}
+	if !pool.Add(types.DownloadRecord{
+		ID:            "active",
+		URL:           activeServer.URL,
+		OutputPath:    tmpDir,
+		Filename:      "active.bin",
+		ProgressState: progress.New("active", 1),
+		Runtime:       &types.RuntimeConfig{},
+	}) {
+		t.Fatal("active download was refused")
+	}
+	select {
+	case <-activeStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("active download did not start")
+	}
+
+	for _, tc := range []struct {
+		id       string
+		filename string
+		url      string
+	}{
+		{id: "resume-a", filename: "resume-a.bin", url: resumeAServer.URL},
+		{id: "resume-b", filename: "resume-b.bin", url: resumeBServer.URL},
+	} {
+		destPath := filepath.Join(tmpDir, tc.filename)
+		if err := os.WriteFile(destPath+types.IncompleteSuffix, nil, 0o644); err != nil {
+			t.Fatalf("failed to pre-create resume working file: %v", err)
+		}
+		testutil.SeedMasterList(t, types.DownloadRecord{
+			ID:       tc.id,
+			URL:      tc.url,
+			DestPath: destPath,
+			Filename: tc.filename,
+			Status:   "paused",
+		})
+	}
+
+	errs := mgr.ResumeBatch([]string{"resume-a", "resume-b"})
+	if len(errs) != 2 || errs[0] != nil || errs[1] != nil {
+		t.Fatalf("ResumeBatch errors = %v, want two successful admissions", errs)
+	}
+	for _, id := range []string{"resume-a", "resume-b"} {
+		status := pool.GetStatus(id)
+		if status == nil || status.Status != "queued" {
+			t.Fatalf("%s status = %+v, want queued", id, status)
+		}
+	}
+	if got := peakRequests.Load(); got != 1 {
+		t.Fatalf("peak active requests = %d, want 1 while worker is occupied", got)
+	}
+	select {
+	case <-resumeAStarted:
+		t.Fatal("first resumed download bypassed the occupied worker")
+	case <-resumeBStarted:
+		t.Fatal("second resumed download bypassed the occupied worker")
+	default:
+	}
+
+	releaseActive()
+	select {
+	case <-resumeAStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first resumed download did not start after the worker became available")
+	}
+	if got := peakRequests.Load(); got != 1 {
+		t.Fatalf("peak active requests = %d, want 1 after first resume started", got)
+	}
+	if status := pool.GetStatus("resume-b"); status == nil || status.Status != "queued" {
+		t.Fatalf("resume-b status = %+v, want queued", status)
+	}
+
+	releaseResumeA()
+	select {
+	case <-resumeBStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second resumed download did not start after the first resumed download finished")
+	}
+	if got := peakRequests.Load(); got != 1 {
+		t.Fatalf("peak active requests = %d, want 1 after second resume started", got)
+	}
+	releaseResumeB()
+}
+
+// Duplicate IDs inside one ResumeBatch must not double-enqueue: the first
+// occurrence resumes normally, repeats report ErrAlreadyActive, and the pool
+// ends up with exactly one entry.
+func TestResumeBatch_DuplicateIDsGetAlreadyActive(t *testing.T) {
+	tmpDir := testutil.SetupStateDB(t)
+
+	// Block the response body so the resumed download stays in-flight and the
+	// pool-size assertion below stays deterministic.
+	unblock := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "16")
+		w.WriteHeader(http.StatusOK)
+		<-unblock
+	}))
+	defer ts.Close()
+
+	const id = "dup-resume"
+	testutil.SeedMasterList(t, types.DownloadRecord{
+		ID:       id,
+		URL:      ts.URL,
+		DestPath: filepath.Join(tmpDir, "dup.bin"),
+		Filename: "dup.bin",
+		Status:   "paused",
+	})
+
+	pool := scheduler.New(make(chan types.DownloadEvent, 16), 1)
+	mgr := NewLifecycleManager(pool, nil, nil)
+	defer mgr.Shutdown()
+	// Release the handler before shutdown so the worker cannot linger in
+	// RunDownload while GracefulShutdown waits on the wait group.
+	defer close(unblock)
+
+	errs := mgr.ResumeBatch([]string{id, id})
+	if len(errs) != 2 {
+		t.Fatalf("len(errs) = %d, want 2", len(errs))
+	}
+	if errs[0] != nil {
+		t.Fatalf("errs[0] = %v, want nil", errs[0])
+	}
+	if !errors.Is(errs[1], types.ErrAlreadyActive) {
+		t.Fatalf("errs[1] = %v, want ErrAlreadyActive", errs[1])
+	}
+
+	if all := pool.GetAll(); len(all) != 1 {
+		t.Fatalf("pool holds %d entries, want exactly 1", len(all))
+	}
+}
+
+func TestResumeContinuesWhenEventPublicationFails(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		name := "single"
+		if batch {
+			name = "batch"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testutil.SetupStateDB(t)
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "16")
+				w.WriteHeader(http.StatusOK)
+				<-release
+			}))
+			defer server.Close()
+			testutil.SeedMasterList(t, types.DownloadRecord{ID: "resume", URL: server.URL, DestPath: filepath.Join(dir, "file.bin"), Filename: "file.bin", Status: "paused"})
+			bus := NewEventBus()
+			pool := scheduler.New(bus.InputCh, 1)
+			mgr := NewLifecycleManager(pool, bus, nil)
+			defer mgr.Shutdown()
+			defer close(release)
+			// Cancel publishing without closing InputCh: the scheduler remains usable.
+			bus.cancel()
+			if batch {
+				errs := mgr.ResumeBatch([]string{"resume"})
+				if len(errs) != 1 || errs[0] != nil {
+					t.Fatalf("resume failed on publication error: %v", errs)
+				}
+			} else if err := mgr.Resume("resume"); err != nil {
+				t.Fatalf("resume failed on publication error: %v", err)
+			}
+			if pool.GetStatus("resume") == nil {
+				t.Fatal("publication failure discarded the resumed download")
+			}
+		})
+	}
+}
+
+func TestBuildResumeConfig_RestoresPersistedHeaders(t *testing.T) {
+	entry := &types.DownloadRecord{
+		URL:      "https://example.com/file.zip",
+		DestPath: filepath.Join(t.TempDir(), "file.zip"),
+		Filename: "file.zip",
+		Status:   "paused",
+	}
+	savedState := &types.DownloadRecord{
+		URL:      entry.URL,
+		DestPath: entry.DestPath,
+		Filename: entry.Filename,
+		Headers: map[string]string{
+			"Cookie":        "session=resume",
+			"Authorization": "Bearer resume-token",
+		},
+		Tasks: []types.Task{{Offset: 100, Length: 100}},
+	}
+
+	cfg := buildResumeConfig("resume-id", t.TempDir(), entry, savedState, config.DefaultSettings())
+	if cfg.Headers["Cookie"] != "session=resume" || cfg.Headers["Authorization"] != "Bearer resume-token" {
+		t.Fatalf("resumed headers = %v, want persisted credentials", cfg.Headers)
+	}
+
+	savedState.Headers["Cookie"] = "session=mutated"
+	if cfg.Headers["Cookie"] != "session=resume" {
+		t.Fatalf("resumed headers alias saved state: %q", cfg.Headers["Cookie"])
+	}
+}

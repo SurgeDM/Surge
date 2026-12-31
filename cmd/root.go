@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -37,6 +38,8 @@ var (
 )
 
 func init() {
+	// Surge can open its TUI directly when launched from Explorer.
+	cobra.MousetrapHelpText = ""
 	if info, ok := debug.ReadBuildInfo(); ok {
 		// Override with build info if ldflags didn't inject a version.
 		if (Version == "dev" || Version == "") && info.Main.Version != "" && info.Main.Version != "(devel)" {
@@ -153,6 +156,11 @@ func startLifecycleEventWorker(service service.DownloadService, mgr *orchestrato
 	done := make(chan struct{})
 	go func() { defer close(done); mgr.StartEventWorker(managerStream) }()
 	return func() { managerCleanup(); <-done }, nil
+}
+
+func downloadsSettled() bool {
+	lifecycle := currentLifecycle()
+	return lifecycle != nil && !lifecycle.HasPendingDownloads()
 }
 
 func currentLifecycle() *orchestrator.LifecycleManager {
@@ -380,7 +388,7 @@ func acquireRootInstanceLock() (func(), error) {
 }
 
 func initializeRootLocalRuntime() error {
-	if err := initializeGlobalState(); err != nil {
+	if err := initializeLocalEngine(); err != nil {
 		return err
 	}
 	resetGlobalEnqueueContext()
@@ -450,7 +458,7 @@ var rootCmd = &cobra.Command{
 	Args:          cobra.ArbitraryArgs,
 	SilenceErrors: true, //errors are printed in main.go this prevents double printing
 	SilenceUsage:  true, // prevent usage text from being printed on every error
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		if reset, _ := cmd.Flags().GetBool("reset-settings"); reset {
 			err1 := utils.RemoveFile(config.GetSettingsPath())
 			err2 := utils.RemoveFile(config.GetKeyMapConfigPath())
@@ -461,34 +469,6 @@ var rootCmd = &cobra.Command{
 			}
 		}
 
-		if GlobalService != nil {
-			_ = GlobalService.Shutdown()
-			globalLifecycleMu.Lock()
-			GlobalService = nil
-			GlobalLifecycle = nil
-			globalLifecycleMu.Unlock()
-		}
-		if GlobalPool != nil {
-			GlobalPool.GracefulShutdown()
-		}
-
-		if cleanup := takeLifecycleCleanup(); cleanup != nil {
-			cleanup()
-		}
-		globalHTTPServerMu.Lock()
-		srv := globalHTTPServer
-		globalHTTPServer = nil
-		globalHTTPServerMu.Unlock()
-		if srv != nil {
-			_ = srv.Close()
-		}
-
-		GlobalProgressCh = make(chan types.DownloadEvent, 100)
-		settings := getSettings()
-		setGlobalSettings(settings)
-		GlobalPool = scheduler.New(GlobalProgressCh, config.Resolve[int](settings.Network.MaxConcurrentDownloads))
-	},
-	RunE: func(cmd *cobra.Command, args []string) error {
 		if ranRemote, err := maybeRunRemoteTUI(cmd, args); err != nil {
 			return err
 		} else if ranRemote {
@@ -546,14 +526,14 @@ var rootCmd = &cobra.Command{
 func startTUI(port int, exitWhenDone bool, noResume bool, releaseLock func()) error {
 	tui.InitializeTUI()
 	// Initialize TUI
-	// GlobalService and GlobalProgressCh are already initialized in PersistentPreRun or Run
+	// The local runtime was initialized by the owning command before starting the TUI.
 
 	m := tui.InitialRootModel(port, Version, GlobalService, currentLifecycle(), getSettings(), noResume, Commit)
 	m = m.WithEnqueueContext(currentEnqueueContext(), currentEnqueueCancel())
 
 	configureServiceUI(&m)
 
-	m.ServerHost = serverBindHost
+	m.ServerHost = activeBindHost
 	if m.ServerHost == "" {
 		m.ServerHost = "127.0.0.1"
 	}
@@ -593,7 +573,7 @@ func startTUI(port int, exitWhenDone bool, noResume bool, releaseLock func()) er
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for range ticker.C {
-				if atomic.LoadInt32(&pendingEnqueue) == 0 && GlobalPool != nil && GlobalPool.ActiveCount() == 0 {
+				if atomic.LoadInt32(&pendingEnqueue) == 0 && downloadsSettled() {
 					// Send quit message to TUI
 					p.Send(tea.Quit())
 					return
@@ -627,11 +607,23 @@ func startTUI(port int, exitWhenDone bool, noResume bool, releaseLock func()) er
 		_ = executeGlobalShutdown("tui: p.Run failed")
 		return fmt.Errorf("error running program: %w", err)
 	}
-	_ = executeGlobalShutdown("tui: program exited")
+	shutdownErr := executeGlobalShutdown("tui: program exited")
 
-	// Check if restart was requested (e.g. from settings changed)
-	if m, ok := finalModel.(tui.RootModel); ok && m.RestartRequested {
-		return performRestart(releaseLock)
+	if m, ok := finalModel.(tui.RootModel); ok {
+		if m.WindowsSetupPath != "" {
+			if shutdownErr != nil {
+				return shutdownErr
+			}
+			// Setup waits for this process to exit before it shows the wizard.
+			setup := exec.Command(m.WindowsSetupPath, fmt.Sprintf("/SURGEUPDATEPID=%d", os.Getpid()))
+			setup.Dir = filepath.Dir(m.WindowsSetupPath)
+			if err := setup.Start(); err != nil {
+				return fmt.Errorf("could not start Windows Setup: %w", err)
+			}
+			_ = setup.Process.Release()
+		} else if m.RestartRequested {
+			return performRestart(releaseLock)
+		}
 	}
 
 	return nil

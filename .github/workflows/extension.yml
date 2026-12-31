@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -37,6 +37,8 @@ jobs:
         working-directory: extension
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -66,10 +68,13 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/ext-v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -80,13 +85,15 @@ jobs:
         env:
           CURRENT_TAG: ${{ github.ref_name }}
         run: |
-          PREVIOUS_TAG="$(git describe --tags --abbrev=0 "${CURRENT_TAG}^" --match 'ext-v*')"
+          PREVIOUS_TAG="$(git tag --list 'ext-v*' --sort=version:refname |
+            awk -v current="$CURRENT_TAG" '$0 == current { print previous; exit } { previous = $0 }')"
+          : "${PREVIOUS_TAG:?Previous extension release tag not found}"
           {
             echo "## Extension changes"
             echo
-            git log --no-merges \
+            git log --right-only --cherry-pick --no-merges \
               --pretty=format:"- %s ([%h](https://github.com/${GITHUB_REPOSITORY}/commit/%H))" \
-              "${PREVIOUS_TAG}..${CURRENT_TAG}" -- \
+              "${PREVIOUS_TAG}...${CURRENT_TAG}" -- \
               extension/ \
               .github/workflows/extension.yml \
               .github/workflows/extension-checks.yml
@@ -114,6 +121,8 @@ jobs:
         working-directory: extension
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:

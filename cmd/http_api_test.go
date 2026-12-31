@@ -483,6 +483,9 @@ func (s *httpAPITestService) SetDefaultRateLimit(rate int64) error {
 }
 
 func TestEnsureOpenActionRequestAllowed_RemoteToggle(t *testing.T) {
+	originalService := GlobalService
+	GlobalService = nil
+	t.Cleanup(func() { GlobalService = originalService })
 	original := globalSettings
 	t.Cleanup(func() {
 		globalSettings = original
@@ -929,6 +932,9 @@ func TestOpenEndpoints_ReturnMappedResolveStatuses(t *testing.T) {
 }
 
 func TestEnsureOpenActionRequestAllowed_ForwardedLoopbackDenied(t *testing.T) {
+	originalService := GlobalService
+	GlobalService = nil
+	t.Cleanup(func() { GlobalService = originalService })
 	original := globalSettings
 	t.Cleanup(func() {
 		globalSettings = original
@@ -1629,5 +1635,45 @@ func TestBulkActionCountsOnlySuccesses(t *testing.T) {
 				t.Fatalf("unexpected response: %s", response.Body.String())
 			}
 		})
+	}
+}
+
+func TestCategoryCommandChangesRequireDirectLoopback(t *testing.T) {
+	before := []config.Category{{Name: "Archives", PostDownloadCommand: "unzip"}}
+	if categoryCommandsChanged(before, []config.Category{{Name: "Archives", PostDownloadCommand: "unzip", Pattern: "changed"}}) {
+		t.Fatal("unrelated category change was restricted")
+	}
+	if !categoryCommandsChanged(before, []config.Category{{Name: "Archives", PostDownloadCommand: "other"}}) {
+		t.Fatal("command change was missed")
+	}
+	if !categoryCommandsChanged(before, nil) {
+		t.Fatal("command removal was missed")
+	}
+	r := httptest.NewRequest(http.MethodPatch, "/settings", nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	if !isDirectLoopbackRequest(r) {
+		t.Fatal("loopback rejected")
+	}
+	r.Header.Set("X-Forwarded-For", "192.0.2.1")
+	if isDirectLoopbackRequest(r) {
+		t.Fatal("forwarded request accepted")
+	}
+	r.Header.Del("X-Forwarded-For")
+	r.Header.Set("Forwarded", " \tfor=192.0.2.1 \t")
+	if isDirectLoopbackRequest(r) {
+		t.Fatal("loopback request with only Forwarded was accepted")
+	}
+	r.Header.Set("Forwarded", " \t ")
+	if !isDirectLoopbackRequest(r) {
+		t.Fatal("loopback request with whitespace-only Forwarded was rejected")
+	}
+	r.Header.Add("Forwarded", "for=192.0.2.1")
+	if isDirectLoopbackRequest(r) {
+		t.Fatal("loopback request with a non-empty second Forwarded value was accepted")
+	}
+	r.Header.Del("Forwarded")
+	r.RemoteAddr = "192.0.2.1:1234"
+	if isDirectLoopbackRequest(r) {
+		t.Fatal("remote request accepted")
 	}
 }

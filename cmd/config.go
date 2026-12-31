@@ -43,6 +43,9 @@ Usage:
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if len(args) > 0 && args[0] == "help" {
+			return cmd.Help()
+		}
 		settings, err := config.LoadSettings()
 		if err != nil {
 			return fmt.Errorf("failed to load settings: %w", err)
@@ -50,10 +53,6 @@ Usage:
 
 		if len(args) > 0 && args[0] == "open" {
 			return openSettingsFile()
-		}
-
-		if len(args) > 0 && args[0] == "help" {
-			return cmd.Help()
 		}
 
 		isSetOperation := len(args) >= 2 && strings.Contains(args[0], ".")
@@ -167,6 +166,14 @@ func handleSetOperation(cmd *cobra.Command, settings *config.Settings, args []st
 
 	path := args[0]
 	value := args[1]
+
+	// LoadSettings resets an invalid bind_host to 0.0.0.0 in memory, and saving
+	// would persist it. Until bind_host is valid, only allow fixing bind_host.
+	if !strings.EqualFold(path, "network.bind_host") {
+		if _, err := config.LoadBindHost(); err != nil {
+			return fmt.Errorf("cannot save settings until network.bind_host can be read; repair the file with 'surge config open': %w", err)
+		}
+	}
 
 	if value == "default" {
 		if err := config.ResetSetting(settings, path); err != nil {

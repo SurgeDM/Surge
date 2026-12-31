@@ -1437,3 +1437,35 @@ func TestScheduler_WorkerRealErrorWithPauseFlagDoesNotSwallowError(t *testing.T)
 		t.Error("failed download must not be retained in pool.downloads")
 	}
 }
+
+func BenchmarkProgressSourcesWithLargeQueue(b *testing.B) {
+	const queued = 2000
+	pool := &Scheduler{
+		maxDownloads: 1,
+		downloads:    make(map[string]*activeDownload),
+		queued:       make(map[string]*queuedTask, queued),
+		queueOrder:   make([]string, 0, queued),
+	}
+	active := &activeDownload{config: types.DownloadRecord{
+		ID: "running", ProgressState: progress.New("running", 1024),
+	}}
+	active.running.Store(true)
+	pool.downloads["running"] = active
+	for i := range queued {
+		id := strconv.Itoa(i)
+		pool.queued[id] = &queuedTask{cfg: types.DownloadRecord{ID: id}}
+		pool.queueOrder = append(pool.queueOrder, id)
+	}
+	b.Run("full listing", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			pool.GetAll()
+		}
+	})
+	b.Run("running transfers", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			pool.RunningTransfers()
+		}
+	})
+}

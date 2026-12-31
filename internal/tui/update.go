@@ -156,6 +156,8 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
+	case removalResultMsg:
+		return m.finishRemoval(msg)
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -179,6 +181,9 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.logViewport.SetWidth(layout.LogWidth - BoxStyle.GetHorizontalFrameSize())
 		m.logViewport.SetHeight(logHeight)
 		m.refreshLogViewportContent()
+		if m.state == LogMessageState {
+			m.resizeLogMessage()
+		}
 
 		// Setup download list dimensions
 		listInnerPadding := lipgloss.NewStyle().Padding(1, 2)
@@ -210,18 +215,24 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case selfUpdateResultMsg:
 		if errors.Is(msg.err, selfupdate.ErrNoUpdate) {
-			m.addStyledLogEntry(logComplete, "\u2714 Surge is already up to date")
+			m.addStyledLogEntry(logComplete, "\u2713 Surge is already up to date")
 			return m, nil
 		}
 		if msg.err != nil {
-			m.addStyledLogEntry(logError, fmt.Sprintf("\u2716 Update failed: %s", msg.err.Error()))
+			m.addStyledLogEntry(logError, fmt.Sprintf("\u2717 Update failed: %s", msg.err.Error()))
 			return m, nil
+		}
+		if msg.setupPath != "" {
+			m.WindowsSetupPath = msg.setupPath
+			m.addStyledLogEntry(logComplete, "Verified Windows Setup. Closing Surge...")
+			m.shuttingDown = true
+			return m, shutdownCmd(m.Service)
 		}
 		versionLabel := "latest version"
 		if msg.Info != nil && msg.Info.LatestVersion != "" {
 			versionLabel = msg.Info.LatestVersion
 		}
-		m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2714 Installed Surge %s. Restarting...", versionLabel))
+		m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2713 Installed Surge %s. Restarting...", versionLabel))
 		m.RestartRequested = true
 		m.shuttingDown = true
 		return m, shutdownCmd(m.Service)
@@ -274,6 +285,9 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch m.state {
 		case DashboardState:
 			return m.updateDashboard(msg)
+
+		case LogMessageState:
+			return m.updateLogMessage(msg)
 
 		case DetailState:
 			if msg.String() == "esc" || msg.String() == "q" || msg.String() == "enter" {

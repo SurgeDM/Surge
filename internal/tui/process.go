@@ -36,18 +36,25 @@ func (m *RootModel) processProgressMsg(msg types.DownloadEvent) tea.Cmd {
 		d.resuming = false
 	}
 
+	// Highlight only byte ranges that advanced between visualization snapshots.
+	if msg.BitmapWidth > 0 && msg.CompletedRanges != nil {
+		d.updateWritingRanges(msg.CompletedRanges, time.Now())
+	}
+
 	// Update Chunk State if provided
-	if msg.BitmapWidth > 0 && len(msg.ChunkBitmap) > 0 {
+	if !d.liveProgress && msg.BitmapWidth > 0 && len(msg.ChunkBitmap) > 0 {
 		if d.state != nil && msg.Total > 0 {
 			d.state.SetTotalSize(msg.Total)
 		}
-		// We only get bitmap, no progress array (to save bandwidth)
-		// State needs to be updated carefully
+		// Remote sessions reconstruct visualization state from snapshots.
 		if d.state != nil {
 			d.state.RestoreBitmap(msg.ChunkBitmap, msg.ChunkSize)
 		}
 		if d.state != nil && len(msg.ChunkProgress) > 0 {
 			d.state.SetChunkProgress(msg.ChunkProgress)
+		}
+		if d.state != nil {
+			d.state.Bitmap.SetCompletedRanges(msg.CompletedRanges)
 		}
 	}
 
@@ -86,7 +93,7 @@ func (m *RootModel) processProgressMsg(msg types.DownloadEvent) tea.Cmd {
 // startDownload initiates a new download
 func (m RootModel) startDownload(url string, mirrors []string, headers map[string]string, path string, isDefaultPath bool, filename, id string, workers int, minChunkSize int64) (RootModel, tea.Cmd) {
 	if m.Service == nil {
-		m.addStyledLogEntry(logError, "\u2716 Service unavailable")
+		m.addStyledLogEntry(logError, "\u2717 Service unavailable")
 		return m, nil
 	}
 
@@ -98,7 +105,7 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 	if requestID != "" {
 		for _, download := range m.downloads {
 			if download.ID == requestID {
-				m.addStyledLogEntry(logError, "\u2716 Download ID already exists")
+				m.addStyledLogEntry(logError, "\u2717 Download ID already exists")
 				return m, nil
 			}
 		}
@@ -127,7 +134,6 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 		Mirrors:            mirrors,
 		Headers:            headers,
 		IsExplicitCategory: !isDefaultPath,
-		SkipApproval:       true,
 		Workers:            workers,
 		MinChunkSize:       minChunkSize,
 	}
@@ -190,7 +196,7 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 		if err != nil {
 			m.removeDownloadByID(optimisticID)
 			m.UpdateListItems()
-			m.addStyledLogEntry(logError, "\u2716 Failed to add download: "+err.Error())
+			m.addStyledLogEntry(logError, "\u2717 Failed to add download: "+err.Error())
 			return m, nil
 		}
 

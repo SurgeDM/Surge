@@ -9,6 +9,7 @@ import (
 
 // Common errors
 var (
+	ErrRemoving           = errors.New("download is being removed")
 	ErrMoving             = errors.New("file is moving; changes are temporarily disabled")
 	ErrPaused             = errors.New("download paused")
 	ErrNotFound           = errors.New("download not found")
