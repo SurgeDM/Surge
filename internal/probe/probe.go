@@ -41,9 +41,6 @@ type ProbeResult struct {
 	Warning          string
 }
 
-// probeHeadersContextKey is used to pass custom headers to the HTTP client's CheckRedirect function
-type probeHeadersContextKey struct{}
-
 // ProbeServer is the convenience entry point for callers that already hold a
 // runtime config snapshot. For backwards compatibility, passing nil will use
 // a zero-value RuntimeConfig.
@@ -121,13 +118,6 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 		}
 	}
 
-	// Embed custom headers in context so CheckRedirect can use them
-	if headers != nil {
-		ctx = context.WithValue(ctx, probeHeadersContextKey{}, headers)
-	}
-
-	var resp *http.Response
-
 	var proxyURL, customDNS string
 	if runCfg != nil {
 		proxyURL = runCfg.ProxyURL
@@ -149,8 +139,6 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			return nil
 		},
 	}
-
-	var finalCancel context.CancelFunc
 
 	for attempt := range 3 {
 		if ctx.Err() != nil {
@@ -181,6 +169,7 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			break
 		}
 
+		var resp *http.Response
 		resp, err = client.Do(req)
 
 		// Some origins reject ranged probes outright; a second request without Range
@@ -199,22 +188,27 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			resp, err = client.Do(reqNoRange)
 		}
 
-		if err == nil {
-			finalCancel = cancel
-			break
+		if err != nil {
+			cancel()
+			continue
 		}
 
-		cancel()
+		defer cancel()
+		result, err := readProbeResponse(resp, rawurl, filenameHint)
+		if err != nil {
+			return nil, err
+		}
+		// A body timeout can leave usable metadata. Honor caller cancellation even then.
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("probe aborted while reading response: %w", err)
+		}
+		return result, nil
 	}
 
-	if err != nil {
-		return nil, fmt.Errorf("probe request failed after retries: %w", err)
-	}
+	return nil, fmt.Errorf("probe request failed after retries: %w", err)
+}
 
-	if finalCancel != nil {
-		defer finalCancel()
-	}
-
+func readProbeResponse(resp *http.Response, rawurl, filenameHint string) (*ProbeResult, error) {
 	defer func() {
 		// Only drain a small amount of data (32KB) to allow connection reuse for small responses (e.g., 206 Partial Content).
 		// For large responses (e.g., 200 OK), reading the whole file into discard takes too long.
@@ -232,12 +226,10 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 		result.SupportsRange = true
 		contentRange := resp.Header.Get("Content-Range")
 		utils.Debug("Content-Range header: %s", contentRange)
-		if contentRange != "" {
-			if idx := strings.LastIndex(contentRange, "/"); idx != -1 {
-				sizeStr := contentRange[idx+1:]
-				if sizeStr != "*" {
-					result.FileSize, _ = strconv.ParseInt(sizeStr, 10, 64)
-				}
+		if idx := strings.LastIndexByte(contentRange, '/'); idx >= 0 {
+			size, err := strconv.ParseInt(contentRange[idx+1:], 10, 64)
+			if err == nil && size > 0 {
+				result.FileSize = size
 			}
 		}
 		utils.Debug("Range supported, file size: %d", result.FileSize)
@@ -300,14 +292,6 @@ func newProbeRequest(ctx context.Context, rawurl string, headers map[string]stri
 	if err != nil {
 		return nil, err
 	}
-	applyProbeHeaders(req, headers, runCfg, includeRange)
-	return req, nil
-}
-
-func applyProbeHeaders(req *http.Request, headers map[string]string, runCfg *types.RuntimeConfig, includeRange bool) {
-	if req == nil {
-		return
-	}
 
 	for key, val := range headers {
 		if strings.EqualFold(key, "Range") || strings.EqualFold(key, "Accept-Encoding") {
@@ -325,6 +309,7 @@ func applyProbeHeaders(req *http.Request, headers map[string]string, runCfg *typ
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", runCfg.GetUserAgent())
 	}
+	return req, nil
 }
 
 // ProbeMirrors is the convenience wrapper for callers that need mirror probing

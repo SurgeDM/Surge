@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,9 +15,32 @@ import (
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/progress"
 	"github.com/SurgeDM/Surge/internal/scheduler"
+	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/testutil"
 	"github.com/SurgeDM/Surge/internal/types"
 )
+
+func TestResumeBatchPreservesMasterReadErrorForMissingDetails(t *testing.T) {
+	dir := testutil.SetupStateDB(t)
+	mgr := NewLifecycleManager(scheduler.New(make(chan types.DownloadEvent, 16), 1), nil, nil)
+	defer mgr.Shutdown()
+
+	if err := mgr.ResumeBatch([]string{"missing"})[0]; !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("missing download in readable store: %v", err)
+	}
+	saved := types.DownloadRecord{ID: "saved", Filename: "saved.bin", DestPath: filepath.Join(dir, "saved.bin"), Status: "paused"}
+	if err := store.SaveState(saved.URL, saved.DestPath, &saved); err != nil {
+		t.Fatal(err)
+	}
+	// Truncate the master record while leaving the detail snapshot readable.
+	if err := os.WriteFile(filepath.Join(dir, "master.gob"), []byte{5, 1}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	errs := mgr.ResumeBatch([]string{"missing", "saved", "missing"})
+	if len(errs) != 3 || !errors.Is(errs[0], io.ErrUnexpectedEOF) || errs[1] != nil || !errors.Is(errs[2], types.ErrAlreadyActive) {
+		t.Fatalf("batch results = %v, want master read error, success, duplicate", errs)
+	}
+}
 
 func TestResumeBatchRespectsMaxConcurrentDownloads(t *testing.T) {
 	tmpDir := testutil.SetupStateDB(t)

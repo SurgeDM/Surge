@@ -40,6 +40,7 @@ func (s *LocalDownloadService) GetResult(id string) (*types.DownloadStatus, erro
 	}
 	if finalizing && entry != nil {
 		status := statusFromDownloadRecord(*entry)
+		s.attachPostDownloadState(&status, false)
 		status.Status, status.Phase, status.Speed = "finalizing", "finalizing", 0
 		return &status, nil
 	}
@@ -64,6 +65,7 @@ func (s *LocalDownloadService) GetResult(id string) (*types.DownloadStatus, erro
 		return nil, types.ErrNotFound
 	}
 	status := statusFromDownloadRecord(*entry)
+	attachProcessingState(&status)
 	if status.Status == "completed" {
 		if entry.DestPath == "" {
 			return nil, ErrArtifactUnavailable

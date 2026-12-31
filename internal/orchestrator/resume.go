@@ -195,9 +195,9 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 	removalVersion := mgr.removalVersion.Load()
 	states, _ := store.LoadStates(coldIDs)
 
-	downloads, mErr := store.ListAllDownloads()
+	downloads, masterErr := store.ListAllDownloads()
 	var masterMap map[string]*types.DownloadRecord
-	if mErr == nil {
+	if masterErr == nil {
 		masterMap = make(map[string]*types.DownloadRecord, len(downloads))
 		for i := range downloads {
 			e := &downloads[i]
@@ -212,6 +212,9 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 			// A removal may have finished since the batch snapshot was loaded.
 			if removalVersion != mgr.removalVersion.Load() {
 				err = mgr.resumeFromStore(id, settings)
+			} else if masterErr != nil && states[id] == nil {
+				// Without a detail snapshot, only a successful index read can establish absence.
+				err = masterErr
 			} else {
 				err = mgr.resumeFromRecords(id, masterMap[id], states[id], settings)
 			}

@@ -120,3 +120,75 @@ func TestProbe206ThenTransfer200RestartsSafely(t *testing.T) {
 		})
 	}
 }
+
+func TestRangeFallbackPreservesWorkingBytesOnCheckpointFailure(t *testing.T) {
+	dir := testutil.SetupStateDB(t)
+	path := filepath.Join(dir, "file")
+	cfg := types.DownloadRecord{
+		ID: "range-failure", URL: "https://example.com/file", DestPath: path, Status: "paused",
+		SupportsRange: true, IsResume: true, Downloaded: 4, Tasks: []types.Task{{Offset: 4, Length: 4}},
+	}
+	testutil.SeedMasterList(t, cfg)
+	if err := store.SaveStateWithOptions(cfg.URL, path, &cfg, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	work := path + types.IncompleteSuffix
+	if err := os.WriteFile(work, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "details", cfg.ID+".gob"), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := resetForSingle(&cfg, path); err == nil {
+		t.Fatal("ignored unreadable checkpoint")
+	}
+	if data, err := os.ReadFile(work); err != nil || string(data) != "data" {
+		t.Fatalf("working bytes after failed invalidation: %q, %v", data, err)
+	}
+	if !cfg.SupportsRange || !cfg.IsResume || len(cfg.Tasks) != 1 || cfg.Downloaded != 4 {
+		t.Fatal("failed fallback discarded the current range state")
+	}
+}
+
+func TestRangeFallbackKeepsAcceptedPause(t *testing.T) {
+	dir := testutil.SetupStateDB(t)
+	path := filepath.Join(dir, "file")
+	state := progress.New("fallback-pause", 8)
+	state.Bytes.Downloaded.Store(4)
+	state.Bytes.VerifiedProgress.Store(4)
+	cfg := types.DownloadRecord{
+		ID: "fallback-pause", URL: "https://example.com/file", DestPath: path,
+		SupportsRange: true, Downloaded: 4, Tasks: []types.Task{{Offset: 4, Length: 4}},
+		ProgressState: state,
+	}
+	testutil.SeedMasterList(t, cfg)
+	if err := store.SaveStateWithOptions(cfg.URL, path, &cfg, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	state.SetPendingResumeState(&cfg)
+	if err := os.WriteFile(path+types.IncompleteSuffix, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The range attempt has exited and fallback has begun. Accept the pause
+	// before the checkpoint reset commits, without racing a filesystem timer.
+	pool := newTestSchedulerWithoutWorkers(map[string]types.DownloadRecord{cfg.ID: cfg})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool.downloads[cfg.ID].cancel = cancel
+	if !pool.Pause(cfg.ID).Found || ctx.Err() != context.Canceled {
+		t.Fatal("pause did not cancel the current attempt")
+	}
+	if err := resetForSingle(&cfg, path); err != nil {
+		t.Fatal(err)
+	}
+	if !state.IsPaused() || !state.IsPausing() {
+		t.Fatal("fallback cleared the pause before the worker could publish it")
+	}
+	if state.Bytes.Downloaded.Load() != 0 || state.Bytes.VerifiedProgress.Load() != 0 || state.TakePendingResumeState() != nil {
+		t.Fatal("fallback retained discarded range progress")
+	}
+	if pool.ExtractPausedConfig(cfg.ID) != nil {
+		t.Fatal("resume overtook pause publication")
+	}
+}
