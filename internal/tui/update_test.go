@@ -738,8 +738,11 @@ func TestUpdate_BatchDownloadRequestMsg_QueuesWhileConfirmationActive(t *testing
 func TestDownloadRequest_RejectsExistingAndPendingIDs(t *testing.T) {
 	for _, m := range []RootModel{
 		{downloads: []*DownloadModel{{ID: "same"}}},
+		{downloads: []*DownloadModel{{ID: "SAME"}}},
 		{state: ExtensionConfirmationState, pendingDownloadID: "same"},
+		{state: ExtensionConfirmationState, pendingDownloadID: "Same"},
 		{pendingRequestQueue: []types.DownloadEvent{{DownloadID: "same"}}},
+		{pendingRequestQueue: []types.DownloadEvent{{DownloadID: "SaMe"}}},
 	} {
 		reply := make(chan error, 1)
 		updated, _ := m.handleDownloadRequestMsg(types.DownloadEvent{DownloadID: "same", ApprovalResult: reply}, true)

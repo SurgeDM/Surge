@@ -690,7 +690,8 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 		return err
 	}
 	for _, e := range list.Downloads {
-		if e.ID == entry.ID {
+		// Reject case-only differences so IDs cannot collide on case-insensitive detail paths.
+		if strings.EqualFold(e.ID, entry.ID) {
 			return types.ErrIDExists
 		}
 	}

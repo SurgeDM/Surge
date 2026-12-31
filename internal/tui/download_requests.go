@@ -11,28 +11,36 @@ import (
 )
 
 func (m RootModel) handleDownloadRequestMsg(msg types.DownloadEvent, queueIfBusy bool) (tea.Model, tea.Cmd) {
+	hasDownloadID := func(id string) bool {
+		for _, d := range m.downloads {
+			if d != nil && strings.EqualFold(strings.TrimSpace(d.ID), id) {
+				return true
+			}
+		}
+		return false
+	}
 	if msg.ApprovalResult != nil {
 		if msg.ApprovalContext != nil && msg.ApprovalContext.Err() != nil {
 			return m, nil
 		}
 		id := strings.TrimSpace(msg.DownloadID)
-		duplicate := id != "" && m.FindDownloadByID(id) != nil
-		if id != "" && (m.state == ExtensionConfirmationState || m.state == DuplicateWarningState) && m.pendingDownloadID == id {
+		duplicate := id != "" && hasDownloadID(id)
+		if id != "" && (m.state == ExtensionConfirmationState || m.state == DuplicateWarningState) && strings.EqualFold(m.pendingDownloadID, id) {
 			duplicate = true
 		}
 		for _, pending := range m.pendingRequestQueue {
-			if id != "" && strings.TrimSpace(pending.DownloadID) == id {
+			if id != "" && strings.EqualFold(strings.TrimSpace(pending.DownloadID), id) {
 				duplicate = true
 			}
 		}
 		for _, pending := range m.pendingBatchRequests {
-			if id != "" && strings.TrimSpace(pending.DownloadID) == id && m.state == BatchConfirmState {
+			if id != "" && strings.EqualFold(strings.TrimSpace(pending.DownloadID), id) && m.state == BatchConfirmState {
 				duplicate = true
 			}
 		}
 		for _, batch := range m.pendingBatchRequestQueue {
 			for _, pending := range batch.BatchEvents {
-				if id != "" && strings.TrimSpace(pending.DownloadID) == id {
+				if id != "" && strings.EqualFold(strings.TrimSpace(pending.DownloadID), id) {
 					duplicate = true
 				}
 			}
@@ -61,10 +69,10 @@ func (m RootModel) handleDownloadRequestMsg(msg types.DownloadEvent, queueIfBusy
 	}
 	msg.DownloadID = strings.TrimSpace(msg.DownloadID)
 	if msg.DownloadID != "" {
-		duplicateID := m.FindDownloadByID(msg.DownloadID) != nil ||
-			(m.isRequestConfirmationBusy() && m.pendingDownloadID == msg.DownloadID)
+		duplicateID := hasDownloadID(msg.DownloadID) ||
+			(m.isRequestConfirmationBusy() && strings.EqualFold(m.pendingDownloadID, msg.DownloadID))
 		for _, queued := range m.pendingRequestQueue {
-			duplicateID = duplicateID || strings.TrimSpace(queued.DownloadID) == msg.DownloadID
+			duplicateID = duplicateID || strings.EqualFold(strings.TrimSpace(queued.DownloadID), msg.DownloadID)
 		}
 		if duplicateID {
 			m.addStyledLogEntry(logError, "\u2717 Download ID already exists")
@@ -103,7 +111,6 @@ func (m RootModel) handleDownloadRequestMsg(msg types.DownloadEvent, queueIfBusy
 		m.pendingPath = path
 		m.pendingIsDefaultPath = isDefaultPath
 		m.pendingFilename = msg.Filename
-		m.pendingDownloadID = msg.DownloadID
 		m.pendingWorkers = msg.Workers
 		m.pendingMinChunkSize = msg.MinChunkSize
 		m.duplicateInfo = duplicate.Filename
@@ -119,7 +126,6 @@ func (m RootModel) handleDownloadRequestMsg(msg types.DownloadEvent, queueIfBusy
 		m.pendingPath = path
 		m.pendingIsDefaultPath = isDefaultPath
 		m.pendingFilename = msg.Filename
-		m.pendingDownloadID = msg.DownloadID
 		m.pendingWorkers = msg.Workers
 		m.pendingMinChunkSize = msg.MinChunkSize
 		m.inputs[2].SetValue(path)

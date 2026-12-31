@@ -527,13 +527,17 @@ func maybeRequireDownloadApproval(ctx context.Context, w http.ResponseWriter, se
 				http.Error(w, "TUI did not respond to download request", http.StatusServiceUnavailable)
 				return true
 			}
-			event = types.DownloadEvent{
+			notification := types.DownloadEvent{
 				Type:       types.EventSystem,
 				DownloadID: downloadID,
 				Message:    "Download request sent to TUI for confirmation",
 			}
-		}
-		if err := service.Publish(event); err != nil {
+			// The TUI has already accepted the request; a failed system
+			// notification must not tell the client to retry.
+			if err := service.Publish(notification); err != nil {
+				utils.Debug("Failed to publish confirmation notification for %s: %v", downloadID, err)
+			}
+		} else if err := service.Publish(event); err != nil {
 			recordPreflightDownloadError(resolved.urlForAdd, resolved.outPath, err)
 			publishSystemLog(fmt.Sprintf("Error adding download from %s: %v", utils.URLHostForLog(resolved.urlForAdd), err))
 			http.Error(w, "Failed to notify TUI: "+err.Error(), http.StatusInternalServerError)

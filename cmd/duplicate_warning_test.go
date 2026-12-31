@@ -95,6 +95,37 @@ func TestApprovalBroadcastsNonActionableNotification(t *testing.T) {
 	}
 }
 
+func TestApprovalNotificationFailureDoesNotFailAcceptedRequest(t *testing.T) {
+	setupIsolatedCmdState(t)
+	previous := serverProgram
+	program := tea.NewProgram(acceptingApprovalModel{}, tea.WithInput(nil), tea.WithOutput(&bytes.Buffer{}))
+	serverProgram = program
+	done := make(chan struct{})
+	go func() { _, _ = program.Run(); close(done) }()
+	t.Cleanup(func() { program.Quit(); <-done; serverProgram = previous })
+
+	settings := config.DefaultSettings()
+	settings.Extension.ExtensionPrompt.Value = true
+	resolved := &resolvedDownloadRequest{
+		request:   DownloadRequest{ID: "accepted-id"},
+		urlForAdd: "https://example.com/file.zip",
+		outPath:   t.TempDir(),
+		settings:  settings,
+	}
+	rec := httptest.NewRecorder()
+	service := &failingPublishService{publishErr: errors.New("publish failed")}
+	if !maybeRequireDownloadApproval(context.Background(), rec, service, resolved) || rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusAccepted, rec.Body.String())
+	}
+	list, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Downloads) != 0 {
+		t.Fatalf("unexpected preflight records after accepted request: %+v", list.Downloads)
+	}
+}
+
 func TestDuplicateCheckIncludesPersistedDownloads(t *testing.T) {
 	setupIsolatedCmdState(t)
 	const duplicateURL = "https://example.com/finished.zip"
