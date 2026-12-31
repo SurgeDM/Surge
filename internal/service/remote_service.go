@@ -450,8 +450,13 @@ func (s *RemoteDownloadService) openSSE(ctx context.Context) (*http.Response, er
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
+		// Error responses can stall mid-message. Bound diagnostics without
+		// imposing a lifetime on a successfully established event stream.
+		timer := time.AfterFunc(time.Second, func() { _ = resp.Body.Close() })
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, utils.KiB))
+		if timer.Stop() {
+			_ = resp.Body.Close()
+		}
 		message := strings.TrimSpace(string(body))
 		detail := resp.Status
 		if message != "" {

@@ -255,6 +255,27 @@ func TestRemoteDownloadService_ListContextHonorsDeadline(t *testing.T) {
 	}
 }
 
+func TestRemoteStreamFailedHandshakeStopsReadingStalledBody(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, "invalid token")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+	svc, err := NewRemoteDownloadService(ts.URL, "token", HTTPClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Shutdown()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _, err = svc.StreamEvents(ctx)
+	if ctx.Err() != nil || err == nil || !strings.Contains(err.Error(), "invalid token") {
+		t.Fatalf("expected bounded handshake error before deadline, got %v (context %v)", err, ctx.Err())
+	}
+}
+
 func TestRemoteDownloadService_StreamEventsRejectsFailedHandshake(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid token", http.StatusUnauthorized)
@@ -386,7 +407,10 @@ func TestRemoteDownloadService_StreamEventsReportsReconnect(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request := requests.Add(1)
 		if request == 2 {
-			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, strings.Repeat("x", 1024))
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
