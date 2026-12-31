@@ -274,38 +274,8 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		if shouldFallbackToSingle(downloadErr, downloaded) {
 			utils.Debug("Concurrent download failed: %v - falling back to single-threaded", downloadErr)
 			useConcurrent = false // Trigger sequential block below
-			cfg.SupportsRange = false
-
-			// Reset progress state cleanly for single-stream restart from byte 0
-			if progState != nil {
-				progState.SessionReset()
-			}
-
-			// Truncate the working file to zero to prevent stale tail bytes
-			// from the failed concurrent session.
-			surgePath := finalDestPath + types.IncompleteSuffix
-			if err := os.Truncate(surgePath, 0); err != nil {
-				return fmt.Errorf("reset working file for range fallback: %w", err)
-			}
-			// The range checkpoint describes bytes discarded by the restart.
-			// Retain metadata and headers, but invalidate its offsets and bitmap.
-			if checkpoint, err := store.LoadState(cfg.URL, finalDestPath); err == nil && checkpoint != nil {
-				checkpoint.Tasks = nil
-				checkpoint.ChunkBitmap = nil
-				checkpoint.ActualChunkSize = 0
-				checkpoint.Downloaded = 0
-				checkpoint.Elapsed = 0
-				checkpoint.FileHash = ""
-				if err := store.SaveStateWithOptions(cfg.URL, finalDestPath, checkpoint, store.SaveStateOptions{SkipFileHash: true}); err != nil {
-					return fmt.Errorf("invalidate range checkpoint for fallback: %w", err)
-				}
-			}
-			cfg.IsResume = false
-			cfg.Tasks = nil
-			cfg.ChunkBitmap = nil
-			cfg.Downloaded = 0
-			if progState != nil {
-				progState.TakePendingResumeState()
+			if err := resetForSingle(cfg, finalDestPath); err != nil {
+				return err
 			}
 		}
 	}
@@ -415,6 +385,40 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	}
 
 	return downloadErr
+}
+
+// Invalidate the checkpoint before discarding any bytes it references.
+// A crash between the two operations must leave a restart from byte zero.
+func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
+	checkpoint, err := store.LoadState(cfg.URL, finalDestPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("load range checkpoint for fallback: %w", err)
+	}
+	if checkpoint != nil {
+		checkpoint.Tasks = nil
+		checkpoint.ChunkBitmap = nil
+		checkpoint.ActualChunkSize = 0
+		checkpoint.Downloaded = 0
+		checkpoint.Elapsed = 0
+		checkpoint.FileHash = ""
+		if err := store.SaveStateWithOptions(cfg.URL, finalDestPath, checkpoint, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			return fmt.Errorf("invalidate range checkpoint for fallback: %w", err)
+		}
+	}
+
+	surgePath := finalDestPath + types.IncompleteSuffix
+	if err := os.Truncate(surgePath, 0); err != nil {
+		return fmt.Errorf("reset working file for range fallback: %w", err)
+	}
+	cfg.SupportsRange = false
+	cfg.IsResume = false
+	cfg.Tasks = nil
+	cfg.ChunkBitmap = nil
+	cfg.Downloaded = 0
+	if state := progress.CfgProgress(cfg); state != nil {
+		state.SessionReset()
+	}
+	return nil
 }
 
 // shouldFallbackToSingle permits a restart only for confirmed range rejection.

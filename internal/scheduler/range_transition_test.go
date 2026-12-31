@@ -120,3 +120,32 @@ func TestProbe206ThenTransfer200RestartsSafely(t *testing.T) {
 		})
 	}
 }
+
+func TestRangeFallbackPreservesWorkingBytesOnCheckpointFailure(t *testing.T) {
+	dir := testutil.SetupStateDB(t)
+	path := filepath.Join(dir, "file")
+	cfg := types.DownloadRecord{
+		ID: "range-failure", URL: "https://example.com/file", DestPath: path, Status: "paused",
+		SupportsRange: true, IsResume: true, Downloaded: 4, Tasks: []types.Task{{Offset: 4, Length: 4}},
+	}
+	testutil.SeedMasterList(t, cfg)
+	if err := store.SaveStateWithOptions(cfg.URL, path, &cfg, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	work := path + types.IncompleteSuffix
+	if err := os.WriteFile(work, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "details", cfg.ID+".gob"), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := resetForSingle(&cfg, path); err == nil {
+		t.Fatal("ignored unreadable checkpoint")
+	}
+	if data, err := os.ReadFile(work); err != nil || string(data) != "data" {
+		t.Fatalf("working bytes after failed invalidation: %q, %v", data, err)
+	}
+	if !cfg.SupportsRange || !cfg.IsResume || len(cfg.Tasks) != 1 || cfg.Downloaded != 4 {
+		t.Fatal("failed fallback discarded the current range state")
+	}
+}
