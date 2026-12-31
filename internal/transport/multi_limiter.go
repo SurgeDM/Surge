@@ -20,12 +20,19 @@ func (m *MultiLimiter) WaitN(ctx context.Context, n int64) error {
 	if m == nil {
 		return nil
 	}
-	for i, l := range m.limiters {
-		if err := l.WaitN(ctx, n); err != nil {
-			for j := 0; j < i; j++ {
-				m.limiters[j].Refund(n)
+	// Keep the scheduler's global and per-download charges on the stack.
+	var pair [2]*RateLimiter
+	charged := pair[:0]
+	for _, l := range m.limiters {
+		debited, err := l.waitN(ctx, n)
+		if err != nil {
+			for _, previous := range charged {
+				previous.Refund(n)
 			}
 			return err
+		}
+		if debited {
+			charged = append(charged, l)
 		}
 	}
 	return nil

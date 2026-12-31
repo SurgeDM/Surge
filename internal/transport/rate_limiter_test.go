@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -96,4 +97,26 @@ func TestRateLimiter_SetRateDecreaseWakesWaiter(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("WaitN did not return after disabling rate limit")
 	}
+}
+
+func TestMultiLimiterCancellationRefundsOnlyChargedBuckets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		global := NewRateLimiter(0, 0)
+		download := NewRateLimiter(1, 10)
+		blocked := NewRateLimiter(1, 0)
+		limiter := NewMultiLimiter(global, download, blocked)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- limiter.WaitN(ctx, 10) }()
+		synctest.Wait() // The request has charged download and is waiting on blocked.
+		global.SetRate(1, 10)
+		cancel()
+		if err := <-done; err != context.Canceled {
+			t.Fatalf("WaitN returned %v, want context.Canceled", err)
+		}
+		if global.tokens != 0 || download.tokens != 10 {
+			t.Fatalf("after cancellation global=%d download=%d, want 0 and 10", global.tokens, download.tokens)
+		}
+	})
 }

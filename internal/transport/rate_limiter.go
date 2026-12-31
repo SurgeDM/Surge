@@ -38,8 +38,15 @@ func NewRateLimiter(rate int64, bucketSize int64) *RateLimiter {
 }
 
 func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
+	_, err := r.waitN(ctx, n)
+	return err
+}
+
+// waitN reports whether this call debited tokens. A later rate change can
+// happen before another limiter finishes waiting.
+func (r *RateLimiter) waitN(ctx context.Context, n int64) (bool, error) {
 	if n <= 0 {
-		return nil
+		return false, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -51,7 +58,7 @@ func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
 
 		if r.rate <= 0 {
 			r.mu.Unlock()
-			return nil
+			return false, nil
 		}
 
 		bucketCap := r.bucketSize
@@ -100,7 +107,7 @@ func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
 		if r.tokens >= n {
 			r.tokens -= n
 			r.mu.Unlock()
-			return nil
+			return true, nil
 		}
 
 		firstLoop = false
@@ -131,7 +138,7 @@ func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
 				default:
 				}
 			}
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-wakeCh:
 			if !timer.Stop() {
 				select {
@@ -207,8 +214,7 @@ func (r *RateLimiter) Refund(n int64) {
 		return
 	}
 	r.mu.Lock()
-	// If the limiter is unlimited (rate == 0), WaitN never deducted tokens,
-	// so there is nothing to refund and no waiters to wake.
+	// Disabling the limit clears the bucket, including outstanding charges.
 	if r.rate <= 0 {
 		r.mu.Unlock()
 		return
