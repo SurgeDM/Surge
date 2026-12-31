@@ -69,7 +69,7 @@ Surge is available on multiple platforms. Choose the method that works best for 
 | **Arch Linux (AUR)**         | `yay -S surge`                                                                 | Managed via AUR.                             |
 | **Nix / NixOS**              | `nix profile install nixpkgs#surge-downloader`                         | Installs `surge` from your Nixpkgs channel. [Nix instructions](docs/getting-started.md#nix-installation-and-updates). |
 | **FreeBSD**                  | [Download from Releases](https://github.com/SurgeDM/Surge/releases/latest) | Extract the `freebsd` archive for your architecture and run `surge`. User service management and power actions are unavailable. |
-| **Dockerfile**               | [See instructions](#4-server-mode-with-docker-compose)                              | Run Surge in server mode with Docker Compose |
+| **Dockerfile**               | [See instructions](#5-server-mode-with-docker-compose)                              | Run Surge in server mode with Docker Compose |
 | **Go Install**               | `go install github.com/SurgeDM/Surge@latest`                          | Requires Go 1.25+                           |
 
 ---
