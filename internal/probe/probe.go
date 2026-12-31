@@ -41,9 +41,6 @@ type ProbeResult struct {
 	Warning          string
 }
 
-// probeHeadersContextKey is used to pass custom headers to the HTTP client's CheckRedirect function
-type probeHeadersContextKey struct{}
-
 // ProbeServer is the convenience entry point for callers that already hold a
 // runtime config snapshot. For backwards compatibility, passing nil will use
 // a zero-value RuntimeConfig.
@@ -119,11 +116,6 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 		case <-ctx.Done():
 			return nil, fmt.Errorf("probe aborted while waiting for a permit: %w", ctx.Err())
 		}
-	}
-
-	// Embed custom headers in context so CheckRedirect can use them
-	if headers != nil {
-		ctx = context.WithValue(ctx, probeHeadersContextKey{}, headers)
 	}
 
 	var proxyURL, customDNS string
@@ -299,14 +291,6 @@ func newProbeRequest(ctx context.Context, rawurl string, headers map[string]stri
 	if err != nil {
 		return nil, err
 	}
-	applyProbeHeaders(req, headers, runCfg, includeRange)
-	return req, nil
-}
-
-func applyProbeHeaders(req *http.Request, headers map[string]string, runCfg *types.RuntimeConfig, includeRange bool) {
-	if req == nil {
-		return
-	}
 
 	for key, val := range headers {
 		if strings.EqualFold(key, "Range") || strings.EqualFold(key, "Accept-Encoding") {
@@ -324,6 +308,7 @@ func applyProbeHeaders(req *http.Request, headers map[string]string, runCfg *typ
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", runCfg.GetUserAgent())
 	}
+	return req, nil
 }
 
 // ProbeMirrors is the convenience wrapper for callers that need mirror probing
