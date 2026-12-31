@@ -126,8 +126,6 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 		ctx = context.WithValue(ctx, probeHeadersContextKey{}, headers)
 	}
 
-	var resp *http.Response
-
 	var proxyURL, customDNS string
 	if runCfg != nil {
 		proxyURL = runCfg.ProxyURL
@@ -149,8 +147,6 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			return nil
 		},
 	}
-
-	var finalCancel context.CancelFunc
 
 	for attempt := range 3 {
 		if ctx.Err() != nil {
@@ -181,6 +177,7 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			break
 		}
 
+		var resp *http.Response
 		resp, err = client.Do(req)
 
 		// Some origins reject ranged probes outright; a second request without Range
@@ -199,22 +196,26 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			resp, err = client.Do(reqNoRange)
 		}
 
-		if err == nil {
-			finalCancel = cancel
-			break
+		if err != nil {
+			cancel()
+			continue
 		}
 
-		cancel()
+		defer cancel()
+		result, err := readProbeResponse(resp, rawurl, filenameHint)
+		if err != nil {
+			return nil, err
+		}
+		if err := probeCtx.Err(); err != nil {
+			return nil, fmt.Errorf("probe aborted while reading response: %w", err)
+		}
+		return result, nil
 	}
 
-	if err != nil {
-		return nil, fmt.Errorf("probe request failed after retries: %w", err)
-	}
+	return nil, fmt.Errorf("probe request failed after retries: %w", err)
+}
 
-	if finalCancel != nil {
-		defer finalCancel()
-	}
-
+func readProbeResponse(resp *http.Response, rawurl, filenameHint string) (*ProbeResult, error) {
 	defer func() {
 		// Only drain a small amount of data (32KB) to allow connection reuse for small responses (e.g., 206 Partial Content).
 		// For large responses (e.g., 200 OK), reading the whole file into discard takes too long.
