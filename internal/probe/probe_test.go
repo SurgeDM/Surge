@@ -348,6 +348,18 @@ func TestProbeServer_ContentRangeFormats(t *testing.T) {
 			expectedSize:  0,
 			supportsRange: true,
 		},
+		{
+			name:          "Overflowing size",
+			contentRange:  "bytes 0-0/9223372036854775808",
+			expectedSize:  0,
+			supportsRange: true,
+		},
+		{
+			name:          "Negative size",
+			contentRange:  "bytes 0-0/-1",
+			expectedSize:  0,
+			supportsRange: true,
+		},
 	}
 
 	for _, tt := range tests {

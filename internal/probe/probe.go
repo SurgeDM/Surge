@@ -232,12 +232,10 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 		result.SupportsRange = true
 		contentRange := resp.Header.Get("Content-Range")
 		utils.Debug("Content-Range header: %s", contentRange)
-		if contentRange != "" {
-			if idx := strings.LastIndex(contentRange, "/"); idx != -1 {
-				sizeStr := contentRange[idx+1:]
-				if sizeStr != "*" {
-					result.FileSize, _ = strconv.ParseInt(sizeStr, 10, 64)
-				}
+		if idx := strings.LastIndexByte(contentRange, '/'); idx >= 0 {
+			size, err := strconv.ParseInt(contentRange[idx+1:], 10, 64)
+			if err == nil && size > 0 {
+				result.FileSize = size
 			}
 		}
 		utils.Debug("Range supported, file size: %d", result.FileSize)
