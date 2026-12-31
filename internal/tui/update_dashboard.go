@@ -418,53 +418,31 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m RootModel) handleClipboardPaste(text string) (tea.Model, tea.Cmd) {
 	url, headers := clipboard.ParseCurl(text)
-	if url == "" {
-		if strings.HasPrefix(strings.TrimSpace(text), "http") {
-			url = strings.TrimSpace(text)
-		} else {
-			url = clipboard.ReadURL()
-		}
-		if url == "" {
+	isCurl := url != ""
+	if !isCurl {
+		url = strings.TrimSpace(text)
+		if !strings.HasPrefix(url, "http") {
 			return m, nil
 		}
-		m.pendingHeaders = nil // clear stale headers
-		m.state = InputState
-		m.hideMirrors = false
-		m.focusedInput = 0
-		m.inputs[0].Focus()
-
-		defaultDir := config.Resolve[string](m.Settings.General.DefaultDownloadDir)
-		if defaultDir == "" {
-			defaultDir = "."
-		}
-		m.inputs[2].SetValue(defaultDir)
-		m.inputs[2].Blur()
-		m.inputs[3].SetValue("")
-		m.inputs[3].Blur()
-		m.inputs[1].SetValue("") // Clear mirrors
-		m.inputs[1].Blur()
-		m.inputs[0].SetValue(url)
-		return m, nil
-	} else {
-		defaultDir := config.Resolve[string](m.Settings.General.DefaultDownloadDir)
-		if defaultDir == "" {
-			defaultDir = "."
-		}
-
-		m.pendingHeaders = headers
-		m.state = InputState
-		m.hideMirrors = true
-		m.focusedInput = 0
-		m.inputs[0].Focus()
-
-		m.inputs[2].SetValue(defaultDir)
-		m.inputs[2].Blur()
-		m.inputs[3].SetValue("")
-		m.inputs[3].Blur()
-		m.inputs[1].SetValue("") // Clear mirrors
-		m.inputs[1].Blur()
-		m.inputs[0].SetValue(url)
-
-		return m, nil
+		headers = nil
 	}
+
+	m.pendingHeaders = headers
+	m.hideMirrors = isCurl
+	m.state = InputState
+	m.focusedInput = 0
+	m.inputs[0].Focus()
+	m.inputs[0].SetValue(url)
+
+	defaultDir := config.Resolve[string](m.Settings.General.DefaultDownloadDir)
+	if defaultDir == "" {
+		defaultDir = "."
+	}
+	m.inputs[2].SetValue(defaultDir)
+	m.inputs[2].Blur()
+	m.inputs[3].SetValue("")
+	m.inputs[3].Blur()
+	m.inputs[1].SetValue("") // Clear mirrors
+	m.inputs[1].Blur()
+	return m, nil
 }

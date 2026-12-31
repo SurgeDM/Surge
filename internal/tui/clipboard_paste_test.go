@@ -3,8 +3,25 @@ package tui
 import (
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/config"
 )
+
+func TestDashboardPasteIgnoresUnrelatedText(t *testing.T) {
+	m := RootModel{
+		state:    DashboardState,
+		inputs:   newInputModels(),
+		Settings: config.DefaultSettings(),
+	}
+	const previousURL = "https://example.com/previous.zip"
+	m.inputs[0].SetValue(previousURL)
+
+	updated, cmd := m.updatePaste(tea.PasteMsg{Content: "unrelated text"})
+	got := updated.(RootModel)
+	if cmd != nil || got.state != DashboardState || got.inputs[0].Value() != previousURL {
+		t.Fatalf("unexpected paste result: state %v, URL %q", got.state, got.inputs[0].Value())
+	}
+}
 
 func TestHandleClipboardPaste_StandardURL(t *testing.T) {
 	m := RootModel{
