@@ -18,6 +18,47 @@ import (
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
+func TestRemoteAddPreservesRequestID(t *testing.T) {
+	const callerID = "approval+1&x=2"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/download" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req["skip_approval"] != true || req["url"] != "https://example.org/file" {
+			t.Errorf("unexpected payload %v", req)
+		}
+		id := r.URL.Query().Get("id")
+		if id == "" {
+			if r.URL.RawQuery != "" || req["workers"] != nil || req["min_chunk_size"] != nil {
+				t.Errorf("unexpected defaults %s %v", r.URL, req)
+			}
+			id = "generated"
+		} else if req["workers"] != float64(2) || req["min_chunk_size"] != float64(4096) {
+			t.Errorf("missing transfer options %v", req)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+	}))
+	defer ts.Close()
+	svc, err := NewRemoteDownloadService(ts.URL, "token", HTTPClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Shutdown()
+	id, err := svc.Add("https://example.org/file", ".", "", nil, nil, false, 0, 0)
+	if err != nil || id != "generated" {
+		t.Fatalf("Add returned %q, %v", id, err)
+	}
+	id, err = svc.AddWithID("https://example.org/file", ".", "", nil, nil, callerID, true, 2, 4096)
+	if err != nil || id != callerID {
+		t.Fatalf("AddWithID returned %q, %v", id, err)
+	}
+}
+
 func TestRemoteDownloadService_SettingsRoundTrip(t *testing.T) {
 	settings := config.DefaultSettings()
 	settings.Categories.Categories = nil

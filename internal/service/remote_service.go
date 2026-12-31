@@ -202,45 +202,18 @@ func (s *RemoteDownloadService) GetStatus(id string) (*types.DownloadStatus, err
 
 // Add queues a new download.
 func (s *RemoteDownloadService) Add(url string, path string, filename string, mirrors []string, headers map[string]string, isExplicitCategory bool, workers int, minChunkSize int64) (string, error) {
-	req := map[string]interface{}{
-		"url":                  url,
-		"path":                 path,
-		"filename":             filename,
-		"mirrors":              mirrors,
-		"headers":              headers,
-		"skip_approval":        true,
-		"is_explicit_category": isExplicitCategory,
-	}
-	if workers > 0 {
-		req["workers"] = workers
-	}
-	if minChunkSize > 0 {
-		req["min_chunk_size"] = minChunkSize
-	}
-
-	resp, err := s.doRequest("POST", "/download", req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
-
-	var result map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
-	}
-	return result["id"], nil
+	return s.AddWithID(url, path, filename, mirrors, headers, "", isExplicitCategory, workers, minChunkSize)
 }
 
 // AddWithID queues a new download with a caller-provided id.
-func (s *RemoteDownloadService) AddWithID(url string, path string, filename string, mirrors []string, headers map[string]string, id string, isExplicitCategory bool, workers int, minChunkSize int64) (string, error) {
+func (s *RemoteDownloadService) AddWithID(downloadURL string, path string, filename string, mirrors []string, headers map[string]string, id string, isExplicitCategory bool, workers int, minChunkSize int64) (string, error) {
 	req := map[string]interface{}{
-		"url":                  url,
+		"url":                  downloadURL,
 		"path":                 path,
 		"filename":             filename,
 		"mirrors":              mirrors,
 		"headers":              headers,
 		"skip_approval":        true,
-		"id":                   id,
 		"is_explicit_category": isExplicitCategory,
 	}
 	if workers > 0 {
@@ -250,7 +223,11 @@ func (s *RemoteDownloadService) AddWithID(url string, path string, filename stri
 		req["min_chunk_size"] = minChunkSize
 	}
 
-	resp, err := s.doRequest("POST", "/download", req)
+	endpoint := "/download"
+	if id != "" {
+		endpoint += "?id=" + url.QueryEscape(id)
+	}
+	resp, err := s.doRequest("POST", endpoint, req)
 	if err != nil {
 		return "", err
 	}
