@@ -36,6 +36,10 @@ describe('DownloadItem', () => {
       expect(header?.getAttribute('aria-expanded')).toBe('false');
       expect(header?.getAttribute('aria-label')).toBe('Toggle details for sample.zip');
       expect(header?.getAttribute('aria-controls')).toBe(details?.id);
+      expect(header?.getAttribute('aria-describedby')).toBe('download-summary-dl-1');
+      const summary = document.getElementById('download-summary-dl-1');
+      expect(summary?.textContent).toContain('Downloading');
+      expect(summary?.textContent).toContain('ETA');
       expect(details?.id).toBe('download-details-dl-1');
       expect(header?.querySelector('button')).toBeNull();
       expect(details?.querySelectorAll('button.action-btn').length).toBeGreaterThan(0);

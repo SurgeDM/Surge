@@ -70,6 +70,7 @@ export default function DownloadItem(props: Props) {
   const isCompleted = createMemo(() => status() === 'completed');
   const displayName = createMemo(() => dl().filename || extractFilename(dl().url));
   const detailsId = createMemo(() => `download-details-${dl().id}`);
+  const summaryId = createMemo(() => `download-summary-${dl().id}`);
   const historyMeta = createMemo(() => {
     if (!isCompleted()) return '';
 
@@ -148,12 +149,16 @@ export default function DownloadItem(props: Props) {
 
   return (
     <div class={`download-item${expanded() ? ' expanded' : ''}`} data-id={dl().id}>
+      <span id={summaryId()} class="sr-only">
+        {STATUS_LABELS[status()]}, {formatSpeed(dl().speed)}, ETA {formatETA(dl().eta)}
+      </span>
       <button
         type="button"
         class="download-header"
         data-toggle
         aria-expanded={expanded()}
         aria-controls={detailsId()}
+        aria-describedby={summaryId()}
         aria-label={`Toggle details for ${displayName()}`}
         onClick={() => setExpanded(!expanded())}
       >
