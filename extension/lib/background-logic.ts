@@ -55,6 +55,25 @@ export function resolveInterceptEnabled(value: unknown): boolean {
   return coerceStoredBoolean(value) ?? true;
 }
 
+export interface DownloadBadgeApi {
+  setBadgeText(details: { text: string }): unknown;
+  setBadgeBackgroundColor(details: { color: string }): unknown;
+}
+
+/** Update the toolbar badge, using the pending count when no download is active. */
+export function updateDownloadBadge(
+  api: DownloadBadgeApi | null | undefined,
+  activeCount: number,
+  pendingCount: number,
+): void {
+  if (!api) return;
+  const count = activeCount || pendingCount;
+  void api.setBadgeText({ text: count > 0 ? count.toString() : '' });
+  if (count > 0) {
+    void api.setBadgeBackgroundColor({ color: activeCount > 0 ? '#2563EB' : '#FF0000' });
+  }
+}
+
 export function buildEventStreamHeaders(authToken: string | null): Record<string, string> {
   return {
     Accept: 'text/event-stream',

@@ -11,6 +11,7 @@ import {
   openEventStream,
   queueDuplicateDownload,
   resolveInterceptEnabled,
+  updateDownloadBadge,
 } from '../lib/background-logic';
 
 describe('background logic', () => {
@@ -215,5 +216,30 @@ describe('background logic', () => {
     for (const accepted of ['COM0', 'COM10', 'LPT10', 'CLOCK$', 'console.log', 'nullable.txt', 'conx.txt', 'auxiliary.js']) {
       expect(filenameHintForSurge(accepted)).toBe(accepted);
     }
+  });
+});
+
+
+describe('download badge', () => {
+  it('shows active downloads in blue, pending duplicates in red, and clears at zero', () => {
+    const setBadgeText = vi.fn();
+    const setBadgeBackgroundColor = vi.fn();
+    const api = { setBadgeText, setBadgeBackgroundColor };
+
+    updateDownloadBadge(api, 2, 1);
+    expect(setBadgeText).toHaveBeenLastCalledWith({ text: '2' });
+    expect(setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: '#2563EB' });
+
+    updateDownloadBadge(api, 0, 1);
+    expect(setBadgeText).toHaveBeenLastCalledWith({ text: '1' });
+    expect(setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: '#FF0000' });
+
+    updateDownloadBadge(api, 0, 0);
+    expect(setBadgeText).toHaveBeenLastCalledWith({ text: '' });
+    expect(setBadgeBackgroundColor).toHaveBeenCalledTimes(2);
+  });
+
+  it('does nothing when the browser has no action API', () => {
+    expect(() => updateDownloadBadge(undefined, 1, 0)).not.toThrow();
   });
 });

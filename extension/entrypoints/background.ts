@@ -19,6 +19,8 @@ import {
   findReachableCandidate,
   queueDuplicateDownload,
   resolveInterceptEnabled,
+  updateDownloadBadge,
+  type DownloadBadgeApi,
   type PendingDup,
 } from '../lib/background-logic';
 
@@ -692,13 +694,12 @@ function isFreshDownload(item: { state?: string; startTime?: string }): boolean 
 }
 
 function updateBadge(): void {
-  const count = activeDownloadIds.size || pendingDuplicates.size;
-  browser.action.setBadgeText({ text: count > 0 ? count.toString() : '' });
-  if (count > 0) {
-    browser.action.setBadgeBackgroundColor({
-      color: activeDownloadIds.size > 0 ? '#2563EB' : '#FF0000',
-    });
-  }
+  // Firefox uses the Manifest V2 browserAction API; Chromium exposes action.
+  const action = (browser.action ??
+    (browser as unknown as { browserAction?: typeof browser.action }).browserAction) as
+    | DownloadBadgeApi
+    | undefined;
+  updateDownloadBadge(action, activeDownloadIds.size, pendingDuplicates.size);
 }
 
 function syncActiveDownloadBadge(downloads: DownloadStatus[]): void {
