@@ -68,6 +68,8 @@ export default function DownloadItem(props: Props) {
   const dl = props.download;
   const status = createMemo(() => dl().status);
   const isCompleted = createMemo(() => status() === 'completed');
+  const displayName = createMemo(() => dl().filename || extractFilename(dl().url));
+  const detailsId = createMemo(() => `download-details-${dl().id}`);
   const historyMeta = createMemo(() => {
     if (!isCompleted()) return '';
 
@@ -146,24 +148,32 @@ export default function DownloadItem(props: Props) {
 
   return (
     <div class={`download-item${expanded() ? ' expanded' : ''}`} data-id={dl().id}>
-      <div class="download-header" data-toggle onClick={() => setExpanded(!expanded())}>
-        <div class="download-main">
+      <button
+        type="button"
+        class="download-header"
+        data-toggle
+        aria-expanded={expanded()}
+        aria-controls={detailsId()}
+        aria-label={`Toggle details for ${displayName()}`}
+        onClick={() => setExpanded(!expanded())}
+      >
+        <span class="download-main">
           <span class="filename" title={dl().filename || dl().url}>
-            {truncate(dl().filename || extractFilename(dl().url), 28)}
+            {truncate(displayName(), 28)}
           </span>
-          <div class="download-quick-stats">
+          <span class="download-quick-stats">
             <span class="speed-compact">{formatSpeed(dl().speed)}</span>
             <span class="eta-compact">{formatETA(dl().eta)}</span>
             <span class="progress-compact">{dl().progress.toFixed(0)}%</span>
-          </div>
-        </div>
-        <div class="download-header-right">
+          </span>
+        </span>
+        <span class="download-header-right">
           <span class={`status-tag ${status()}`}>{STATUS_LABELS[status()]}</span>
-          <span class="expand-icon">{expanded() ? '\u25BC' : '\u25B6'}</span>
-        </div>
-      </div>
+          <span class="expand-icon" aria-hidden="true">{expanded() ? '\u25BC' : '\u25B6'}</span>
+        </span>
+      </button>
 
-      <div class="download-details">
+      <div class="download-details" id={detailsId()}>
         <div class="progress-container">
           <div class="progress-bar">
             <div class="progress-fill" style={{ width: `${dl().progress}%` }} />
