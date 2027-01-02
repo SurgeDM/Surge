@@ -368,7 +368,6 @@ func TestConcurrentDownloader_403DoesNotCancelHealthyWorker(t *testing.T) {
 
 	const fileSize = int64(128 * utils.KiB)
 	const chunkSize = fileSize / 2
-	payload := make([]byte, chunkSize)
 	healthyDone := make(chan struct{})
 	var healthyDoneOnce sync.Once
 	var forbiddenRequests atomic.Int64
@@ -392,9 +391,7 @@ func TestConcurrentDownloader_403DoesNotCancelHealthyWorker(t *testing.T) {
 			}
 		}
 
-		w.Header().Set("Content-Length", strconv.FormatInt(chunkSize, 10))
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(payload)
+		serveRequestedRange(w, r, fileSize)
 	}))
 	defer server.Close()
 
@@ -517,10 +514,7 @@ func TestConcurrentDownloader_503WithRetryAfterTreatedAsThrottle(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			w.Header().Set("Content-Length", strconv.FormatInt(fileSize, 10))
-			w.WriteHeader(http.StatusPartialContent)
-			buf := make([]byte, fileSize)
-			_, _ = w.Write(buf)
+			serveRequestedRange(w, r, fileSize)
 		}),
 	)
 	defer server.Close()
@@ -621,10 +615,7 @@ func TestConcurrentDownloader_Bare503UsesSharedBackoff(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			w.Header().Set("Content-Length", strconv.FormatInt(fileSize, 10))
-			w.WriteHeader(http.StatusPartialContent)
-			buf := make([]byte, fileSize)
-			_, _ = w.Write(buf)
+			serveRequestedRange(w, r, fileSize)
 		}),
 	)
 	defer server.Close()

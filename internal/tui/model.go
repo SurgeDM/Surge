@@ -153,6 +153,7 @@ type RootModel struct {
 	hideMirrors       bool
 	purgeTargetID     string
 	removeTargetID    string
+	pendingRemovals   map[string]bool
 	// Service Interface
 	// Core
 	Service      downloadservice.DownloadService
@@ -909,11 +910,10 @@ func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadM
 		dm.pausing = true
 		dm.started = true
 	case "paused":
-		if autoResume {
-			dm.resuming = true
-			dm.paused = true // Will update when resume event received
-		} else {
-			dm.paused = true
+		dm.paused = true
+		dm.resuming = autoResume && s.ErrorCode != types.Interrupted
+		if s.ErrorCode == types.Interrupted {
+			dm.phase = types.Interrupted
 		}
 		dm.started = true
 	case "queued":

@@ -76,8 +76,7 @@ func runStartupIntegrityCheck() string {
 	}
 
 	// Validate integrity of paused/queued downloads before auto-resume.
-	// This removes entries whose .surge files are missing/tampered and
-	// also cleans orphan .surge files that no longer have DB entries.
+	// This removes entries whose recorded working files are missing or corrupted.
 	if removed, err := store.ValidateIntegrity(); err != nil {
 		msg := fmt.Sprintf("Startup integrity check failed: %v", err)
 		return msg
@@ -159,7 +158,7 @@ func resumePausedDownloads() {
 	for _, entry := range pausedEntries {
 		// If entry is explicitly queued, we should start it regardless of AutoResume setting
 		// If entry is paused, we only start it if AutoResume is enabled
-		if entry.Status == "paused" && !config.Resolve[bool](settings.General.AutoResume) {
+		if entry.ErrorCode == types.Interrupted || (entry.Status == "paused" && !config.Resolve[bool](settings.General.AutoResume)) {
 			continue
 		}
 		if GlobalService == nil || entry.ID == "" {

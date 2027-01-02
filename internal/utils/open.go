@@ -3,9 +3,7 @@ package utils
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 )
 
@@ -55,34 +53,6 @@ func OpenContainingFolder(path string) error {
 	}
 
 	return openWithSystem(targetPath)
-}
-
-// openWithSystem opens a path using the system's default command.
-func openWithSystem(path string) error {
-	return startCommand(buildOpenCommand(path))
-}
-
-// startCommand starts cmd without blocking and reaps it in the background.
-func startCommand(cmd *exec.Cmd) error {
-	err := cmd.Start()
-	if err == nil {
-		go func() {
-			_ = cmd.Wait()
-		}()
-	}
-	return err
-}
-
-// buildOpenCommand builds the system-specific command for opening a path.
-func buildOpenCommand(path string) *exec.Cmd {
-	switch runtime.GOOS {
-	case "darwin":
-		return exec.Command("open", path)
-	case "windows":
-		return exec.Command("cmd", "/c", "start", "", path)
-	default:
-		return exec.Command("xdg-open", path)
-	}
 }
 
 // OpenBrowser opens a URL in the system's default web browser.

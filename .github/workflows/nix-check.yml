@@ -3,59 +3,28 @@ name: Nix
 on:
   pull_request:
     branches: [main]
+    paths: &nix-paths
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'package.nix'
+      - 'nix/**'
+      - 'packaging/nix/**'
+      - '.github/workflows/nix-check.yml'
   push:
     branches: [main]
+    paths: *nix-paths
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      source-ref:
-        description: Commit containing the trusted updater and package definitions
-        type: string
-        default: ''
-      release-artifact:
-        description: Candidate metadata artifact from the release updater
-        type: string
-        default: ''
 
 permissions:
   contents: read
 
 jobs:
-  changes:
-    permissions:
-      contents: read
-      pull-requests: read
-    runs-on: ubuntu-latest
-    outputs:
-      nixos: ${{ steps.filter.outputs.nixos }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dorny/paths-filter@v3
-        if: github.event_name == 'pull_request'
-        id: filter
-        with:
-          filters: |
-            nixos:
-              - 'nix/**'
-              - 'packaging/nix/**'
-              - 'flake.nix'
-              - 'flake.lock'
-              - 'package.nix'
-              - '.github/workflows/nix-check.yml'
-              - '**/*.go'
-              - 'go.mod'
-              - 'go.sum'
-
   tooling:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.source-ref || github.sha }}
           persist-credentials: false
-      - run: node --test .github/scripts/nix-release.test.cjs
       - run: bash packaging/nix/check-token-test.sh
 
   package:
@@ -80,14 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.source-ref || github.sha }}
           persist-credentials: false
-      - name: Load candidate release
-        if: inputs.release-artifact != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ inputs.release-artifact }}
-          path: nix
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
       - name: Wait for the Nix daemon
         shell: bash
@@ -96,6 +58,7 @@ jobs:
             if nix --extra-experimental-features nix-command store info; then
               exit 0
             fi
+            echo "Waiting for the Nix daemon (attempt $attempt/30)"
             sleep 1
           done
           echo "Nix daemon did not become ready within 30 attempts" >&2
@@ -119,28 +82,19 @@ jobs:
         env:
           NIX_CONFIG: extra-experimental-features = nix-command flakes
         run: |
-          nix profile install --profile "$RUNNER_TEMP/surge-profile" .#surge
+          nix profile install --no-write-lock-file --profile "$RUNNER_TEMP/surge-profile" .#surge
           expected="Surge v$(node -p "require('./nix/release.json').version")"
           actual=$(PATH="$RUNNER_TEMP/surge-profile/bin:$PATH" surge --version)
           test "$actual" = "$expected"
 
   nixos:
     name: NixOS integration
-    needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.nixos == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.source-ref || github.sha }}
           persist-credentials: false
-      - name: Load candidate release
-        if: inputs.release-artifact != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ inputs.release-artifact }}
-          path: nix
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
       - name: Evaluate NixOS package integration
         env:

@@ -292,6 +292,38 @@ func TestSingleDownloader_KeepsForwardedUserAgent(t *testing.T) {
 // SingleDownloader - FailAfterBytes
 // =============================================================================
 
+func TestSingleDownloader_RetryAfterRangeFallback(t *testing.T) {
+	const size = 1024
+	dest := filepath.Join(t.TempDir(), "retry.bin")
+	if err := os.WriteFile(dest+types.IncompleteSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := progress.New("retry", size)
+	state.InitBitmap(size, 256)
+	state.SessionReset() // Range fallback keeps the chunk layout.
+
+	for _, prefix := range []int{512, 128} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1024")
+			_, _ = w.Write(make([]byte, prefix))
+		}))
+		d := NewSingleDownloader(state.ID, nil, state, &types.RuntimeConfig{})
+		err := d.Download(t.Context(), server.URL, dest, size, "retry.bin")
+		server.Close()
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("after %d bytes: got %v, want unexpected EOF", prefix, err)
+		}
+
+		downloaded, _, _, _, _, _ := state.GetProgress()
+		event := types.DownloadEvent{Downloaded: downloaded}
+		state.Bitmap.FillChunkSnapshot(&event)
+		if downloaded != int64(prefix) || event.Downloaded != downloaded {
+			t.Fatalf("after %d bytes: ordinary tick = %d, snapshot = %d, ranges = %v",
+				prefix, downloaded, event.Downloaded, event.CompletedRanges)
+		}
+	}
+}
+
 func TestSingleDownloader_FailAfterBytes(t *testing.T) {
 	tmpDir, cleanup, _ := testutil.TempDir("surge-failafter-single")
 	defer cleanup()

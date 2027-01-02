@@ -160,7 +160,11 @@ func handleDownloadStatusRequest(w http.ResponseWriter, r *http.Request, service
 
 	status, err := service.GetStatus(id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		if errors.Is(err, types.ErrNotFound) {
+			http.Error(w, err.Error(), http.StatusNotFound)
+		} else {
+			http.Error(w, "Failed to read download status", http.StatusInternalServerError)
+		}
 		return true
 	}
 
@@ -530,7 +534,6 @@ func enqueueDownloadRequest(r *http.Request, service service.DownloadService, re
 			Mirrors:            resolved.mirrorsForAdd,
 			Headers:            req.Headers,
 			IsExplicitCategory: req.IsExplicitCategory,
-			SkipApproval:       req.SkipApproval,
 			Workers:            req.Workers,
 			MinChunkSize:       req.MinChunkSize,
 		}

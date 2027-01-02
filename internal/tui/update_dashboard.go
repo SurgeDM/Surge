@@ -177,7 +177,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Delete download + file from disk (purge)
 	if key.Matches(msg, m.keys.Dashboard.PurgeFile) {
 		if d := m.GetSelectedDownload(); d != nil {
-			if !d.done || d.err != nil {
+			if d.phase != types.PhasePurgeCleanup && (!d.done || d.err != nil) {
 				m.addStyledLogEntry(logError, "\u2717 Purge is only for successfully completed downloads")
 				return m, nil
 			}
@@ -204,6 +204,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if err := m.Service.Resume(d.ID); err != nil {
 					m.addStyledLogEntry(logError, "\u2717 Resume failed: "+err.Error())
 				} else {
+					d.phase = ""
 					d.done = false
 					d.err = nil
 					d.paused = false
@@ -259,7 +260,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if !d.done {
 					filePath = d.Destination + types.IncompleteSuffix
 				}
-				_ = openWithSystem(filePath)
+				_ = utils.OpenFile(filePath)
 			}
 		}
 		return m, nil
@@ -418,53 +419,34 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m RootModel) handleClipboardPaste(text string) (tea.Model, tea.Cmd) {
 	url, headers := clipboard.ParseCurl(text)
-	if url == "" {
-		if strings.HasPrefix(strings.TrimSpace(text), "http") {
-			url = strings.TrimSpace(text)
-		} else {
-			url = clipboard.ReadURL()
-		}
-		if url == "" {
+	isCurl := url != ""
+	if !isCurl {
+		url = strings.TrimSpace(text)
+		if !strings.HasPrefix(url, "http") {
 			return m, nil
 		}
-		m.pendingHeaders = nil // clear stale headers
-		m.state = InputState
-		m.hideMirrors = false
-		m.focusedInput = 0
-		m.inputs[0].Focus()
-
-		defaultDir := config.Resolve[string](m.Settings.General.DefaultDownloadDir)
-		if defaultDir == "" {
-			defaultDir = "."
-		}
-		m.inputs[2].SetValue(defaultDir)
-		m.inputs[2].Blur()
-		m.inputs[3].SetValue("")
-		m.inputs[3].Blur()
-		m.inputs[1].SetValue("") // Clear mirrors
-		m.inputs[1].Blur()
-		m.inputs[0].SetValue(url)
-		return m, nil
-	} else {
-		defaultDir := config.Resolve[string](m.Settings.General.DefaultDownloadDir)
-		if defaultDir == "" {
-			defaultDir = "."
-		}
-
-		m.pendingHeaders = headers
-		m.state = InputState
-		m.hideMirrors = true
-		m.focusedInput = 0
-		m.inputs[0].Focus()
-
-		m.inputs[2].SetValue(defaultDir)
-		m.inputs[2].Blur()
-		m.inputs[3].SetValue("")
-		m.inputs[3].Blur()
-		m.inputs[1].SetValue("") // Clear mirrors
-		m.inputs[1].Blur()
-		m.inputs[0].SetValue(url)
-
-		return m, nil
+		headers = nil
 	}
+
+	m.pendingHeaders = headers
+	m.hideMirrors = isCurl
+	if isCurl {
+		m.pendingURL = url
+	}
+	m.state = InputState
+	m.focusedInput = 0
+	m.inputs[0].Focus()
+	m.inputs[0].SetValue(url)
+
+	defaultDir := config.Resolve[string](m.Settings.General.DefaultDownloadDir)
+	if defaultDir == "" {
+		defaultDir = "."
+	}
+	m.inputs[2].SetValue(defaultDir)
+	m.inputs[2].Blur()
+	m.inputs[3].SetValue("")
+	m.inputs[3].Blur()
+	m.inputs[1].SetValue("") // Clear mirrors
+	m.inputs[1].Blur()
+	return m, nil
 }

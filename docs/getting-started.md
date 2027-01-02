@@ -13,7 +13,7 @@ Use the package manager or release artifact that suits your platform:
 | Windows package managers | `winget install surge-downloader.surge`, `scoop install surge`, or `choco install surge` |
 | macOS / Linux | `brew install SurgeDM/tap/surge` |
 | Arch Linux | `yay -S surge` |
-| Nix / NixOS | `nix profile install --refresh github:SurgeDM/Surge` |
+| Nix / NixOS | `nix profile install nixpkgs#surge-downloader` |
 | Linux / macOS (no package manager) | `curl -fsSL https://surgedm.github.io/install \| sh` |
 | Any supported platform | [Download a release](https://github.com/SurgeDM/Surge/releases/latest) |
 
@@ -29,45 +29,37 @@ binary.
 
 ### Nix installation and updates
 
-On Linux or macOS, install Surge into your Nix profile:
+Install [`surge-downloader` from Nixpkgs](https://search.nixos.org/packages?query=surge-downloader).
+The package is named `surge-downloader`; the executable is `surge`. Enable
+`nix-command` and `flakes` if they are not already enabled.
 
 ```bash
-nix profile install --refresh github:SurgeDM/Surge
+nix profile install nixpkgs#surge-downloader
 surge --version
 ```
 
-This downloads the official Surge release for your machine, verifies its checksum,
-and makes `surge` available through your Nix profile's `bin` directory. Nix's shell
-setup normally adds that directory to PATH; if `surge` cannot be found, open a new
-terminal and check that your Nix shell setup is loaded. The flake supports Intel/AMD
-and ARM64 machines on Linux and macOS. Enable `nix-command` and `flakes` in your Nix
-configuration if they are not already enabled.
-
-Update an existing installation with:
+Use `nix profile upgrade surge-downloader` to update it, or
+`nix run nixpkgs#surge-downloader` to try it without installing. The available version
+follows the Nixpkgs revision you use. Stable branches can lag behind Surge
+releases. To check the version on the rolling Nixpkgs branch without installing:
 
 ```bash
-nix profile upgrade --refresh Surge
+nix run github:NixOS/nixpkgs/nixpkgs-unstable#surge-downloader -- --version
 ```
 
-`Surge` is the profile entry name created by the install command above. If you
-installed with a different flake reference, use `nix profile list` to find its name.
-The `--refresh` flag makes Nix fetch the current repository information instead of
-reusing its cached copy. New releases become available when the automated release
-update PR is merged. Ordinary source commits on `main` do not change the installed
-release.
+On NixOS, add `pkgs.surge-downloader` to `environment.systemPackages` and
+rebuild. To upgrade, update your system's Nixpkgs input or channel. You do not need
+a separate Surge flake input unless you use Surge's modules.
 
-To try Surge without adding it to your profile:
+**Switching from `github:SurgeDM/Surge`:** check the Nixpkgs version first, and
+use `nix profile list` to find the old entry (usually `Surge`). Remove that
+entry with `nix profile remove Surge` (use the name shown on your system), then
+install from Nixpkgs as above. This only changes your profile; it does not remove
+Surge settings or downloads.
 
-```bash
-nix run --refresh github:SurgeDM/Surge
-```
-
-On NixOS, add `github:SurgeDM/Surge` as a flake input named `surge`. You can add
-`inputs.surge.packages.${pkgs.system}.default` to `environment.systemPackages`, or
-import `inputs.surge.nixosModules.default` and set `programs.surge.enable = true`.
-The module also supports `programs.surge.systemd.enable = true` for the system
-service. Update the `surge` input in your system flake's lockfile and rebuild your
-system to upgrade.
+The old install command, `nix profile install github:SurgeDM/Surge`, remains a
+checksum-pinned compatibility snapshot, including for Intel Macs on Nixpkgs
+26.05. It does not track new Surge releases. See the [Nix packaging notes](design/nix-releases.md).
 
 ## Make your first download
 
@@ -148,6 +140,11 @@ and replaces runtime edits at the next activation. Back up existing configuratio
 before switching. Settings changes restart the headless service; keymap changes
 do not. On macOS with XDG disabled, configuration and token files use
 `~/Library/Application Support/surge`.
+
+The Home Manager module and the optional NixOS module prefer the caller's
+`pkgs.surge-downloader` when it is at least v0.12.3 (the first release with the
+current managed-service flag). Otherwise they use the compatibility snapshot.
+Use `programs.surge.package` to select a different package explicitly.
 
 The NixOS module installs the package only. Configure the user service through
 Home Manager rather than the old `programs.surge.systemd.enable` option.

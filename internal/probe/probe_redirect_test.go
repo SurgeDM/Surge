@@ -15,7 +15,9 @@ func TestProbeRedirectRange(t *testing.T) {
 	// Destination server supports range
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/1")
 			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("x"))
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -52,6 +54,7 @@ func TestProbeRedirect_SameOriginPreservesAuthHeaders(t *testing.T) {
 		gotRange = r.Header.Get("Range")
 		w.Header().Set("Content-Range", "bytes 0-0/1")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	})
 
 	server := httptest.NewServer(mux)
@@ -89,6 +92,7 @@ func TestProbeRedirect_CrossOriginStripsExplicitHeaders(t *testing.T) {
 		gotRange = r.Header.Get("Range")
 		w.Header().Set("Content-Range", "bytes 0-0/1")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer target.Close()
 
@@ -172,6 +176,7 @@ func TestProbeServerWithProxy_UsesRuntimeUserAgent(t *testing.T) {
 		}
 		w.Header().Set("Content-Range", "bytes 0-0/1")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer server.Close()
 

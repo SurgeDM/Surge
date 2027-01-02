@@ -24,31 +24,17 @@ type CoreReportOptions struct {
 
 // CoreBugReportURL builds a core bug report URL using body prefill only.
 func CoreBugReportURL(options CoreReportOptions) string {
-	issueURL, err := url.Parse(newIssueURL)
-	if err != nil {
-		return ""
-	}
-
 	params := url.Values{}
 	params.Set("title", "Bug: ")
 	params.Set("body", coreIssueBody(options))
-	issueURL.RawQuery = params.Encode()
-
-	return issueURL.String()
+	return newIssueURL + "?" + params.Encode()
 }
 
 // ExtensionBugReportURL builds an extension bug report URL using template-only mode.
 func ExtensionBugReportURL() string {
-	issueURL, err := url.Parse(newIssueURL)
-	if err != nil {
-		return ""
-	}
-
 	params := url.Values{}
 	params.Set("template", extensionTemplate)
-	issueURL.RawQuery = params.Encode()
-
-	return issueURL.String()
+	return newIssueURL + "?" + params.Encode()
 }
 
 // LatestDebugLogPath returns the newest debug-*.log path under Surge logs dir.
