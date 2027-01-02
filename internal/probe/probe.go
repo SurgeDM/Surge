@@ -223,15 +223,12 @@ func readProbeResponse(resp *http.Response, rawurl, filenameHint string) (*Probe
 	// downloader must fall back to a single sequential stream.
 	switch resp.StatusCode {
 	case http.StatusPartialContent: // 206
-		result.SupportsRange = true
-		contentRange := resp.Header.Get("Content-Range")
-		utils.Debug("Content-Range header: %s", contentRange)
-		if idx := strings.LastIndexByte(contentRange, '/'); idx >= 0 {
-			size, err := strconv.ParseInt(contentRange[idx+1:], 10, 64)
-			if err == nil && size > 0 {
-				result.FileSize = size
-			}
+		size, err := transport.ValidateContentRange(resp, 0, 0, 0)
+		if err != nil {
+			return nil, err
 		}
+		result.SupportsRange = true
+		result.FileSize = size
 		utils.Debug("Range supported, file size: %d", result.FileSize)
 
 	case http.StatusOK: // 200 - server ignores Range header

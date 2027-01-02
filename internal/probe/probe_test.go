@@ -33,6 +33,7 @@ func TestProbeServer_UsesConfiguredProxy(t *testing.T) {
 		proxyHits.Add(1)
 		w.Header().Set("Content-Range", "bytes 0-0/1")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer proxy.Close()
 
@@ -58,12 +59,14 @@ func TestProbeMirrors_PreservesCallerOrderAfterDedupe(t *testing.T) {
 		time.Sleep(75 * time.Millisecond)
 		w.Header().Set("Content-Range", "bytes 0-0/10")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer slow.Close()
 
 	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Range", "bytes 0-0/10")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer fast.Close()
 
@@ -382,10 +385,15 @@ func TestProbeServer_ContentRangeFormats(t *testing.T) {
 			defer cancel()
 
 			result, err := probe.ProbeServer(ctx, server.URL, "", nil)
-			if err != nil {
-				t.Fatalf("probeServer failed: %v", err)
+			if tt.expectedSize == 0 {
+				if err == nil {
+					t.Fatal("accepted invalid total")
+				}
+				return
 			}
-
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !result.SupportsRange {
 				t.Error("expected range support for HTTP 206")
 			}

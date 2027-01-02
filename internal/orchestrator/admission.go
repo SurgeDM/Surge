@@ -278,7 +278,7 @@ func (mgr *LifecycleManager) probeDownload(ctx context.Context, req *DownloadReq
 		}
 		isTerminal = isTerminal || errors.Is(probeErr, probing.ErrProbeRequestCreation)
 
-		if isTerminal {
+		if isTerminal || errors.Is(probeErr, types.ErrInvalidContentRange) {
 			return nil, probeErr
 		}
 

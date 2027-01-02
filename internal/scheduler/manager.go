@@ -384,6 +384,7 @@ func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
 // Pause, cancellation and disk-full errors take precedence in joined errors.
 func shouldFallbackToSingle(err error) bool {
 	return errors.Is(err, types.ErrRangeUnsupported) &&
+		!errors.Is(err, types.ErrInvalidContentRange) &&
 		!errors.Is(err, types.ErrPaused) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded) &&

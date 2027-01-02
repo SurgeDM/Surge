@@ -780,8 +780,7 @@ func TestConcurrentDownloader_Download_BootstrapSize(t *testing.T) {
 			return
 		}
 		// Subsequent chunk requests
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(make([]byte, 1024))
+		serveRequestedRange(w, r, expectedSize)
 	}))
 	defer server.Close()
 

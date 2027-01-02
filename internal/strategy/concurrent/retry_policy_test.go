@@ -116,7 +116,7 @@ func TestWorkerNoEligibleMirrorsCleansUpActiveTask(t *testing.T) {
 				}
 				d := NewConcurrentDownloader("unsupported", nil, state, nil)
 				mirror := "https://example.invalid/file"
-				d.nonRangeMirrors = map[string]bool{mirror: true}
+				d.rejectedSources = map[string]error{mirror: types.ErrRangeUnsupported}
 				if withGate {
 					d.concurrencyGate = newAdaptiveConcurrencyGate(1, time.Second)
 				}
@@ -261,5 +261,28 @@ func TestTwoDownloadsShareLearnedHostConnectionBudget(t *testing.T) {
 	}
 	if peak.Load() > 2 || peak.Load() == 0 {
 		t.Fatalf("aggregate host requests=%d, want <= learned cap 2", peak.Load())
+	}
+}
+
+func TestInvalidRangeRejectsSourceBeforeWrite(t *testing.T) {
+	var hits atomic.Int32
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Range", "bytes 0-3/5")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("oops"))
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path+types.IncompleteSuffix, []byte("safe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := NewConcurrentDownloader("invalid", nil, nil, &types.RuntimeConfig{Workers: 1})
+	err := d.Download(t.Context(), server.URL, nil, nil, path, 4)
+	if !errors.Is(err, types.ErrInvalidContentRange) || hits.Load() != 1 {
+		t.Fatalf("hits=%d err=%v", hits.Load(), err)
+	}
+	if got, err := os.ReadFile(path + types.IncompleteSuffix); err != nil || string(got) != "safe" {
+		t.Fatalf("file=%q err=%v", got, err)
 	}
 }

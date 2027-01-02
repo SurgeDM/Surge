@@ -1092,7 +1092,7 @@ func shouldRetryFailedDownload(isShuttingDown bool, err error, retries int) bool
 	if errors.Is(err, types.ErrIntegrityMismatch) || errors.Is(err, types.ErrDestinationExists) || errors.Is(err, types.ErrCompleted) {
 		return false
 	}
-	if types.IsPermanentHTTPError(err) {
+	if types.IsPermanentHTTPError(err) || errors.Is(err, types.ErrInvalidContentRange) {
 		return false
 	}
 	if errors.Is(err, types.ErrRetryBudgetExceeded) {

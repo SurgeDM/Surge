@@ -93,19 +93,22 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				break
 			}
 
+			rejection := types.ErrRangeUnsupported
 			eligibleHosts := make([]string, 0, len(mirrors))
 			eligibleIndexes := make([]int, 0, len(mirrors))
 			d.soft403Mu.Lock()
 			for i := range mirrors {
 				idx := (currentMirrorIdx + i) % len(mirrors)
-				if !d.nonRangeMirrors[mirrors[idx]] {
+				if err := d.rejectedSources[mirrors[idx]]; err == nil {
 					eligibleHosts = append(eligibleHosts, mirrorHosts[idx])
 					eligibleIndexes = append(eligibleIndexes, idx)
+				} else if !errors.Is(err, types.ErrRangeUnsupported) {
+					rejection = err
 				}
 			}
 			d.soft403Mu.Unlock()
 			if len(eligibleHosts) == 0 {
-				lastErr = types.ErrRangeUnsupported
+				lastErr = rejection
 				break
 			}
 			idx, wait := d.hostLimiter.PickMirror(eligibleHosts, 0, time.Now())
@@ -203,7 +206,7 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				d.forbiddenByMirror[currentURL]++
 				allForbidden := true
 				for _, mirror := range mirrors {
-					if !d.nonRangeMirrors[mirror] && d.forbiddenByMirror[mirror] < 3 {
+					if d.rejectedSources[mirror] == nil && d.forbiddenByMirror[mirror] < 3 {
 						allForbidden = false
 					}
 				}
@@ -275,22 +278,14 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				break
 			}
 
-			if errors.Is(lastErr, types.ErrRangeUnsupported) {
+			if errors.Is(lastErr, types.ErrRangeUnsupported) || errors.Is(lastErr, types.ErrInvalidContentRange) {
 				d.soft403Mu.Lock()
-				d.nonRangeMirrors[currentURL] = true
-				allUnsupported := true
-				for _, mirror := range mirrors {
-					if !d.nonRangeMirrors[mirror] {
-						allUnsupported = false
-					}
+				if prev := d.rejectedSources[currentURL]; prev == nil || errors.Is(prev, types.ErrRangeUnsupported) {
+					d.rejectedSources[currentURL] = lastErr
 				}
 				d.soft403Mu.Unlock()
-				if allUnsupported {
-					break
-				}
-				currentMirrorIdx = (currentMirrorIdx + 1) % len(mirrors)
-				lastErr = nil
-				break
+				d.ReportMirrorError(currentURL)
+				continue
 			}
 
 			// Permanent HTTP (404/401/410/416): stop without burning
@@ -428,6 +423,11 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 		return fmt.Errorf("unexpected status: %d", resp.StatusCode)
 	}
 
+	if resp.StatusCode == http.StatusPartialContent {
+		if _, err := transport.ValidateContentRange(resp, task.Offset, task.Offset+task.Length-1, totalSize); err != nil {
+			return err
+		}
+	}
 	// Batching State
 	var pendingBytes int64
 	var pendingStart int64 = -1
