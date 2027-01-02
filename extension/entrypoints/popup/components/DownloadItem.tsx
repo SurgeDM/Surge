@@ -146,24 +146,32 @@ export default function DownloadItem(props: Props) {
 
   return (
     <div class={`download-item${expanded() ? ' expanded' : ''}`} data-id={dl().id}>
-      <div class="download-header" data-toggle onClick={() => setExpanded(!expanded())}>
-        <div class="download-main">
+      <button
+        type="button"
+        class="download-header"
+        data-toggle
+        aria-expanded={expanded()}
+        aria-controls={`download-details-${dl().id}`}
+        aria-label={`${expanded() ? 'Collapse' : 'Expand'} details for ${dl().filename || extractFilename(dl().url)}`}
+        onClick={() => setExpanded(!expanded())}
+      >
+        <span class="download-main">
           <span class="filename" title={dl().filename || dl().url}>
             {truncate(dl().filename || extractFilename(dl().url), 28)}
           </span>
-          <div class="download-quick-stats">
+          <span class="download-quick-stats">
             <span class="speed-compact">{formatSpeed(dl().speed)}</span>
             <span class="eta-compact">{formatETA(dl().eta)}</span>
             <span class="progress-compact">{dl().progress.toFixed(0)}%</span>
-          </div>
-        </div>
-        <div class="download-header-right">
+          </span>
+        </span>
+        <span class="download-header-right">
           <span class={`status-tag ${status()}`}>{STATUS_LABELS[status()]}</span>
-          <span class="expand-icon">{expanded() ? '\u25BC' : '\u25B6'}</span>
-        </div>
-      </div>
+          <span class="expand-icon" aria-hidden="true">{expanded() ? '\u25BC' : '\u25B6'}</span>
+        </span>
+      </button>
 
-      <div class="download-details">
+      <div class="download-details" id={`download-details-${dl().id}`}>
         <div class="progress-container">
           <div class="progress-bar">
             <div class="progress-fill" style={{ width: `${dl().progress}%` }} />

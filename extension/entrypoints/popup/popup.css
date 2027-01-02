@@ -545,7 +545,13 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  width: 100%;
   padding: 12px 14px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
   gap: 12px;
   transition: background 0.15s ease;
@@ -553,6 +559,11 @@ body {
 
 .download-header:hover {
   background: var(--bg-hover);
+}
+
+.download-header:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
 }
 
 .download-summary {
