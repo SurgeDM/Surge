@@ -40,12 +40,12 @@ func (m RootModel) updateSettingsSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 
 func (m RootModel) settingsSearchTitle() string {
 	if m.settingsSearchActive {
-		return " " + lipgloss.NewStyle().Foreground(colors.Cyan()).Render("> ") + m.settingsSearchInput.View() + " [" + m.keys.Search.Cancel.Help().Key + "] Exit "
+		return " " + lipgloss.NewStyle().Foreground(colors.Cyan()).Render("> ") + m.settingsSearchInput.View() + " " + shortcutHint(m.keys.Search.Cancel, "Exit") + " "
 	}
 	if m.settingsSearchQuery != "" {
-		return " " + lipgloss.NewStyle().Foreground(colors.Cyan()).Render("> ") + m.settingsSearchQuery + " [" + m.keys.Dashboard.Search.Help().Key + "] Edit "
+		return " " + lipgloss.NewStyle().Foreground(colors.Cyan()).Render("> ") + m.settingsSearchQuery + " " + shortcutHint(m.keys.Dashboard.Search, "Edit") + " "
 	}
-	return " [" + m.keys.Dashboard.Search.Help().Key + "] Search "
+	return " " + shortcutHint(m.keys.Dashboard.Search, "Search") + " "
 }
 
 // Resolve filtered rows back to their original category before reading or editing.

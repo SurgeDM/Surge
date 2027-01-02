@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/SurgeDM/Surge/internal/config"
@@ -309,4 +310,21 @@ func (m *RootModel) checkRestartRequirement() bool {
 		}
 	}
 	return false
+}
+
+// shortcutHint renders "[key] label", or nothing when the binding is disabled.
+func shortcutHint(binding key.Binding, label string) string {
+	if !binding.Enabled() {
+		return ""
+	}
+	return "[" + binding.Help().Key + "] " + label
+}
+
+// shortcutLabel renders label with its shortcut, keeping the label when the
+// binding is disabled.
+func shortcutLabel(binding key.Binding, label string) string {
+	if !binding.Enabled() {
+		return label
+	}
+	return shortcutHint(binding, label)
 }

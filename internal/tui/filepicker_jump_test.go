@@ -135,10 +135,48 @@ func TestFilePickerJumpRespectsConfiguredCase(t *testing.T) {
 		{'!', tea.ModShift, true},
 		{'3', 0, true},
 		{'1', 0, false},
+		{'3', tea.ModCapsLock | tea.ModNumLock, true},
+		{'3', tea.ModAlt, false},
 	} {
 		msg := tea.KeyPressMsg{Code: tc.char, Text: string(tc.char), Mod: tc.mod}
 		if got := matchesFilePickerJump(msg, binding); got != tc.want {
 			t.Errorf("jump match for %q = %v, want %v", tc.char, got, tc.want)
 		}
+	}
+}
+
+func TestFilePickerConfiguredActionsBeatBuiltInNavigation(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "dir")
+	child := filepath.Join(dir, "child")
+	if err := os.MkdirAll(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		action, char, want string
+	}{
+		{"back", "K", root},
+		{"back", "j", root},
+		{"forward", "J", child},
+		{"forward", "g", child},
+	} {
+		t.Run(tc.action+" "+tc.char, func(t *testing.T) {
+			m := RootModel{keys: config.DefaultKeyMap(), filepicker: newFilepicker(dir)}
+			m.filepicker.SetHeight(10)
+			m.filepicker, _ = m.filepicker.Update(m.filepicker.Init()())
+			if tc.action == "back" {
+				m.keys.FilePicker.Back.SetKeys(tc.char)
+			} else {
+				m.keys.FilePicker.Forward.SetKeys(tc.char)
+			}
+			m, _ = m.updateFilePickerKeys(tea.KeyPressMsg{Code: rune(tc.char[0]), Text: tc.char})
+			if m.filepicker.CurrentDirectory != tc.want {
+				t.Fatalf("directory = %q, want %q", m.filepicker.CurrentDirectory, tc.want)
+			}
+			if !m.filepicker.KeyMap.Down.Enabled() {
+				t.Fatal("built-in navigation should be restored")
+			}
+		})
 	}
 }

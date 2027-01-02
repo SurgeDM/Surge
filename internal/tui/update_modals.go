@@ -207,6 +207,10 @@ func (m RootModel) updateQuitConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.quitConfirmFocused = 0
 		return m, nil
 	}
+	// Check first: the default Cancel binding also contains ctrl+c.
+	if key.Matches(msg, m.keys.Dashboard.ForceQuit) {
+		return m.beginShutdown()
+	}
 	if key.Matches(msg, m.keys.QuitConfirm.Left) || key.Matches(msg, m.keys.QuitConfirm.Right) {
 		m.quitConfirmFocused = 1 - m.quitConfirmFocused
 		return m, nil

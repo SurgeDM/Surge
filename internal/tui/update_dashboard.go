@@ -38,10 +38,6 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if key.Matches(msg, m.keys.Dashboard.ForceQuit) {
-		return m.beginShutdown()
-	}
-
 	if m.logFocused && key.Matches(msg, m.keys.Dashboard.LogOpen,
 		m.keys.Dashboard.LogClose, m.keys.Dashboard.LogUp, m.keys.Dashboard.LogDown,
 		m.keys.Dashboard.LogTop, m.keys.Dashboard.LogBottom) {
@@ -102,8 +98,8 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return switchTab(TabDone)
 	}
-	// Quit
-	if key.Matches(msg, m.keys.Dashboard.Quit) {
+	// Both keys ask first. Pressing ForceQuit again confirms.
+	if key.Matches(msg, m.keys.Dashboard.Quit, m.keys.Dashboard.ForceQuit) {
 		m.state = QuitConfirmState
 		m.quitConfirmFocused = 0
 		return m, nil

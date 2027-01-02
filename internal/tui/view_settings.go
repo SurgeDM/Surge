@@ -414,7 +414,7 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 	if !m.SettingsIsEditing && !m.SettingsReadOnly {
 		switch meta.Type {
 		case config.TypeString, config.TypeInt, config.TypeInt64, config.TypeFloat64, config.TypeDuration:
-			valueLabel = "[" + m.keys.Settings.Edit.Help().Key + "] Change value: "
+			valueLabel = shortcutLabel(m.keys.Settings.Edit, "Change value: ")
 		}
 	}
 	var valueStr string
@@ -449,14 +449,14 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 					if len(token) > 16 {
 						displayToken = token[:8] + "..." + token[len(token)-8:]
 					}
-					valueStr = displayToken + lipgloss.NewStyle().Foreground(colors.LightGray()).Render(" ["+m.keys.Settings.Edit.Help().Key+"] Copy")
+					valueStr = displayToken + lipgloss.NewStyle().Foreground(colors.LightGray()).Render(" "+shortcutHint(m.keys.Settings.Edit, "Copy"))
 				}
 			}
 		case config.TypeLink:
-			valueStr = lipgloss.NewStyle().Foreground(colors.Cyan()).Render("[" + m.keys.Settings.Edit.Help().Key + "] Open")
+			valueStr = lipgloss.NewStyle().Foreground(colors.Cyan()).Render(shortcutLabel(m.keys.Settings.Edit, "Open"))
 			valueLabel = "Action: "
 		case config.TypeCustomCategoryAdd:
-			valueStr = lipgloss.NewStyle().Foreground(colors.Cyan()).Render("[" + m.keys.Settings.Edit.Help().Key + "] Create Category")
+			valueStr = lipgloss.NewStyle().Foreground(colors.Cyan()).Render(shortcutLabel(m.keys.Settings.Edit, "Create Category"))
 			valueLabel = "Action: "
 		case config.TypeCustomCategory:
 			cat, ok := value.(config.Category)
@@ -498,11 +498,11 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 	}
 
 	if (meta.Key == "default_download_dir" || meta.Key == "theme_path") && !m.SettingsIsEditing {
-		valueLabel = "[" + m.keys.Settings.Browse.Help().Key + "] Browse: "
+		valueLabel = shortcutLabel(m.keys.Settings.Browse, "Browse: ")
 	}
 
 	if !m.SettingsIsEditing && !m.SettingsReadOnly && meta.Type == config.TypeBool {
-		valueLabel = "[" + m.keys.Settings.Edit.Help().Key + "] Toggle: "
+		valueLabel = shortcutLabel(m.keys.Settings.Edit, "Toggle: ")
 	}
 
 	valueLabelStyle := lipgloss.NewStyle().Foreground(colors.LightGray()).Bold(true)
@@ -576,8 +576,16 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 		visible := rows - 1
 		positions := len(lines) - visible + 1
 		start := ((m.settingsDetailScroll % positions) + positions) % positions
-		detail = strings.Join(lines[start:start+visible], "\n") + "\n" +
-			lipgloss.NewStyle().Foreground(colors.Gray()).Render(m.keys.Settings.ScrollDetailsUp.Help().Key+"/"+m.keys.Settings.ScrollDetailsDown.Help().Key+" scroll")
+		detail = strings.Join(lines[start:start+visible], "\n")
+		var scrollKeys []string
+		for _, binding := range []key.Binding{m.keys.Settings.ScrollDetailsUp, m.keys.Settings.ScrollDetailsDown} {
+			if binding.Enabled() {
+				scrollKeys = append(scrollKeys, binding.Help().Key)
+			}
+		}
+		if len(scrollKeys) > 0 {
+			detail += "\n" + lipgloss.NewStyle().Foreground(colors.Gray()).Render(strings.Join(scrollKeys, "/")+" scroll")
+		}
 	}
 
 	if (meta.Type == config.TypeCustomCategory || meta.Type == config.TypeCustomCategoryAdd) && lipgloss.Height(detail) > rows {

@@ -25,6 +25,10 @@ func (m *RootModel) renderLogBox(width, height int) string {
 		innerContent = m.logViewport.View()
 	}
 
+	title := " Activity Log "
+	if m.keys.Dashboard.Log.Enabled() {
+		title += "[" + m.keys.Dashboard.Log.Help().Key + "] "
+	}
 	var hint string
 	logBorderColor := colors.Gray()
 	if m.logFocused {
@@ -34,7 +38,7 @@ func (m *RootModel) renderLogBox(width, height int) string {
 		}
 	}
 
-	return renderBtopBox(PaneTitleStyle.Render(" Activity Log ["+m.keys.Dashboard.Log.Help().Key+"] "), hint, innerContent, width, height, logBorderColor)
+	return renderBtopBox(PaneTitleStyle.Render(title), hint, innerContent, width, height, logBorderColor)
 }
 
 func (m RootModel) updateActivityLog(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -85,13 +89,20 @@ func (m RootModel) updateLogMessage(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *RootModel) renderLogMessage() string {
-	hint := m.keys.Dashboard.LogMessageClose.Help().Key + ": close"
+	var hints []string
 	if m.logMessageViewport.TotalLineCount() > m.logMessageViewport.Height() {
-		hint = "\u2191/\u2193: scroll \u00b7 " + hint
+		hints = append(hints, "\u2191/\u2193: scroll")
+	}
+	if m.keys.Dashboard.LogMessageClose.Enabled() {
+		hints = append(hints, m.keys.Dashboard.LogMessageClose.Help().Key+": close")
+	}
+	hint := ""
+	if len(hints) > 0 {
+		hint = PaneTitleStyle.Render(" " + strings.Join(hints, " \u00b7 ") + " ")
 	}
 	return renderBtopBox(
 		PaneTitleStyle.Render(" Activity Message "),
-		PaneTitleStyle.Render(" "+hint+" "),
+		hint,
 		m.logMessageViewport.View(),
 		m.logMessageViewport.Width()+components.BorderFrameWidth,
 		m.logMessageViewport.Height()+components.BorderFrameHeight,

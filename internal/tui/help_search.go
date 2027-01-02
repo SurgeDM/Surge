@@ -40,10 +40,10 @@ func (m RootModel) updateHelpModal(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m RootModel) helpSearchTitle() string {
 	if m.helpSearchActive {
-		return " > " + m.helpSearchInput.View() + " [" + m.keys.Search.Cancel.Help().Key + "] Exit "
+		return " > " + m.helpSearchInput.View() + " " + shortcutHint(m.keys.Search.Cancel, "Exit") + " "
 	}
 	if m.helpSearchQuery != "" {
-		return " > " + m.helpSearchQuery + " [" + m.keys.Dashboard.Search.Help().Key + "] Edit "
+		return " > " + m.helpSearchQuery + " " + shortcutHint(m.keys.Dashboard.Search, "Edit") + " "
 	}
-	return " [" + m.keys.Dashboard.Search.Help().Key + "] Search "
+	return " " + shortcutHint(m.keys.Dashboard.Search, "Search") + " "
 }

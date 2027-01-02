@@ -3,11 +3,13 @@ package tui
 import (
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"charm.land/bubbles/v2/key"
 	"github.com/SurgeDM/Surge/internal/config"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type helperKeyMap interface {
@@ -180,5 +182,30 @@ func TestDynamicKeyMapReloading(t *testing.T) {
 	toggleHelpKeys := updatedModel.keys.Dashboard.ToggleHelp.Keys()
 	if len(toggleHelpKeys) != 1 || toggleHelpKeys[0] != "ctrl+x" {
 		t.Errorf("Expected dynamic reload to update ToggleHelp key to 'ctrl+x', got %v", toggleHelpKeys)
+	}
+}
+
+func TestDisabledShortcutsHaveNoHint(t *testing.T) {
+	m := RootModel{keys: config.DefaultKeyMap()}
+	if got := m.helpSearchTitle(); !strings.Contains(got, "] Search") {
+		t.Fatalf("enabled search hint missing: %q", got)
+	}
+	m.keys.Dashboard.Search.SetKeys()
+	m.keys.Dashboard.Search.SetEnabled(false)
+	m.keys.Search.Cancel.SetEnabled(false)
+	m.keys.Dashboard.LogMessageClose.SetEnabled(false)
+
+	m.helpSearchQuery, m.settingsSearchQuery = "query", "query"
+	active := m
+	active.helpSearchActive, active.settingsSearchActive = true, true
+	for _, got := range []string{
+		m.helpSearchTitle(), m.settingsSearchTitle(), m.renderLogMessage(),
+		active.helpSearchTitle(), active.settingsSearchTitle(),
+	} {
+		for _, hint := range []string{"[", "Exit", "Edit", "close"} {
+			if strings.Contains(ansi.Strip(got), hint) {
+				t.Errorf("disabled shortcut still shows %q: %q", hint, ansi.Strip(got))
+			}
+		}
 	}
 }

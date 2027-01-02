@@ -347,6 +347,15 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 			dashboardConfig[name] = binding
 		}
 	}
+	// Files written before the search section existed saved every default, and
+	// "/" and backspace were hard-coded alongside these two.
+	legacy := cfg.Search == nil
+	for name, binding := range dashboardConfig {
+		if legacy && strings.EqualFold(name, "Search") && slices.Equal(binding.Keys, []string{"f"}) {
+			binding.Keys = []string{"f", "/"}
+			dashboardConfig[name] = binding
+		}
+	}
 	// Migrate the former default `c` filter binding now used by AssignCategory.
 	if !hasAssignCategory {
 		for name, binding := range dashboardConfig {
@@ -372,6 +381,10 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 	for name, binding := range filePickerConfig {
 		if strings.EqualFold(name, "GotoHome") && (slices.Equal(binding.Keys, []string{"h", "H"}) || slices.Equal(binding.Keys, []string{"h", "shift+h"})) {
 			binding.Keys = []string{"H", "shift+h"}
+			filePickerConfig[name] = binding
+		}
+		if legacy && strings.EqualFold(name, "Back") && slices.Equal(binding.Keys, []string{"left"}) {
+			binding.Keys = []string{"left", "backspace"}
 			filePickerConfig[name] = binding
 		}
 	}

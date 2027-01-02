@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"charm.land/bubbles/v2/filepicker"
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/utils"
@@ -108,8 +109,17 @@ func (m RootModel) updateFilePickerKeys(msg tea.KeyPressMsg) (RootModel, tea.Cmd
 	m.filepicker.KeyMap.Select = key.NewBinding(key.WithKeys(selectKeys...))
 	m.filepicker.KeyMap.Open = key.NewBinding(key.WithKeys(append(selectKeys, keys.Forward.Keys()...)...))
 
-	// Explicit actions take priority over the configurable jump ranges.
-	if !key.Matches(msg, m.filepicker.KeyMap.Back, m.filepicker.KeyMap.Open) && matchesFilePickerJump(msg, keys.Jump) {
+	// Explicit actions take priority over the configurable jump ranges and the
+	// picker's built-in navigation, which it would otherwise check first.
+	if key.Matches(msg, m.filepicker.KeyMap.Back, m.filepicker.KeyMap.Open) {
+		keyMap := m.filepicker.KeyMap
+		m.filepicker.KeyMap = filepicker.KeyMap{Back: keyMap.Back, Open: keyMap.Open, Select: keyMap.Select}
+		var cmd tea.Cmd
+		m.filepicker, cmd = m.filepicker.Update(msg)
+		m.filepicker.KeyMap = keyMap
+		return m, cmd
+	}
+	if matchesFilePickerJump(msg, keys.Jump) {
 		if jumped, ok := m.handleFilepickerJump(strings.ToLower(msg.Text)); ok {
 			return jumped, nil
 		}
@@ -120,7 +130,9 @@ func (m RootModel) updateFilePickerKeys(msg tea.KeyPressMsg) (RootModel, tea.Cmd
 }
 
 func matchesFilePickerJump(msg tea.KeyPressMsg, binding key.Binding) bool {
-	if !binding.Enabled() || len([]rune(msg.Text)) != 1 || msg.Mod&^tea.ModShift != 0 {
+	// Lock keys are reported as modifiers by some terminals.
+	const ignored = tea.ModShift | tea.ModCapsLock | tea.ModNumLock | tea.ModScrollLock
+	if !binding.Enabled() || len([]rune(msg.Text)) != 1 || msg.Mod&^ignored != 0 {
 		return false
 	}
 	for _, candidate := range binding.Keys() {

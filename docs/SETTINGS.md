@@ -79,7 +79,7 @@ The `keymap.json` file is structured into nested sections matching each TUI stat
 
 Omit a binding to use its built-in default. To replace its shortcuts, list only the keys you want. To disable it, set `"keys": []`.
 
-The dashboard's `Quit` (Ctrl+Q) opens a confirmation. `ForceQuit` (Ctrl+C) starts shutdown immediately, and Surge saves download progress in either case.
+The dashboard's `Quit` (Ctrl+Q) and `ForceQuit` (Ctrl+C) both ask for confirmation. Pressing `ForceQuit` again in the confirmation quits. Surge saves download progress in either case.
 
 The `search` section controls `Apply` and `Cancel` in the dashboard, help, and settings. The `file_picker.Jump` binding accepts case-sensitive ranges (`a-z`, `A-Z`, and `0-9`) and individual characters. A matching key jumps to names beginning with that character regardless of filename case. For example, `"Jump": {"keys": ["a-z", "0-9"]}` lets lowercase `l` jump while `"Open": {"keys": ["L"]}` assigns uppercase `L` to select the highlighted entry.
 
