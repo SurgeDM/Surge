@@ -1,6 +1,8 @@
 export interface PendingDup {
   url: string;
   filename: string;
+  // Name the browser gave the download; empty or missing when it gave none.
+  browserFilename?: string;
   directory: string;
   timestamp: number;
   headers: Record<string, string>;
@@ -25,6 +27,21 @@ export function extractPathInfo(downloadItem: { filename?: string }): { filename
   }
 
   return { filename, directory };
+}
+
+// Windows device names (CON, NUL, COM1, ...) as the part before the first dot.
+// On a Windows server filepath.IsLocal rejects the bare names, and before
+// Windows 11 also the names with an extension, like con.txt. The extension does
+// not know the server OS, so it does not send these names.
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(\..*)?$/i;
+
+// The server (validateDownloadRequest in cmd/root_downloads.go) rejects these
+// names, and a rejected handoff falls back to the browser. Send no hint for
+// them instead, so Surge still takes the download and names it from the probe.
+export function filenameHintForSurge(filename: string): string {
+  if (filename === '.' || filename.includes('..') || /[/\\:\0]/.test(filename)) return '';
+  if (WINDOWS_DEVICE_NAME.test(filename)) return '';
+  return filename;
 }
 
 export function coerceStoredBoolean(value: unknown): boolean | undefined {
@@ -159,6 +176,7 @@ interface QueueDuplicateDownloadOptions {
   pendingId: string;
   url: string;
   filename: string;
+  browserFilename?: string;
   directory: string;
   headers: Record<string, string>;
   persistPendingDuplicates: () => Promise<unknown>;
@@ -174,6 +192,7 @@ export async function queueDuplicateDownload(opts: QueueDuplicateDownloadOptions
   opts.pendingDuplicates.set(pendingId, {
     url: opts.url,
     filename: opts.filename,
+    browserFilename: opts.browserFilename ?? '',
     directory: opts.directory,
     headers: { ...opts.headers },
     timestamp: opts.now?.() ?? Date.now(),

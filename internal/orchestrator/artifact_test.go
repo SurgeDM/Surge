@@ -22,7 +22,7 @@ func TestFinalArtifactPolicyNeverOverwritesRacingDestination(t *testing.T) {
 	if err := os.WriteFile(path, []byte("existing bytes"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, policy := range []types.ArtifactPolicy{{OnExists: "fail"}, {ExpectedSHA256: strings.Repeat("a", 64), SHA256: strings.Repeat("a", 64), Verification: "verified"}} {
+	for _, policy := range []types.ArtifactPolicy{{OnExists: "fail"}, {ExpectedSHA256: strings.Repeat("a", 64), SHA256: strings.Repeat("a", 64), Verification: "verified"}, {}} {
 		if err := finalizeArtifact(path, policy); !errors.Is(err, os.ErrExist) {
 			t.Fatalf("racing destination accepted with policy %+v: %v", policy, err)
 		}

@@ -38,6 +38,9 @@ func TestPauseShortcutResumesErroredDownloads(t *testing.T) {
 			d := NewDownloadModel("download", "https://example.com/file", "file.bin", 100)
 			d.Downloaded = 40
 			d.done, d.paused = tc.done, tc.paused
+			if tc.paused {
+				d.phase = types.Interrupted
+			}
 			if tc.failed {
 				d.err = errors.New("network unavailable")
 			}
@@ -55,10 +58,13 @@ func TestPauseShortcutResumesErroredDownloads(t *testing.T) {
 				t.Fatalf("resume=%q pause=%q", svc.resumedID, svc.pausedID)
 			}
 			if tc.wantResume && tc.resumeErr == nil {
-				if d.done || d.err != nil || d.paused || !d.resuming || cmd == nil {
+				if d.done || d.err != nil || d.paused || !d.resuming || cmd == nil || d.phase == types.Interrupted {
 					t.Fatal("successful resume did not clear terminal state and start spinner")
 				}
 			} else if tc.resumeErr != nil {
+				if tc.paused && d.phase != types.Interrupted {
+					t.Fatal("failed resume cleared interruption")
+				}
 				if d.done != tc.done || d.paused != tc.paused || d.err != originalErr || d.resuming {
 					t.Fatal("failed resume changed download state")
 				}

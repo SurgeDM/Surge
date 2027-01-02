@@ -62,7 +62,7 @@ func (bus *EventBus) deliver(msg types.DownloadEvent, result bool) {
 	bus.listenerMu.Lock()
 	listeners := make([]*eventSubscription, 0, len(bus.listeners))
 	for sub := range bus.listeners {
-		if (result && sub.reliable) || (!result && msg.Type == types.EventComplete && !sub.reliable) {
+		if (result && sub.reliable) || (!result && !sub.reliable && (msg.Type == types.EventComplete || msg.Type == types.EventRemoved)) {
 			continue
 		}
 		listeners = append(listeners, sub)

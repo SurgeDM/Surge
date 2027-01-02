@@ -5,17 +5,8 @@ import (
 	"strings"
 )
 
-type Validator struct {
-	allowedSchemes map[string]bool
-}
-
-func NewValidator() *Validator {
-	return &Validator{
-		allowedSchemes: map[string]bool{"http": true, "https": true},
-	}
-}
-
-func (v *Validator) ExtractURL(text string) string {
+// ExtractURL returns the normalized HTTP(S) URL or an empty string for invalid input.
+func ExtractURL(text string) string {
 	text = strings.TrimSpace(text)
 
 	// Quick reject: too long, contains newlines, or obviously not a URL
@@ -29,7 +20,7 @@ func (v *Validator) ExtractURL(text string) string {
 	}
 
 	parsed, err := url.Parse(text)
-	if err != nil || parsed.Host == "" || !v.allowedSchemes[parsed.Scheme] {
+	if err != nil || parsed.Host == "" {
 		return ""
 	}
 
@@ -41,6 +32,5 @@ func ReadURL() string {
 	if err != nil {
 		return ""
 	}
-	validator := NewValidator()
-	return validator.ExtractURL(text)
+	return ExtractURL(text)
 }

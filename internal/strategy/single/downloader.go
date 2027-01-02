@@ -237,17 +237,9 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 	}()
 
 	// Single-stream downloads always restart from byte 0; clear any stale bytes
-	// and byte counters left behind by an earlier failed attempt.
+	// left behind by an earlier failed attempt.
 	if err := outFile.Truncate(0); err != nil {
 		return fmt.Errorf("failed to reset working file: %w", err)
-	}
-	if _, err := outFile.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("failed to seek working file: %w", err)
-	}
-	if d.State != nil {
-		d.State.Bytes.Downloaded.Store(0)
-		d.State.Bytes.VerifiedProgress.Store(0)
-		d.State.Bitmap.Reset()
 	}
 
 	preallocated := false
@@ -273,6 +265,10 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 	if d.State == nil {
 		written, err = io.CopyBuffer(outFile, reader, buf)
 	} else {
+		// A retry overwrites the file from byte zero, including after range fallback.
+		if d.State.Bytes.VerifiedProgress.Load() > 0 {
+			d.State.ResetCoverage()
+		}
 		progressReader := newProgressReader(reader, d.State, types.WorkerBatchSize, types.WorkerBatchInterval)
 		written, err = io.CopyBuffer(outFile, progressReader, buf)
 		progressReader.Flush()

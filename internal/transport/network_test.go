@@ -5,9 +5,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/SurgeDM/Surge/internal/types"
+	"github.com/SurgeDM/Surge/internal/utils"
 )
 
 func TestNetworkPool_ClientSessionCache_SharedAcrossPoolKeys(t *testing.T) {
@@ -87,6 +91,37 @@ func assertHTTP2Disabled(t *testing.T, tr *http.Transport) {
 	}
 }
 
+func TestNetworkPool_LogsOmitProxySecrets(t *testing.T) {
+	dir := t.TempDir()
+	utils.ConfigureDebug(dir)
+	defer utils.CloseDebug()
+
+	pool := &NetworkPool{}
+	defer pool.CloseAll()
+	tr := pool.AcquireTransport("http://alice:password@proxy.example/private?token=secret", "", 0)
+	pool.ReleaseTransport(tr)
+
+	logs, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("expected one debug log, got %v, err=%v", logs, err)
+	}
+	data, err := os.ReadFile(logs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(data)
+	for _, action := range []string{"AcquireTransport", "ReleaseTransport"} {
+		if !strings.Contains(log, action) {
+			t.Errorf("missing %s log", action)
+		}
+	}
+	for _, secret := range []string{"alice", "password", "private", "secret"} {
+		if strings.Contains(log, secret) {
+			t.Errorf("pool log contains %q", secret)
+		}
+	}
+}
+
 func TestNetworkPool_Reuse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -128,6 +163,29 @@ func TestNetworkPool_Reuse(t *testing.T) {
 
 	if !reused {
 		t.Error("Expected connection to be reused")
+	}
+}
+
+func TestNetworkPool_StaleIdleCallbackAfterCloseAll(t *testing.T) {
+	pool := &NetworkPool{}
+	defer pool.CloseAll()
+	old := pool.AcquireTransport("", "", 0)
+	pool.ReleaseTransport(old)
+	pool.mu.Lock()
+	lease := pool.transportMap[old]
+	gen := lease.timerGen
+	pool.mu.Unlock()
+
+	pool.CloseAll()
+	replacement := pool.AcquireTransport("", "", 0)
+	defer pool.ReleaseTransport(replacement)
+
+	// Simulate a timer that fired before CloseAll but acquired the lock after reuse.
+	pool.evictIdle(lease, gen)
+	again := pool.AcquireTransport("", "", 0)
+	defer pool.ReleaseTransport(again)
+	if again != replacement {
+		t.Fatal("stale idle callback evicted the replacement transport")
 	}
 }
 

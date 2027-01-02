@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,7 @@ func TestProbeServer_UsesConfiguredProxy(t *testing.T) {
 		proxyHits.Add(1)
 		w.Header().Set("Content-Range", "bytes 0-0/1")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer proxy.Close()
 
@@ -55,14 +57,18 @@ func TestProbeServer_UsesConfiguredProxy(t *testing.T) {
 func TestProbeMirrors_PreservesCallerOrderAfterDedupe(t *testing.T) {
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(75 * time.Millisecond)
+		w.Header().Set("ETag", `"slow"`)
 		w.Header().Set("Content-Range", "bytes 0-0/10")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer slow.Close()
 
 	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"fast"`)
 		w.Header().Set("Content-Range", "bytes 0-0/10")
 		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
 	}))
 	defer fast.Close()
 
@@ -72,12 +78,15 @@ func TestProbeMirrors_PreservesCallerOrderAfterDedupe(t *testing.T) {
 	}))
 	defer invalid.Close()
 
-	valid, errs := probe.ProbeMirrorsWithProxy(context.Background(), []string{
+	valid, pins, errs := probe.ProbeMirrorSources(context.Background(), []string{
 		slow.URL,
 		fast.URL,
 		slow.URL,
 		invalid.URL,
-	}, nil)
+	}, nil, nil)
+	if pins[slow.URL].IfRange != `"slow"` || pins[fast.URL].IfRange != `"fast"` {
+		t.Fatalf("unexpected source validators %v", pins)
+	}
 
 	want := []string{slow.URL, fast.URL}
 	if len(valid) != len(want) {
@@ -122,6 +131,25 @@ func TestProbeServer_ReadsBodyBeforeContextCancel(t *testing.T) {
 	}
 	if result.Filename != "delayed.txt" {
 		t.Errorf("Expected filename 'delayed.txt', got %q. The context might have been prematurely canceled.", result.Filename)
+	}
+}
+
+func TestProbeServer_DeadlineWhileReadingBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-0/1000")
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusPartialContent)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+
+	result, err := probe.ProbeServer(ctx, server.URL, "", nil)
+	if result != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got (%+v, %v), want nil result and deadline exceeded", result, err)
 	}
 }
 
@@ -277,34 +305,20 @@ func TestProbeServer_ContextCancellation(t *testing.T) {
 }
 
 func TestProbeServer_UnexpectedStatusCode(t *testing.T) {
-	// Create a custom server that returns 404
-	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("%d %s", status, http.StatusText(status)), func(t *testing.T) {
+			server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
 
-	_, err := probe.ProbeServer(ctx, server.URL, "", nil)
-	if err == nil {
-		t.Error("Expected error for 404 status")
-	}
-}
-
-func TestProbeServer_ServerError(t *testing.T) {
-	// Create a custom server that returns 500
-	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	_, err := probe.ProbeServer(ctx, server.URL, "", nil)
-	if err == nil {
-		t.Error("Expected error for 500 status")
+			if _, err := probe.ProbeServer(ctx, server.URL, "", nil); err == nil {
+				t.Errorf("expected error for HTTP %d", status)
+			}
+		})
 	}
 }
 
@@ -331,34 +345,44 @@ func TestProbeServer_ZeroFileSize(t *testing.T) {
 
 func TestProbeServer_ContentRangeFormats(t *testing.T) {
 	tests := []struct {
-		name          string
-		contentRange  string
-		expectedSize  int64
-		supportsRange bool
+		name         string
+		contentRange string
+		expectedSize int64
 	}{
 		{
-			name:          "Standard format",
-			contentRange:  "bytes 0-0/1048576",
-			expectedSize:  1048576,
-			supportsRange: true,
+			name:         "Standard format",
+			contentRange: "bytes 0-0/1048576",
+			expectedSize: 1048576,
 		},
 		{
-			name:          "Unknown size",
-			contentRange:  "bytes 0-0/*",
-			expectedSize:  0,
-			supportsRange: false,
+			name:         "10 GiB",
+			contentRange: "bytes 0-0/10737418240",
+			expectedSize: 10 << 30,
 		},
 		{
-			name:          "Missing Content-Range",
-			contentRange:  "",
-			expectedSize:  0,
-			supportsRange: false,
+			name:         "Missing Content-Range",
+			contentRange: "",
+			expectedSize: 0,
 		},
 		{
-			name:          "Zero size",
-			contentRange:  "bytes 0-0/0",
-			expectedSize:  0,
-			supportsRange: false,
+			name:         "Zero size",
+			contentRange: "bytes 0-0/0",
+			expectedSize: 0,
+		},
+		{
+			name:         "Unknown size with invalid range",
+			contentRange: "bytes 5-5/*",
+			expectedSize: 0,
+		},
+		{
+			name:         "Overflowing size",
+			contentRange: "bytes 0-0/9223372036854775808",
+			expectedSize: 0,
+		},
+		{
+			name:         "Negative size",
+			contentRange: "bytes 0-0/-1",
+			expectedSize: 0,
 		},
 	}
 
@@ -376,80 +400,21 @@ func TestProbeServer_ContentRangeFormats(t *testing.T) {
 			defer cancel()
 
 			result, err := probe.ProbeServer(ctx, server.URL, "", nil)
-			if err != nil {
-				t.Fatalf("probeServer failed: %v", err)
+			if tt.expectedSize == 0 {
+				if err == nil {
+					t.Fatal("accepted invalid total")
+				}
+				return
 			}
-
-			if result.SupportsRange != tt.supportsRange {
-				t.Errorf("SupportsRange = %v, want %v", result.SupportsRange, tt.supportsRange)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !result.SupportsRange {
+				t.Error("expected range support for HTTP 206")
 			}
 			if result.FileSize != tt.expectedSize {
 				t.Errorf("FileSize = %d, want %d", result.FileSize, tt.expectedSize)
 			}
 		})
-	}
-}
-
-func TestProbeServer_LargeFile(t *testing.T) {
-	// Test with a large file size (10GB)
-	largeSize := int64(10 * 1024 * 1024 * 1024) // 10GB
-
-	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", largeSize))
-		w.Header().Set("Content-Length", "1")
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write([]byte("x"))
-	}))
-	defer server.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	result, err := probe.ProbeServer(ctx, server.URL, "", nil)
-	if err != nil {
-		t.Fatalf("probeServer failed: %v", err)
-	}
-
-	if result.FileSize != largeSize {
-		t.Errorf("FileSize = %d, want %d", result.FileSize, largeSize)
-	}
-}
-
-func TestProbeResult_Fields(t *testing.T) {
-	pr := &probe.ProbeResult{
-		FileSize:      123456789,
-		SupportsRange: true,
-		Filename:      "document.pdf",
-		ContentType:   "application/pdf",
-	}
-
-	if pr.FileSize != 123456789 {
-		t.Errorf("FileSize = %d, want 123456789", pr.FileSize)
-	}
-	if !pr.SupportsRange {
-		t.Error("SupportsRange should be true")
-	}
-	if pr.Filename != "document.pdf" {
-		t.Errorf("Filename = '%s', want 'document.pdf'", pr.Filename)
-	}
-	if pr.ContentType != "application/pdf" {
-		t.Errorf("ContentType = '%s', want 'application/pdf'", pr.ContentType)
-	}
-}
-
-func TestProbeResult_ZeroValues(t *testing.T) {
-	pr := &probe.ProbeResult{}
-
-	if pr.FileSize != 0 {
-		t.Errorf("FileSize = %d, want 0", pr.FileSize)
-	}
-	if pr.SupportsRange {
-		t.Error("SupportsRange should be false by default")
-	}
-	if pr.Filename != "" {
-		t.Errorf("Filename = '%s', want empty", pr.Filename)
-	}
-	if pr.ContentType != "" {
-		t.Errorf("ContentType = '%s', want empty", pr.ContentType)
 	}
 }

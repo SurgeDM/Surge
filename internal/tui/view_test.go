@@ -393,6 +393,29 @@ func TestView_NetworkActivityShowsFiveAxisLabelsWhenTall(t *testing.T) {
 	}
 }
 
+func TestDashboardPaneCachesInvalidateProgress(t *testing.T) {
+	m := fullBenchModel(1)
+	_ = m.View()
+	if m.listBoxCache == nil || !m.listBoxCache.valid {
+		t.Fatal("expected the dashboard list pane to be cached")
+	}
+
+	before := m.listBoxCache.render
+	d := m.downloads[0]
+	m.processProgressMsg(types.DownloadEvent{
+		DownloadID: d.ID,
+		Downloaded: d.Downloaded + 50*1024*1024,
+		Total:      d.Total,
+		Speed:      d.Speed,
+		Elapsed:    time.Second,
+	})
+
+	_ = m.View()
+	if m.listBoxCache.render == before {
+		t.Fatal("progress did not refresh the cached list pane")
+	}
+}
+
 func BenchmarkLogoGradient(b *testing.B) {
 	logoText := `
    _______  ___________ ____ 

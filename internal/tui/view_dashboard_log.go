@@ -12,10 +12,28 @@ import (
 	"github.com/SurgeDM/Surge/internal/tui/components"
 )
 
+type logBoxRenderKey struct {
+	width, height int
+	version       uint64
+	focused       bool
+	shortcut      string
+}
+
 // renderLogBox returns the full Activity Log box with borders and title.
 func (m *RootModel) renderLogBox(width, height int) string {
 	if width < 1 || height < 1 {
 		return ""
+	}
+
+	if m.logBoxCache == nil {
+		m.logBoxCache = &renderCache[logBoxRenderKey]{}
+	}
+	key := logBoxRenderKey{
+		width: width, height: height, version: m.logRenderVersion, focused: m.logFocused,
+		shortcut: m.keys.Dashboard.Log.Help().Key,
+	}
+	if render, ok := m.logBoxCache.Get(key); ok {
+		return render
 	}
 
 	var innerContent string
@@ -34,7 +52,8 @@ func (m *RootModel) renderLogBox(width, height int) string {
 		}
 	}
 
-	return renderBtopBox(PaneTitleStyle.Render(" Activity Log ["+m.keys.Dashboard.Log.Help().Key+"] "), hint, innerContent, width, height, logBorderColor)
+	render := renderBtopBox(PaneTitleStyle.Render(" Activity Log ["+key.shortcut+"] "), hint, innerContent, width, height, logBorderColor)
+	return m.logBoxCache.Set(key, render)
 }
 
 func (m RootModel) updateActivityLog(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {

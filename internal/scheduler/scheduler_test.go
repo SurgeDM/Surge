@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -21,6 +22,7 @@ import (
 func TestNew(t *testing.T) {
 	ch := make(chan types.DownloadEvent, 10)
 	pool := New(ch, 3)
+	t.Cleanup(pool.GracefulShutdown)
 
 	if pool == nil {
 		t.Fatal("Expected non-nil Scheduler")
@@ -61,6 +63,7 @@ func TestNewScheduler_MaxDownloadsValidation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pool := New(ch, tt.maxDownloads)
+			t.Cleanup(pool.GracefulShutdown)
 			if pool.maxDownloads != tt.wantMax {
 				t.Errorf("maxDownloads = %d, want %d", pool.maxDownloads, tt.wantMax)
 			}
@@ -70,6 +73,7 @@ func TestNewScheduler_MaxDownloadsValidation(t *testing.T) {
 
 func TestNewScheduler_NilChannel(t *testing.T) {
 	pool := New(nil, 3)
+	t.Cleanup(pool.GracefulShutdown)
 
 	if pool == nil {
 		t.Fatal("Expected non-nil Scheduler even with nil channel")
@@ -83,6 +87,7 @@ func TestNewScheduler_NilChannel(t *testing.T) {
 func TestScheduler_Add_QueuesToChannel(t *testing.T) {
 	ch := make(chan types.DownloadEvent, 10)
 	pool := New(ch, 3)
+	t.Cleanup(pool.GracefulShutdown)
 
 	cfg := types.DownloadRecord{
 		ID:            "test-id",
@@ -106,8 +111,9 @@ func TestScheduler_Add_QueuesToChannel(t *testing.T) {
 }
 
 func TestScheduler_Pause_NonExistentDownload(t *testing.T) {
+	pool := newTestSchedulerWithoutWorkers(nil)
 	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool.progressCh = ch
 
 	// Should not panic when pausing non-existent download
 	pool.Pause("non-existent-id")
@@ -122,8 +128,7 @@ func TestScheduler_Pause_NonExistentDownload(t *testing.T) {
 }
 
 func TestScheduler_Pause_ActiveDownload(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	// Create a progress state
 	state := progress.New("test-id", 1000)
@@ -149,8 +154,7 @@ func TestScheduler_Pause_ActiveDownload(t *testing.T) {
 }
 
 func TestScheduler_Pause_NilState(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 	canceled := make(chan struct{}, 1)
 
 	// Add download with nil state
@@ -226,8 +230,9 @@ func TestScheduler_Pause_QueuedDownload_RemovesItBeforeStart(t *testing.T) {
 }
 
 func TestScheduler_PauseAll_NoDownloads(t *testing.T) {
+	pool := newTestSchedulerWithoutWorkers(nil)
 	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool.progressCh = ch
 
 	// Should not panic with no downloads
 	pool.PauseAll()
@@ -242,8 +247,7 @@ func TestScheduler_PauseAll_NoDownloads(t *testing.T) {
 }
 
 func TestScheduler_PauseAll_MultipleDownloads(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	// Add multiple active downloads
 	states := make([]*progress.DownloadProgress, 3)
@@ -271,8 +275,7 @@ func TestScheduler_PauseAll_MultipleDownloads(t *testing.T) {
 }
 
 func TestScheduler_PauseAll_SkipsAlreadyPaused(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	// Add one paused and one active download
 	activeState := progress.New("active", 1000)
@@ -292,8 +295,7 @@ func TestScheduler_PauseAll_SkipsAlreadyPaused(t *testing.T) {
 }
 
 func TestScheduler_PauseAll_SkipsCompletedDownloads(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	// Add one completed and one active download
 	activeState := progress.New("active", 1000)
@@ -313,16 +315,16 @@ func TestScheduler_PauseAll_SkipsCompletedDownloads(t *testing.T) {
 }
 
 func TestScheduler_Cancel_NonExistentDownload(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	// Should not panic
 	pool.Cancel("non-existent-id")
 }
 
 func TestScheduler_Cancel_RemovesFromMap(t *testing.T) {
+	pool := newTestSchedulerWithoutWorkers(nil)
 	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool.progressCh = ch
 
 	state := progress.New("test-id", 1000)
 
@@ -371,8 +373,9 @@ func TestScheduler_Cancel_RemovesFromMap(t *testing.T) {
 }
 
 func TestScheduler_Cancel_CallsCancelFunc(t *testing.T) {
+	pool := newTestSchedulerWithoutWorkers(nil)
 	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool.progressCh = ch
 
 	ctx, cancel := context.WithCancel(context.Background())
 	state := progress.New("test-id", 1000)
@@ -410,8 +413,7 @@ func TestScheduler_Cancel_CallsCancelFunc(t *testing.T) {
 }
 
 func TestScheduler_Cancel_MarksDone(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	state := progress.New("test-id", 1000)
 
@@ -435,8 +437,7 @@ func TestScheduler_Cancel_MarksDone(t *testing.T) {
 }
 
 func TestScheduler_Cancel_DoesNotRemoveIncompleteFile(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	tmpDir := t.TempDir()
 	destPath := filepath.Join(tmpDir, "cancel.bin")
@@ -516,6 +517,23 @@ func TestScheduler_Cancel_QueuedDownload_RemovesFromQueueAndReturnsResult(t *tes
 // LifecycleManager so the pool remains a pure executor with no knowledge of persistence
 // or types. Tests for pool-level extraction live below; LifecycleManager integration
 // tests live in internal/processing/manager_test.go (see TestLifecycleManager_Cancel_NotFound).
+
+func TestShutdownClosesAdmissionBeforePausingWorkers(t *testing.T) {
+	state := progress.New("active", 100)
+	pool := newTestSchedulerWithoutWorkers(map[string]types.DownloadRecord{
+		"active": {ID: "active", ProgressState: state},
+	})
+	pool.downloads["active"].cancel = func() {
+		state.SetPausing(false)
+		if pool.Add(types.DownloadRecord{ID: "late"}) {
+			t.Error("accepted work after the shutdown pause sweep began")
+		}
+	}
+	pool.GracefulShutdown()
+	if !state.IsPaused() {
+		t.Fatal("active worker missed the shutdown pause")
+	}
+}
 
 func TestScheduler_GracefulShutdown_PausesAll(t *testing.T) {
 	ch := make(chan types.DownloadEvent, 10)
@@ -671,8 +689,7 @@ func TestScheduler_GracefulShutdown_ClearsStalePausingWithoutWorker(t *testing.T
 }
 
 func TestScheduler_ConcurrentPauseCancel(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 100)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	// Add multiple downloads
 	for i := 0; i < 10; i++ {
@@ -710,8 +727,7 @@ func TestScheduler_ConcurrentPauseCancel(t *testing.T) {
 }
 
 func TestScheduler_HasDownload(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	// 1. Test Active Download
 	activeURL := "http://example.com/active.zip"
@@ -739,8 +755,7 @@ func TestScheduler_HasDownload(t *testing.T) {
 // --- ExtractPausedConfig Tests (replaces old pool.Resume tests) ---
 
 func TestScheduler_ExtractPausedConfig_NonExistent(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	// Should return nil for non-existent download
 	if cfg := pool.ExtractPausedConfig("non-existent-id"); cfg != nil {
@@ -749,8 +764,7 @@ func TestScheduler_ExtractPausedConfig_NonExistent(t *testing.T) {
 }
 
 func TestScheduler_ExtractPausedConfig_WhilePausing(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	state := progress.New("test-id", 1000)
 	state.Paused.Store(true)
@@ -780,8 +794,7 @@ func TestScheduler_ExtractPausedConfig_WhilePausing(t *testing.T) {
 }
 
 func TestScheduler_ExtractPausedConfig_NotPaused(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	state := progress.New("test-id", 1000)
 	// NOT paused
@@ -801,8 +814,9 @@ func TestScheduler_ExtractPausedConfig_NotPaused(t *testing.T) {
 }
 
 func TestScheduler_ExtractPausedConfig_Success(t *testing.T) {
+	pool := newTestSchedulerWithoutWorkers(nil)
 	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool.progressCh = ch
 
 	state := progress.New("test-id", 1000)
 	state.Paused.Store(true)
@@ -871,8 +885,7 @@ func TestScheduler_ExtractPausedConfig_Success(t *testing.T) {
 }
 
 func TestScheduler_PauseResume_Idempotency(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	state := progress.New("idempotent-test", 1000)
 
@@ -916,8 +929,7 @@ func TestScheduler_PauseResume_Idempotency(t *testing.T) {
 }
 
 func TestScheduler_GetStatus_IncludesDestPath(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 1)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	destPath := "/tmp/status-dest.bin"
 	st := progress.New("status-id", 1024)
@@ -943,8 +955,7 @@ func TestScheduler_GetStatus_IncludesDestPath(t *testing.T) {
 }
 
 func TestScheduler_UpdateURL(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 3)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	activeState := progress.New("active-id", 1000)
 	pool.mu.Lock()
@@ -1080,6 +1091,7 @@ func TestScheduler_GracefulShutdown_WorkerSkipsQueuedAfterShutdown(t *testing.T)
 func TestWorker_SkipsRetriesOnPermanentError(t *testing.T) {
 	ch := make(chan types.DownloadEvent, 100)
 	pool := New(ch, 1)
+	t.Cleanup(pool.GracefulShutdown)
 
 	// A server that returns a 403 Forbidden, which should trigger ErrPermanentHTTP
 	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1263,7 +1275,7 @@ func TestScheduler_PauseAtVerified_EndgameMatrix(t *testing.T) {
 
 			canceled := false
 			pool := New(make(chan types.DownloadEvent, 10), 1)
-			t.Cleanup(func() { pool.GracefulShutdown() })
+			t.Cleanup(pool.GracefulShutdown)
 
 			pool.mu.Lock()
 			pool.downloads["guard-test"] = &activeDownload{
@@ -1298,7 +1310,7 @@ func TestScheduler_PauseAtVerified_EndgameMatrix(t *testing.T) {
 func TestScheduler_WorkerEndgameSuccessClearsPause(t *testing.T) {
 	ch := make(chan types.DownloadEvent, 16)
 	pool := New(ch, 1)
-	t.Cleanup(func() { pool.GracefulShutdown() })
+	t.Cleanup(pool.GracefulShutdown)
 
 	body := []byte("worker endgame success")
 	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1383,7 +1395,7 @@ func TestScheduler_WorkerEndgameSuccessClearsPause(t *testing.T) {
 func TestScheduler_WorkerRealErrorWithPauseFlagDoesNotSwallowError(t *testing.T) {
 	ch := make(chan types.DownloadEvent, 16)
 	pool := New(ch, 1)
-	t.Cleanup(func() { pool.GracefulShutdown() })
+	t.Cleanup(pool.GracefulShutdown)
 
 	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -1435,5 +1447,139 @@ func TestScheduler_WorkerRealErrorWithPauseFlagDoesNotSwallowError(t *testing.T)
 	pool.mu.RUnlock()
 	if inDownloads {
 		t.Error("failed download must not be retained in pool.downloads")
+	}
+}
+
+func TestScheduler_WorkerRetryableErrorWhilePausedDoesNotRetry(t *testing.T) {
+	ch := make(chan types.DownloadEvent, 16)
+	pool := New(ch, 1)
+	t.Cleanup(func() { pool.GracefulShutdown() })
+
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
+
+	id := "test-error-not-swallowed"
+	state := progress.New(id, 0)
+	// Simulate isPaused == true when worker finishes with a real error
+	state.Paused.Store(true)
+
+	pool.Add(types.DownloadRecord{
+		ID:            id,
+		URL:           server.URL,
+		ProgressState: state,
+		ProgressCh:    ch,
+		Runtime:       types.DefaultRuntimeConfig(),
+	})
+
+	// Deterministic wait for worker to complete via WaitGroup
+	done := make(chan struct{})
+	go func() {
+		pool.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for worker completion")
+	}
+
+	// A retryable error should end the paused attempt and still reach the user.
+	var errorReceived bool
+	for len(ch) > 0 {
+		msg := <-ch
+		switch msg.Type {
+		case types.EventPaused, types.EventQueued:
+			t.Fatalf("unexpected event after paused worker failed: %+v", msg)
+		case types.EventError:
+			errorReceived = true
+		}
+	}
+	if !errorReceived {
+		t.Error("expected EventError to be emitted for real error despite isPaused=true")
+	}
+
+	pool.mu.RLock()
+	_, inDownloads := pool.downloads[id]
+	_, inQueue := pool.queued[id]
+	pool.mu.RUnlock()
+	if inDownloads || inQueue {
+		t.Error("failed paused download was still active or queued")
+	}
+}
+
+func BenchmarkProgressSourcesWithLargeQueue(b *testing.B) {
+	const queued = 2000
+	pool := &Scheduler{
+		maxDownloads: 1,
+		downloads:    make(map[string]*activeDownload),
+		queued:       make(map[string]*queuedTask, queued),
+		queueOrder:   make([]string, 0, queued),
+	}
+	active := &activeDownload{config: types.DownloadRecord{
+		ID: "running", ProgressState: progress.New("running", 1024),
+	}}
+	active.running.Store(true)
+	pool.downloads["running"] = active
+	for i := range queued {
+		id := strconv.Itoa(i)
+		pool.queued[id] = &queuedTask{cfg: types.DownloadRecord{ID: id}}
+		pool.queueOrder = append(pool.queueOrder, id)
+	}
+	b.Run("full listing", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			pool.GetAll()
+		}
+	})
+	b.Run("running transfers", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			pool.RunningTransfers()
+		}
+	})
+}
+
+type deadlineLimiter struct{}
+
+func (deadlineLimiter) WaitN(context.Context, int64) error {
+	return fmt.Errorf("transfer timed out: %w", context.DeadlineExceeded)
+}
+
+func TestWorkerReportsDeadlineWithLiveContext(t *testing.T) {
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("body"))
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file")+types.IncompleteSuffix, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan types.DownloadEvent, 8)
+	pool := New(ch, 1)
+	defer pool.GracefulShutdown()
+	if !pool.Add(types.DownloadRecord{
+		ID: "timeout", URL: server.URL, OutputPath: dir, Filename: "file",
+		ProgressState: progress.New("timeout", 0), Limiter: deadlineLimiter{},
+	}) {
+		t.Fatal("admission refused")
+	}
+	pool.wg.Wait()
+	close(ch)
+	var failures int
+	for event := range ch {
+		switch event.Type {
+		case types.EventQueued:
+			t.Fatal("unexpected retry after deadline")
+		case types.EventError:
+			failures++
+			if !errors.Is(event.Err, context.DeadlineExceeded) {
+				t.Fatalf("unexpected failure: %v", event.Err)
+			}
+		}
+	}
+	if failures != 1 {
+		t.Fatalf("got %d terminal errors, want one", failures)
 	}
 }

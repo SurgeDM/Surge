@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/SurgeDM/Surge/internal/utils"
 )
 
 type HTTPClientOptions struct {
@@ -26,30 +27,10 @@ func SameOriginRedirectPolicy(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
-	if len(via) == 0 || sameOrigin(via[0].URL, req.URL) {
+	if len(via) == 0 || utils.SameOrigin(via[0].URL, req.URL) {
 		return nil
 	}
 	return errors.New("refusing redirect to a different origin")
-}
-
-func sameOrigin(first, next *url.URL) bool {
-	return strings.EqualFold(first.Scheme, next.Scheme) &&
-		strings.EqualFold(first.Hostname(), next.Hostname()) &&
-		effectivePort(first) == effectivePort(next)
-}
-
-func effectivePort(target *url.URL) string {
-	if port := target.Port(); port != "" {
-		return port
-	}
-	switch strings.ToLower(target.Scheme) {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	default:
-		return ""
-	}
 }
 
 func NewHTTPClient(opts HTTPClientOptions) (*http.Client, error) {
