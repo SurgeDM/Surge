@@ -1349,16 +1349,21 @@ func TestAvgSpeedPersistence(t *testing.T) {
 }
 
 func TestNormalizeStaleDownloads(t *testing.T) {
-	setupTestDB(t)
+	dir := setupTestDB(t)
 
 	entries := []types.DownloadRecord{
-		{ID: "stale-1", URL: "https://a.com/1", DestPath: "/tmp/1", Status: "downloading"},
-		{ID: "stale-2", URL: "https://a.com/2", DestPath: "/tmp/2", Status: "downloading"},
+		{ID: "stale-1", URL: "https://a.com/1", DestPath: filepath.Join(dir, "1"), Status: "downloading"},
+		{ID: "stale-2", URL: "https://a.com/2", DestPath: filepath.Join(dir, "2"), Status: "downloading"},
 		{ID: "ok-3", URL: "https://a.com/3", DestPath: "/tmp/3", Status: "paused"},
 		{ID: "ok-4", URL: "https://a.com/4", DestPath: "/tmp/4", Status: "completed"},
 		{ID: "ok-5", URL: "https://a.com/5", DestPath: "/tmp/5", Status: "queued"},
 	}
 	for _, e := range entries {
+		if e.Status == "downloading" {
+			if err := os.WriteFile(e.DestPath+types.IncompleteSuffix, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := AddToMasterList(e); err != nil {
 			t.Fatalf("AddToMasterList failed: %v", err)
 		}

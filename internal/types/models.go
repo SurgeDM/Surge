@@ -31,6 +31,10 @@ func (t *Task) GobDecode(data []byte) error {
 	return nil
 }
 
+// Interrupted distinguishes crash recovery from a deliberate pause. Reusing
+// partial bytes after a crash requires an explicit resume.
+const Interrupted = "interrupted"
+
 // DownloadRecord is the canonical representation of a download's static configuration,
 // persistent state, and runtime options. It replaces DownloadState, DownloadEntry, and DownloadConfig.
 type DownloadRecord struct {

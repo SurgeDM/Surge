@@ -83,30 +83,45 @@ func atomicWriteContext(ctx context.Context, targetPath string, data interface{}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	dir := filepath.Dir(targetPath)
-	f, err := os.CreateTemp(dir, ".tmp-*.gob")
+	tmpName, err := prepareWrite(targetPath, data)
 	if err != nil {
 		return err
 	}
-	tmpName := f.Name()
-	defer func() { _ = os.Remove(tmpName) }() // cleans up if we fail before rename
-
-	if err := gob.NewEncoder(f).Encode(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
+	defer func() { _ = os.Remove(tmpName) }()
 	// Honor cancellation up to the rename. Once it succeeds, the write is committed.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return os.Rename(tmpName, targetPath)
+}
+
+// prepareWrite stages and syncs a replacement in the target directory.
+// The caller owns the temporary file on success.
+func prepareWrite(targetPath string, data any) (name string, err error) {
+	dir := filepath.Dir(targetPath)
+	f, err := os.CreateTemp(dir, ".tmp-*.gob")
+	if err != nil {
+		return "", err
+	}
+	tmpName := f.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := gob.NewEncoder(f).Encode(data); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return tmpName, nil
 }
 
 func loadGob(path string, v interface{}) error {

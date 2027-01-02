@@ -144,8 +144,9 @@ func fromPersistedDetail(state *persistedDetailRecord) *types.DownloadRecord {
 }
 
 type DetailState struct {
-	Version int
-	State   *persistedDetailRecord
+	Checksum [sha256.Size]byte
+	Version  int
+	State    *persistedDetailRecord
 }
 
 func URLHash(url string) string {
@@ -384,6 +385,14 @@ func loadStateByID(dir, id string) (*types.DownloadRecord, error) {
 	if err := loadGob(path, &detail); err != nil {
 		return nil, fmt.Errorf("failed to load detail state: %w", err)
 	}
+	if detail.Version > checkpointVersion || (detail.Version != checkpointVersion && detail.Checksum != [sha256.Size]byte{}) {
+		return nil, fmt.Errorf("unsupported download detail version %d", detail.Version)
+	}
+	if detail.Version == checkpointVersion {
+		if err := detail.validateCheckpoint(id); err != nil {
+			return nil, err
+		}
+	}
 	state := fromPersistedDetail(detail.State)
 	if state != nil && state.ChunkBitmap == nil {
 		state.ChunkBitmap = []byte{}
@@ -532,7 +541,11 @@ func DeleteTasks(id string) error {
 	if ds.State == nil {
 		return nil
 	}
-	ds.State.Tasks = []types.Task{}
+	// Completion retires the active, checksummed range record.
+	ds.Version = 2
+	ds.Checksum = [sha256.Size]byte{}
+	ds.State.Status = "completed"
+	ds.State.Tasks = nil
 	if err := atomicWrite(detailPath, ds); err != nil {
 		return fmt.Errorf("failed to clear tasks: %w", err)
 	}
@@ -1013,11 +1026,44 @@ func NormalizeStaleDownloads() (int, error) {
 		return 0, err
 	}
 	count := 0
-	for i, e := range list.Downloads {
-		if e.Status == "downloading" {
-			list.Downloads[i].Status = "paused"
-			count++
+	for i := range list.Downloads {
+		entry := &list.Downloads[i]
+		if entry.Status != "downloading" && entry.Status != "queued" {
+			continue
 		}
+		saved, err := loadStateByID(baseDir, entry.ID)
+		// The start event may still be in flight when a helper commits.
+		started := saved != nil && (saved.Status == "downloading" || saved.Status == "verifying")
+		if entry.Status == "queued" && !started && (err == nil || errors.Is(err, os.ErrNotExist)) {
+			continue
+		}
+		entry.Status = "paused"
+		entry.ErrorCode = types.Interrupted
+		entry.Error = "Download interrupted. Resume manually."
+		count++
+
+		// A preallocated file can be full-sized before the first write.
+		// Only the per-download detail identifies recoverable bytes.
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			entry.Status = "error"
+			entry.Error = "Cannot read recovery data. Restart the download."
+			continue
+		}
+		if recoverPublished(entry, saved) {
+			continue
+		}
+		if err := ValidateRecovery(entry, saved); err != nil {
+			entry.Status = "error"
+			entry.Error = err.Error()
+			continue
+		}
+		if saved == nil || (len(saved.Tasks) == 0 && saved.Status != "verifying") {
+			entry.Downloaded = 0
+			continue
+		}
+		entry.Downloaded = saved.Downloaded
+		entry.TotalSize = saved.TotalSize
+		entry.TimeTaken = saved.Elapsed / int64(time.Millisecond)
 	}
 	if count > 0 {
 		err = saveMasterListLocked(list)
@@ -1059,7 +1105,11 @@ func ValidateIntegrity() (int, error) {
 
 		surgePath := e.DestPath + types.IncompleteSuffix
 
-		// Check if .surge file exists
+		// Preserve an interrupted entry so the user can see why recovery failed.
+		if e.ErrorCode == types.Interrupted {
+			out = append(out, e)
+			continue
+		}
 		_, statErr := os.Stat(surgePath)
 		if os.IsNotExist(statErr) {
 			// File missing - remove orphaned DB entry

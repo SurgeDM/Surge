@@ -1,0 +1,110 @@
+package store
+
+import (
+	"encoding/gob"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/SurgeDM/Surge/internal/types"
+)
+
+func TestRecoverInterruptedDownload(t *testing.T) {
+	for _, scenario := range []string{"partial", "before first checkpoint", "corrupt", "short file", "missing file", "verifying", "published", "unrelated destination"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := setupTestDB(t)
+			dest := filepath.Join(dir, "job")
+			working := dest + types.IncompleteSuffix
+			record := types.DownloadRecord{
+				ID: "recovery", URL: "https://example.org/file", DestPath: dest, Filename: "job", TotalSize: 3, Status: "downloading",
+			}
+			if scenario == "published" || scenario == "unrelated destination" {
+				record.Artifact.ExpectedSHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+			}
+			if err := AddToMasterList(record); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(working, []byte("abc"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			record.Tasks = []types.Task{{Offset: 1, Length: 1}}
+			record.Downloaded = 2
+			record.Elapsed = int64(7 * time.Second)
+			record.Mirrors = []string{}
+			if scenario == "verifying" || scenario == "published" || scenario == "unrelated destination" {
+				record.Status = "verifying"
+				record.Tasks = nil
+				record.Downloaded = 3
+			}
+			if scenario != "before first checkpoint" {
+				if err := SaveCheckpoint(&record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantStatus, wantBytes := "paused", record.Downloaded
+			switch scenario {
+			case "before first checkpoint":
+				wantBytes = 0
+			case "corrupt":
+				path, err := getDetailPath(dir, record.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f, err := os.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var detail DetailState
+				err = gob.NewDecoder(f).Decode(&detail)
+				_ = f.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				// A plausible but different range must fail checksum verification.
+				detail.State.Tasks[0].Offset = 2
+				if err := atomicWrite(path, detail); err != nil {
+					t.Fatal(err)
+				}
+				wantStatus, wantBytes = "error", 0
+			case "short file":
+				if err := os.Truncate(working, 1); err != nil {
+					t.Fatal(err)
+				}
+				wantStatus, wantBytes = "error", 0
+			case "missing file":
+				if err := os.Remove(working); err != nil {
+					t.Fatal(err)
+				}
+				wantStatus, wantBytes = "error", 0
+			case "published", "unrelated destination":
+				if err := os.Rename(working, dest); err != nil {
+					t.Fatal(err)
+				}
+				wantStatus = "completed"
+				if scenario == "unrelated destination" {
+					if err := os.WriteFile(dest, []byte("xyz"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					wantStatus, wantBytes = "error", 0
+				}
+			}
+			if n, err := NormalizeStaleDownloads(); n != 1 || err != nil {
+				t.Fatalf("normalize: %d, %v", n, err)
+			}
+			if n, err := ValidateIntegrity(); n != 0 || err != nil {
+				t.Fatalf("unexpected startup cleanup: %d, %v", n, err)
+			}
+			got, err := GetDownload(record.ID)
+			if err != nil || got == nil || got.Status != wantStatus || got.Downloaded != wantBytes {
+				t.Fatalf("recovery = %+v, %v, want %s at %d", got, err, wantStatus, wantBytes)
+			}
+			if wantStatus == "paused" && got.ErrorCode != types.Interrupted {
+				t.Fatal("interruption lost")
+			}
+			if n, err := NormalizeStaleDownloads(); n != 0 || err != nil {
+				t.Fatalf("second startup: %d, %v", n, err)
+			}
+		})
+	}
+}
