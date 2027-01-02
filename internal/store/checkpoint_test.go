@@ -140,7 +140,34 @@ func TestUpdateURLPreservesInterruptedCheckpoint(t *testing.T) {
 	if _, err := NormalizeStaleDownloads(); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a process exit after the detail rename, before history commits.
+	path, err := getDetailPath(dir, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail, err := readDetail(path, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := detail.withURL(replacement, URLHash(job.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(path, staged); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NormalizeStaleDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	original, err := LoadStateByID(job.ID)
+	if err != nil || original == nil || original.URL != job.URL || original.URLHash != URLHash(job.URL) || original.Downloaded != 4 {
+		t.Fatalf("uncommitted replacement survived startup: %v", err)
+	}
+
 	if err := UpdateURL(job.ID, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NormalizeStaleDownloads(); err != nil {
 		t.Fatal(err)
 	}
 	entry, err := GetDownload(job.ID)

@@ -111,6 +111,48 @@ func (detail DetailState) validateCheckpoint(id string) error {
 	return nil
 }
 
+// URL changes write the detail first. History is the commit point, so
+// remember which previous URL may be restored without retaining its token.
+func (detail DetailState) withURL(url, previousHash string) (DetailState, error) {
+	next := *detail.State
+	next.URL, next.URLHash = url, URLHash(url)
+	next.PreviousURLHash = previousHash
+	detail.State = &next
+	if detail.Version == checkpointVersion {
+		sum, err := detail.checksum()
+		if err != nil {
+			return DetailState{}, err
+		}
+		detail.Checksum = sum
+	}
+	return detail, nil
+}
+
+// The caller owns masterMu. Only roll back a validated replacement for the
+// same job and destination when history still names its previous source.
+func loadRecoveryDetail(entry *types.DownloadRecord) (*types.DownloadRecord, error) {
+	path, err := getDetailPath(baseDir, entry.ID)
+	if err != nil {
+		return nil, err
+	}
+	detail, err := readDetail(path, entry.ID)
+	if err != nil || detail.State == nil {
+		return nil, err
+	}
+	s := detail.State
+	if s.URL != entry.URL && s.ID == entry.ID && s.DestPath == entry.DestPath && s.PreviousURLHash == URLHash(entry.URL) {
+		rolledBack, err := detail.withURL(entry.URL, "")
+		if err != nil {
+			return nil, err
+		}
+		if err := atomicWrite(path, rolledBack); err != nil {
+			return nil, err
+		}
+		detail = &rolledBack
+	}
+	return fromPersistedDetail(detail.State), nil
+}
+
 // ValidateRecovery checks an interrupted transfer both at startup and again
 // at manual resume, since the working file can change while paused.
 func ValidateRecovery(entry, saved *types.DownloadRecord) error {

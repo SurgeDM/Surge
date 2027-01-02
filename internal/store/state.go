@@ -42,9 +42,11 @@ type MasterState struct {
 // resume state. It retains only fields needed to reconstruct a paused download,
 // including request headers, while excluding runtime handles and output paths.
 type persistedDetailRecord struct {
-	Artifact        types.ArtifactPolicy
-	ErrorCode       string
-	ID              string
+	Artifact  types.ArtifactPolicy
+	ErrorCode string
+	ID        string
+	// Omit this optional intent from legacy v3 checksums.
+	PreviousURLHash string `json:",omitempty"`
 	URLHash         string
 	URL             string
 	Filename        string
@@ -876,21 +878,15 @@ func UpdateURL(id string, newURL string) error {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		previousHash := URLHash(entry.URL)
 		entry.URL, entry.URLHash = newURL, URLHash(newURL)
 		if detail == nil || detail.State == nil {
 			return saveMasterListLocked(list)
 		}
 
-		// Keep the original detail for rollback if the history write fails.
-		updated := *detail
-		next := *detail.State
-		next.URL, next.URLHash = entry.URL, entry.URLHash
-		updated.State = &next
-		if updated.Version == checkpointVersion {
-			updated.Checksum, err = updated.checksum()
-			if err != nil {
-				return err
-			}
+		updated, err := detail.withURL(newURL, previousHash)
+		if err != nil {
+			return err
 		}
 		if err := atomicWrite(path, updated); err != nil {
 			return err
@@ -1061,10 +1057,18 @@ func NormalizeStaleDownloads() (int, error) {
 	count := 0
 	for i := range list.Downloads {
 		entry := &list.Downloads[i]
-		if entry.Status != "downloading" && entry.Status != "queued" {
+		active := entry.Status == "downloading" || entry.Status == "queued"
+		if !active && (entry.Status != "paused" || entry.ErrorCode != types.Interrupted) {
 			continue
 		}
-		saved, err := loadStateByID(baseDir, entry.ID)
+		saved, err := loadRecoveryDetail(entry)
+		if !active {
+			// A bad paused record must not prevent other jobs from recovering.
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				utils.Debug("Recovery: cannot reconcile source for %s: %v", entry.ID, err)
+			}
+			continue
+		}
 		// The start event may still be in flight when a helper commits.
 		if entry.Status == "queued" && !saved.IsRecoveryCheckpoint() && (err == nil || errors.Is(err, os.ErrNotExist)) {
 			continue
