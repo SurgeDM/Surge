@@ -690,30 +690,43 @@ func TestCleanMasterReadsAndUnchangedSummaryDoNotRewriteHistory(t *testing.T) {
 	}
 }
 
-func TestHistoryLookupsPreserveUnsupportedMasterVersion(t *testing.T) {
-	setupTestDB(t)
-
-	if err := atomicWrite(getMasterPath(), MasterState{Version: 1}); err != nil {
-		t.Fatalf("writing unsupported master state failed: %v", err)
-	}
-
-	if record, err := GetDownload("missing"); err != nil || record != nil {
-		t.Fatalf("GetDownload on unsupported history = %+v, %v", record, err)
-	}
-	downloads, err := ListAllDownloads()
-	if err != nil {
-		t.Fatalf("ListAllDownloads failed: %v", err)
-	}
-	if len(downloads) != 0 {
-		t.Fatalf("ListAllDownloads returned %d items, want 0", len(downloads))
-	}
-
-	var persisted MasterState
-	if err := loadGob(getMasterPath(), &persisted); err != nil {
-		t.Fatalf("listing removed or changed unsupported master state: %v", err)
-	}
-	if persisted.Version != 1 {
-		t.Errorf("persisted master version = %d, want 1", persisted.Version)
+func TestUnsupportedMasterVersionPreservesHistory(t *testing.T) {
+	for _, version := range []int{1, 3} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			dir := setupTestDB(t)
+			entry := types.DownloadRecord{ID: uuid.NewString(), Status: "downloading"}
+			if err := atomicWrite(getMasterPath(), MasterState{Version: version, Downloads: []types.DownloadRecord{entry}}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(getMasterPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(err error) {
+				t.Helper()
+				var unsupported *UnsupportedMasterVersionError
+				if !errors.As(err, &unsupported) || unsupported.Version != version {
+					t.Errorf("expected unsupported version %d, got %v", version, err)
+				}
+				after, err := os.ReadFile(getMasterPath())
+				if err != nil || !bytes.Equal(before, after) {
+					t.Fatalf("master.gob removed or changed: %v", err)
+				}
+			}
+			_, err = NormalizeStaleDownloads()
+			check(err)
+			_, err = LoadMasterList()
+			check(err)
+			_, err = GetDownload(entry.ID)
+			check(err)
+			_, err = ListAllDownloads()
+			check(err)
+			check(AddToMasterList(entry))
+			check(SaveStateWithOptions("", "", &entry, SaveStateOptions{SkipFileHash: true}))
+			if _, err := os.Stat(mustDetailPath(t, dir, entry.ID)); !os.IsNotExist(err) {
+				t.Fatalf("unexpected detail write: %v", err)
+			}
+		})
 	}
 }
 
@@ -1475,56 +1488,6 @@ func TestAddGetDownload_PreservesOverrideFields(t *testing.T) {
 // =============================================================================
 // Versioning Tests
 // =============================================================================
-
-func TestLoadMasterList_UnsupportedVersion_StartsFresh(t *testing.T) {
-	setupTestDB(t)
-
-	// Write a v1 master state
-	ms := MasterState{
-		Version:   1,
-		Downloads: []types.DownloadRecord{},
-	}
-	if err := atomicWrite(getMasterPath(), ms); err != nil {
-		t.Fatalf("failed to write v1 state: %v", err)
-	}
-
-	// Verify LoadMasterList starts fresh
-	list, err := LoadMasterList()
-	if err != nil {
-		t.Fatalf("expected no error for unsupported version, got %v", err)
-	}
-	if list == nil {
-		t.Fatal("expected non-nil list for unsupported version")
-	}
-	if len(list.Downloads) != 0 {
-		t.Fatalf("expected empty list, got %d items", len(list.Downloads))
-	}
-}
-
-func TestLoadMasterListUnlocked_UnsupportedVersion_StartsFresh(t *testing.T) {
-	setupTestDB(t)
-
-	// Write a v3 master state
-	ms := MasterState{
-		Version:   3,
-		Downloads: []types.DownloadRecord{},
-	}
-	if err := atomicWrite(getMasterPath(), ms); err != nil {
-		t.Fatalf("failed to write v3 state: %v", err)
-	}
-
-	// Verify loadMasterListUnlocked starts fresh
-	list, err := loadMasterListUnlocked()
-	if err != nil {
-		t.Fatalf("expected no error for unsupported version, got %v", err)
-	}
-	if list == nil {
-		t.Fatal("expected non-nil list for unsupported version")
-	}
-	if len(list.Downloads) != 0 {
-		t.Fatalf("expected empty list, got %d items", len(list.Downloads))
-	}
-}
 
 func mustDetailPath(t *testing.T, dir, id string) string {
 	t.Helper()

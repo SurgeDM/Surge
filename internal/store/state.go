@@ -33,6 +33,17 @@ type SaveStateOptions struct {
 	InlineHashTimeout time.Duration
 }
 
+const masterVersion = 2
+
+// UnsupportedMasterVersionError indicates that this build cannot safely read or update history.
+type UnsupportedMasterVersionError struct {
+	Version int
+}
+
+func (e *UnsupportedMasterVersionError) Error() string {
+	return fmt.Sprintf("unsupported master.gob version %d (expected %d), use a compatible version of Surge", e.Version, masterVersion)
+}
+
 type MasterState struct {
 	Version   int
 	Downloads []types.DownloadRecord
@@ -233,15 +244,14 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 		return types.ErrMoving
 	}
 
+	list, needsScrub, err := readMasterListLocked()
+	if err != nil {
+		return fmt.Errorf("failed to load master list: %w", err)
+	}
 	if err := writeDetailLocked(detail); err != nil {
 		return err
 	}
 
-	// Update the lightweight index (MasterList)
-	list, needsScrub, err := readMasterListLocked(true)
-	if err != nil {
-		return fmt.Errorf("failed to load master list: %w", err)
-	}
 	found := false
 	for i, e := range list.Downloads {
 		if e.ID == state.ID {
@@ -496,7 +506,7 @@ func (e *RemovalCleanupError) Unwrap() error { return e.err }
 func RetryDetailCleanup(id string) error {
 	masterMu.Lock()
 	defer masterMu.Unlock()
-	list, err := loadMasterListReadOnlyUnlocked()
+	list, err := loadMasterListUnlocked()
 	if err != nil {
 		return err
 	}
@@ -576,7 +586,7 @@ func LoadMasterList() (*types.MasterList, error) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
 
-	list, needsScrub, err := readMasterListLocked(true)
+	list, needsScrub, err := readMasterListLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -617,7 +627,7 @@ func saveMasterListContextLocked(ctx context.Context, list *types.MasterList) er
 		downloads[index] = download
 	}
 	ms := MasterState{
-		Version:   2,
+		Version:   masterVersion,
 		Downloads: downloads,
 	}
 	return atomicWriteContext(ctx, getMasterPath(), ms)
@@ -766,16 +776,11 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 }
 
 func loadMasterListUnlocked() (*types.MasterList, error) {
-	list, _, err := readMasterListLocked(true)
+	list, _, err := readMasterListLocked()
 	return list, err
 }
 
-func loadMasterListReadOnlyUnlocked() (*types.MasterList, error) {
-	list, _, err := readMasterListLocked(false)
-	return list, err
-}
-
-func readMasterListLocked(cleanupUnsupported bool) (*types.MasterList, bool, error) {
+func readMasterListLocked() (*types.MasterList, bool, error) {
 	if baseDir == "" {
 		return &types.MasterList{Downloads: []types.DownloadRecord{}}, false, nil
 	}
@@ -786,16 +791,8 @@ func readMasterListLocked(cleanupUnsupported bool) (*types.MasterList, bool, err
 		}
 		return nil, false, err
 	}
-	if ms.Version != 2 {
-		list := &types.MasterList{Downloads: []types.DownloadRecord{}}
-		if cleanupUnsupported {
-			utils.Debug("Master list has unsupported version %d (expected 2), deleting to start fresh", ms.Version)
-			err := os.Remove(getMasterPath())
-			// A migrating load falls back to replacing a file it could not remove.
-			return list, err != nil && !os.IsNotExist(err), nil
-		}
-		utils.Debug("Master list has unsupported version %d (expected 2), leaving it untouched during read-only access", ms.Version)
-		return list, false, nil
+	if ms.Version != masterVersion {
+		return nil, false, &UnsupportedMasterVersionError{Version: ms.Version}
 	}
 	needsScrub := false
 	for index := range ms.Downloads {
@@ -812,7 +809,7 @@ func GetDownload(id string) (*types.DownloadRecord, error) {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
 
-	list, err := loadMasterListReadOnlyUnlocked()
+	list, err := loadMasterListUnlocked()
 	if err != nil {
 		return nil, err
 	}
@@ -914,7 +911,7 @@ func ListAllDownloads() ([]types.DownloadRecord, error) {
 	masterMu.RLock()
 	defer masterMu.RUnlock()
 
-	list, err := loadMasterListReadOnlyUnlocked()
+	list, err := loadMasterListUnlocked()
 	if err != nil {
 		return nil, err
 	}
@@ -1227,7 +1224,7 @@ var (
 func BeginHook(id, path string) (func(string) bool, error) {
 	masterMu.Lock()
 	defer masterMu.Unlock()
-	list, err := loadMasterListReadOnlyUnlocked()
+	list, err := loadMasterListUnlocked()
 	if err != nil {
 		return nil, err
 	}
