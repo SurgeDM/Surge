@@ -107,6 +107,38 @@ func TestRenderHeaderBox_CompactLocalModeStaysEmptyWhenServerDisabled(t *testing
 	}
 }
 
+func TestStatusSnapshotDistinguishesConnectingFromTransferHistory(t *testing.T) {
+	InitializeTUI()
+	for _, tc := range []struct {
+		status types.DownloadStatus
+		want   string
+	}{
+		{types.DownloadStatus{Status: "downloading", Downloaded: 40}, "Connecting"},
+		{types.DownloadStatus{Status: "downloading", Downloaded: 40, ReceivedBytes: true}, "Downloading"},
+		{types.DownloadStatus{Status: "verifying"}, "Downloading"},
+		{types.DownloadStatus{Status: "downloading", Phase: "finalizing"}, "Downloading"},
+	} {
+		d := downloadModelFromStatus(tc.status, false)
+		if got := getDownloadStatus(d, "⠋"); !strings.Contains(got, tc.want) {
+			t.Errorf("snapshot %+v rendered %q, want %s", tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestVerifyingWithoutTransferIsNotConnecting(t *testing.T) {
+	m := InitialRootModel(0, "test", nil, nil, config.DefaultSettings(), false)
+	for _, event := range []types.DownloadEvent{
+		{Type: types.EventStarted, DownloadID: "job", Filename: "file.bin", Total: 100},
+		{Type: types.EventSystem, DownloadID: "job", Artifact: types.ArtifactPolicy{Verification: "verifying"}},
+	} {
+		updated, _ := m.Update(event)
+		m = updated.(RootModel)
+	}
+	if got := getDownloadStatus(m.FindDownloadByID("job"), ""); strings.Contains(got, "Connecting") {
+		t.Fatalf("status = %q", got)
+	}
+}
+
 func TestGetDownloadStatus(t *testing.T) {
 	spinnerView := "⠋"
 

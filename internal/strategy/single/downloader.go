@@ -20,6 +20,7 @@ import (
 // NOTE: Pause/resume is NOT supported because this downloader is only used when
 // the server doesn't support Range headers. If interrupted, the download must restart.
 type SingleDownloader struct {
+	SingleAttempt        bool                       // A last-chance ordinary GET must not start another retry loop.
 	ProgressChan         chan<- types.DownloadEvent // Channel for events (start/complete/error)
 	ID                   string                     // Download ID
 	State                *progress.DownloadProgress // Shared state for TUI polling
@@ -177,6 +178,9 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 			now := time.Now()
 			ra, explicit := transport.ParseRetryAfter(resp.Header.Get("Retry-After"), now)
 			until := transport.DefaultHostRateLimiter.Penalize(host, ra, explicit, now)
+			if d.SingleAttempt {
+				return fmt.Errorf("server returned %s", resp.Status)
+			}
 			ra = time.Until(until)
 			if err := d.checkThrottleBudget(now, ra); err != nil {
 				return err
@@ -268,6 +272,7 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		// A retry overwrites the file from byte zero, including after range fallback.
 		if d.State.Bytes.VerifiedProgress.Load() > 0 {
 			d.State.ResetCoverage()
+			d.State.SyncSessionStart()
 		}
 		progressReader := newProgressReader(reader, d.State, types.WorkerBatchSize, types.WorkerBatchInterval)
 		written, err = io.CopyBuffer(outFile, progressReader, buf)

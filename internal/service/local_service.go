@@ -470,6 +470,7 @@ func liveDownloadStatus(cfg types.DownloadRecord, current *types.DownloadStatus)
 		status.Status, status.Error = current.Status, current.Error
 		status.Phase = current.Phase
 		status.MaxConnections = current.MaxConnections
+		status.ReceivedBytes = current.ReceivedBytes
 	}
 	if cfg.ProgressState == nil {
 		return status
@@ -481,6 +482,9 @@ func liveDownloadStatus(cfg types.DownloadRecord, current *types.DownloadStatus)
 	downloaded, totalSize, _, sessionElapsed, connections, sessionStart := cp.GetProgress()
 	status.TotalSize = totalSize
 	status.Downloaded = downloaded
+	// Bytes may have arrived since current was read, or finalization may have
+	// reset the session since.
+	status.ReceivedBytes = status.ReceivedBytes || downloaded > sessionStart
 	if dp := cp.GetDestPath(); dp != "" {
 		status.DestPath = dp
 	}

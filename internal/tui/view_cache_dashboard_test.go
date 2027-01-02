@@ -24,6 +24,7 @@ func cacheTestModel(t *testing.T) *RootModel {
 	for _, d := range m.downloads {
 		d.StartTime = time.Time{}
 		d.Elapsed = 10 * time.Second
+		d.receivedBytes = true
 	}
 	const chunk = 1 << 20
 	d := m.downloads[0]
@@ -83,6 +84,7 @@ func TestDashboardCachesNeverShowStalePanes(t *testing.T) {
 		{"pausing", func(_ *RootModel, d *DownloadModel) { d.pausing = true }},
 		{"resuming", func(_ *RootModel, d *DownloadModel) { d.resuming = true }},
 		{"rate limited", func(_ *RootModel, d *DownloadModel) { d.rateLimited = true }},
+		{"connecting", func(_ *RootModel, d *DownloadModel) { d.receivedBytes = false }},
 		{"phase", func(_ *RootModel, d *DownloadModel) { d.phase = "verifying" }},
 		{"moving", func(_ *RootModel, d *DownloadModel) { d.moving = true }},
 		{"processing", func(_ *RootModel, d *DownloadModel) { d.processing = true }},

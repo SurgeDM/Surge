@@ -905,6 +905,12 @@ func renderFocusedDetails(d *DownloadModel, w int, spinnerView string) string {
 		Render(content)
 }
 
+// transferStarted reports whether the current attempt has got past connecting.
+// Verifying and finalizing follow a transfer, even one from an earlier session.
+func (d *DownloadModel) transferStarted() bool {
+	return d.receivedBytes || d.phase == "verifying" || d.phase == "finalizing"
+}
+
 func getDownloadStatus(d *DownloadModel, spinnerView string) string {
 	// The spinner's own ANSI reset must not terminate the surrounding status
 	// color before the label is rendered.
@@ -924,7 +930,7 @@ func getDownloadStatus(d *DownloadModel, spinnerView string) string {
 	if d.done && d.err == nil && d.fileMissing {
 		return components.StatusMissing.Render()
 	}
-	status := components.DetermineStatus(d.done, d.paused, d.err != nil, d.started, d.resuming)
+	status := components.DetermineStatus(d.done, d.paused, d.err != nil, d.started, d.resuming, d.transferStarted())
 	return status.RenderWithSpinner(spinnerView)
 }
 

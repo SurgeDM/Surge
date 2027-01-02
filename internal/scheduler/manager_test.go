@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -88,6 +89,96 @@ func TestRunDownload_StartedEventUsesFullDestPath(t *testing.T) {
 		case <-deadline:
 			t.Fatal("timed out waiting for started event")
 		}
+	}
+}
+
+func TestPlainGETAfterRepeatedSizeProbeEOF(t *testing.T) {
+	for _, status := range []int{200, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var ordinary atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != "" {
+					panic(http.ErrAbortHandler)
+				}
+				ordinary.Add(1)
+				w.WriteHeader(status)
+				if _, err := fmt.Fprint(w, "payload"); err != nil {
+					t.Errorf("write response: %v", err)
+				}
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "file.bin")
+			if err := os.WriteFile(path+types.IncompleteSuffix, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := types.DownloadRecord{ID: "probe", URL: server.URL, OutputPath: dir, Filename: "file.bin", SupportsRange: true}
+			if err := RunDownload(t.Context(), &cfg); !errors.Is(err, types.ErrSizeProbeClosed) || ordinary.Load() != 0 {
+				t.Fatalf("first probe: %v, ordinary requests: %d", err, ordinary.Load())
+			}
+			resume := cfg
+			resume.IsResume = true
+			resume.DestPath = path
+			if err := runDownload(t.Context(), &resume, true, nil); !errors.Is(err, types.ErrSizeProbeClosed) || ordinary.Load() != 0 {
+				t.Fatalf("resume: %v, ordinary requests: %d", err, ordinary.Load())
+			}
+			err := runDownload(t.Context(), &cfg, true, nil)
+			if ordinary.Load() != 1 {
+				t.Fatalf("ordinary requests = %d", ordinary.Load())
+			}
+			if status == 200 {
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, readErr := os.ReadFile(path + types.IncompleteSuffix)
+				if readErr != nil || string(data) != "payload" {
+					t.Fatalf("file = %q, error = %v", data, readErr)
+				}
+			} else if !errors.Is(err, errPlainGETFailed) || shouldRetryFailedDownload(false, err, 1) {
+				t.Fatalf("expected final ordinary GET failure, got %v", err)
+			}
+		})
+	}
+}
+
+// A failed ordinary GET must not leave bytes or progress behind, even when a
+// pause arrives as it fails.
+func TestFailedPlainGETLeavesNoProgress(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%t", paused), func(t *testing.T) {
+			testutil.SetupStateDB(t)
+			state := progress.New("plain", 0)
+			server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") == "" {
+					_, _ = fmt.Fprint(w, "partial")
+					w.(http.Flusher).Flush()
+					if paused {
+						state.Paused.Store(true)
+					}
+				}
+				panic(http.ErrAbortHandler)
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			working := filepath.Join(dir, "file.bin"+types.IncompleteSuffix)
+			if err := os.WriteFile(working, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := types.DownloadRecord{ID: "plain", URL: server.URL, OutputPath: dir, Filename: "file.bin", SupportsRange: true, ProgressState: state}
+			if err := runDownload(t.Context(), &cfg, true, nil); !errors.Is(err, errPlainGETFailed) {
+				t.Fatalf("error = %v, want a failed ordinary GET", err)
+			}
+			info, err := os.Stat(working)
+			if err != nil || info.Size() != 0 {
+				t.Fatalf("working file = %v, %v; want it empty", info, err)
+			}
+			if got := state.Bytes.Downloaded.Load() + state.Bytes.VerifiedProgress.Load(); got != 0 {
+				t.Fatalf("progress kept %d bytes", got)
+			}
+			if state.IsPaused() != paused {
+				t.Fatalf("paused = %t, want %t", state.IsPaused(), paused)
+			}
+		})
 	}
 }
 

@@ -209,6 +209,26 @@ func TestSingleDownloader_StreamingServer(t *testing.T) {
 	}
 }
 
+func TestSingleDownloader_DropsLongerTailFromEarlierAttempt(t *testing.T) {
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.(http.Flusher).Flush() // unknown length
+		_, _ = w.Write([]byte("new"))
+	}))
+	defer server.Close()
+
+	destPath := filepath.Join(t.TempDir(), "file.bin")
+	if err := os.WriteFile(destPath+types.IncompleteSuffix, []byte("older bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := NewSingleDownloader("tail", nil, progress.New("tail", 0), &types.RuntimeConfig{})
+	if err := d.Download(t.Context(), server.URL, destPath, 0, "file.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(destPath + types.IncompleteSuffix); err != nil || string(got) != "new" {
+		t.Fatalf("file = %q, %v", got, err)
+	}
+}
+
 // The transport does not decompress responses, so a request without
 // Accept-Encoding: identity could write a server's gzip bytes to disk.
 func TestSingleDownloader_RequestsIdentityEncoding(t *testing.T) {
@@ -307,6 +327,7 @@ func TestSingleDownloader_RetryAfterRangeFallback(t *testing.T) {
 			w.Header().Set("Content-Length", "1024")
 			_, _ = w.Write(make([]byte, prefix))
 		}))
+		state.SyncSessionStart() // Resume starts the session at the saved count.
 		d := NewSingleDownloader(state.ID, nil, state, &types.RuntimeConfig{})
 		err := d.Download(t.Context(), server.URL, dest, size, "retry.bin")
 		server.Close()
@@ -314,7 +335,10 @@ func TestSingleDownloader_RetryAfterRangeFallback(t *testing.T) {
 			t.Fatalf("after %d bytes: got %v, want unexpected EOF", prefix, err)
 		}
 
-		downloaded, _, _, _, _, _ := state.GetProgress()
+		downloaded, _, _, _, _, sessionStart := state.GetProgress()
+		if sessionStart != 0 {
+			t.Fatalf("after %d bytes: session starts at %d, want 0", prefix, sessionStart)
+		}
 		event := types.DownloadEvent{Downloaded: downloaded}
 		state.Bitmap.FillChunkSnapshot(&event)
 		if downloaded != int64(prefix) || event.Downloaded != downloaded {

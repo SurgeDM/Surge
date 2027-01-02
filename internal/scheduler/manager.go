@@ -67,10 +67,12 @@ func sendCompletion(ch chan<- types.DownloadEvent, msg types.DownloadEvent, mana
 
 // RunDownload is the main entry point for downloads executed by the Engine pool
 func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
-	return runDownload(ctx, cfg, nil)
+	return runDownload(ctx, cfg, false, nil)
 }
 
-func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete func(string) (bool, error)) error {
+var errPlainGETFailed = errors.New("connection closed during size checks and the ordinary GET failed")
+
+func runDownload(ctx context.Context, cfg *types.DownloadRecord, previousSizeProbeClosed bool, beforeComplete func(string) (bool, error)) error {
 	start := time.Now()
 	if cfg.Runtime == nil {
 		cfg.Runtime = types.DefaultRuntimeConfig()
@@ -129,12 +131,17 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	// Send download started message
 	if cfg.ProgressCh != nil {
 		rateLimit, rateLimitSet := currentRateLimit()
+		downloaded := cfg.Downloaded
+		if progState != nil {
+			downloaded = max(downloaded, progState.Bytes.VerifiedProgress.Load())
+		}
 		safeSendProgress(cfg.ProgressCh, types.DownloadEvent{
 			Type: types.EventStarted, Artifact: cfg.Artifact,
 			DownloadID:   cfg.ID,
 			URL:          cfg.URL,
 			Filename:     finalFilename,
 			Total:        cfg.TotalSize, // Relies on TotalSize from Config
+			Downloaded:   downloaded,
 			DestPath:     finalDestPath,
 			State:        cfg,
 			RateLimit:    rateLimit,
@@ -161,6 +168,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	// the range pipeline even with one worker so fresh downloads remain resumable.
 	var downloadErr error
 	useConcurrent := cfg.SupportsRange
+	plainGET := false
 
 	if !verifyOnly && useConcurrent {
 		utils.Debug("Using concurrent downloader")
@@ -196,6 +204,15 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 			effectiveTotalSize = d.TotalSize
 		}
 
+		if previousSizeProbeClosed && !recovering && errors.Is(downloadErr, types.ErrSizeProbeClosed) && isUntouched(cfg, finalDestPath) {
+			utils.Debug("Size probe closed twice for %s - trying one ordinary GET", cfg.ID)
+			if err := resetForSingle(cfg, finalDestPath); err != nil {
+				return err
+			}
+			plainGET = true
+			useConcurrent = false
+		}
+
 		var downloaded int64
 		if progState != nil {
 			downloaded = progState.Bytes.Downloaded.Load()
@@ -224,6 +241,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		// Fallback to single-threaded downloader
 		utils.Debug("Using single-threaded downloader")
 		d := single.NewSingleDownloader(cfg.ID, cfg.ProgressCh, progState, cfg.Runtime)
+		d.SingleAttempt = plainGET
 		d.ImportThrottleState(cfg)
 		defer d.ExportThrottleState(cfg)
 		d.Headers = cfg.Headers // Forward custom headers from browser extension
@@ -234,6 +252,17 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 			effectiveTotalSize = d.TotalSize
 		}
 		if downloadErr != nil {
+			if plainGET {
+				// A later restart must not count bytes from this attempt. A failure
+				// that races with a pause is still reported as an error.
+				interrupted := errors.Is(downloadErr, context.Canceled) || errors.Is(downloadErr, context.DeadlineExceeded)
+				if ctx.Err() == nil || !interrupted {
+					if err := resetForSingle(cfg, finalDestPath); err != nil {
+						downloadErr = errors.Join(downloadErr, err)
+					}
+				}
+				downloadErr = fmt.Errorf("%w: %w", errPlainGETFailed, downloadErr)
+			}
 			utils.Debug("Single-threaded download failed: %v", downloadErr)
 		} else {
 			utils.Debug("Single-threaded download completed: %d bytes", effectiveTotalSize)
@@ -385,6 +414,19 @@ func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
 		state.TakePendingResumeState()
 	}
 	return nil
+}
+
+// isUntouched reports whether nothing has been downloaded yet, so that an
+// ordinary GET cannot discard resumable data.
+func isUntouched(cfg *types.DownloadRecord, finalDestPath string) bool {
+	if cfg.IsResume || cfg.Downloaded != 0 || len(cfg.Tasks) > 0 || len(cfg.ChunkBitmap) > 0 {
+		return false
+	}
+	if state := progress.CfgProgress(cfg); state != nil && state.Bytes.Downloaded.Load() != 0 {
+		return false
+	}
+	info, err := os.Lstat(finalDestPath + types.IncompleteSuffix)
+	return err == nil && info.Mode().IsRegular() && info.Size() == 0
 }
 
 // shouldFallbackToSingle permits a restart only for confirmed range rejection,

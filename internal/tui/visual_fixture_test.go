@@ -41,7 +41,7 @@ func seedVisualTestData(root *RootModel) {
 		updated, _ := root.Update(event)
 		*root = updated.(RootModel)
 	}
-	filenames := []string{"fedora-workstation.iso", "design-assets.zip", "conference-recording.mp4", "project-backup.tar.zst", "game-update.bin", "holiday-photos.zip", "dataset.csv", "Example Show S01E01.zip", "Example Show S01E02.zip", "Example Show S01E03.zip"}
+	filenames := []string{"fedora-workstation.iso", "design-assets.zip", "conference-recording.mp4", "project-backup.tar.zst", "game-update.bin", "holiday-photos.zip", "dataset.csv", "Example Show S01E01.zip", "Example Show S01E02.zip", "Example Show S01E03.zip", "linux-arm64.img"}
 	for i, filename := range filenames {
 		id := fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1)
 		total := int64(i+1) * 256 * utils.MiB
@@ -60,6 +60,12 @@ func seedVisualTestData(root *RootModel) {
 		}
 		if i == 0 {
 			started.RateLimit, started.RateLimitSet = 24*utils.MiB, true
+		}
+		if filename == "linux-arm64.img" {
+			started.Total = 0
+			started.State = nil
+			apply(started)
+			continue
 		}
 		apply(started)
 		progress := types.DownloadEvent{Type: types.EventProgress, DownloadID: id, Total: total, Downloaded: transferred, Elapsed: time.Duration(30+i*17) * time.Second}

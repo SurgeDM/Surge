@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -27,10 +28,11 @@ type activeDownload struct {
 
 // queuedTask wraps a download config with SQS-style visibility and retry state
 type queuedTask struct {
-	cfg      types.DownloadRecord
-	retries  int
-	inFlight bool
-	retryAt  time.Time
+	sizeProbeClosed bool
+	cfg             types.DownloadRecord
+	retries         int
+	inFlight        bool
+	retryAt         time.Time
 }
 
 type pendingPublication struct {
@@ -897,7 +899,7 @@ func (p *Scheduler) worker() {
 		localCfg := ad.config
 		p.mu.Unlock()
 
-		err := runDownload(ctx, &localCfg, func(id string) (bool, error) {
+		err := runDownload(ctx, &localCfg, qt.sizeProbeClosed, func(id string) (bool, error) {
 			return p.beginFinalization(id, ad)
 		})
 		if errors.Is(err, errCompletionUndelivered) {
@@ -945,8 +947,12 @@ func (p *Scheduler) worker() {
 		default:
 			delete(p.downloads, id)
 
+			// Only one reconnect is allowed for consecutive size-probe EOFs.
+			sizeProbeClosed := errors.Is(err, types.ErrSizeProbeClosed)
+			probeExhausted := sizeProbeClosed && qt.sizeProbeClosed
 			// Retrying would restart a download the user asked to pause.
-			if !paused && shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) {
+			if !paused && !probeExhausted && shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) {
+				qt.sizeProbeClosed = sizeProbeClosed
 				if state != nil {
 					state.SetPausing(false)
 				}
@@ -992,6 +998,7 @@ func (p *Scheduler) requeueLocked(qt *queuedTask, cfg types.DownloadRecord) {
 
 	p.publishLocked(cfg.ProgressCh, types.DownloadEvent{
 		Type:         types.EventQueued,
+		Message:      fmt.Sprintf("Retrying %s in %s", cfg.Filename, retryDelay),
 		DownloadID:   cfg.ID,
 		Filename:     cfg.Filename,
 		URL:          cfg.URL,
@@ -1087,7 +1094,7 @@ func (p *Scheduler) publishPausedFallbackLocked(cfg *types.DownloadRecord, runEr
 // requeued for another attempt. Cancel, deadline, permanent HTTP, and
 // disk-full errors are excluded — retrying them is pointless.
 func shouldRetryFailedDownload(isShuttingDown bool, err error, retries int) bool {
-	if isShuttingDown || errors.Is(err, errCompletionUndelivered) {
+	if isShuttingDown || errors.Is(err, errCompletionUndelivered) || errors.Is(err, errPlainGETFailed) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1175,14 +1182,15 @@ func (p *Scheduler) GetStatus(id string) *types.DownloadStatus {
 	downloaded, totalSize, _, sessionElapsed, connections, sessionStart := state.GetProgress()
 
 	status := &types.DownloadStatus{MaxConnections: capacity, Connections: int(connections),
-		ID:           id,
-		URL:          adURL,
-		Filename:     filename,
-		TotalSize:    totalSize,
-		Downloaded:   downloaded,
-		Status:       "downloading",
-		RateLimit:    adRateLimitBps,
-		RateLimitSet: adRateLimitSet,
+		ID:            id,
+		URL:           adURL,
+		Filename:      filename,
+		TotalSize:     totalSize,
+		Downloaded:    downloaded,
+		ReceivedBytes: downloaded > sessionStart,
+		Status:        "downloading",
+		RateLimit:     adRateLimitBps,
+		RateLimitSet:  adRateLimitSet,
 	}
 	if dp := state.GetDestPath(); dp != "" {
 		status.DestPath = dp

@@ -21,6 +21,7 @@ func (m *RootModel) processProgressMsg(msg types.DownloadEvent) tea.Cmd {
 	}
 
 	prevDownloaded := d.Downloaded
+	d.receivedBytes = d.receivedBytes || msg.Downloaded > prevDownloaded
 	d.Downloaded = msg.Downloaded
 	d.Total = msg.Total
 	d.Speed = msg.Speed

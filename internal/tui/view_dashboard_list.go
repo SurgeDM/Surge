@@ -29,6 +29,7 @@ type listRowKey struct {
 	speed                                            float64
 	rateLimitSet, done, paused, pausing, resuming    bool
 	started, failed, processing, moving, fileMissing bool
+	transferStarted                                  bool
 }
 
 type listBoxCache struct {
@@ -52,6 +53,7 @@ func (m *RootModel) visibleListRows() []listRowKey {
 			rateLimitSet: d.RateLimitSet, done: d.done, paused: d.paused, pausing: d.pausing,
 			resuming: d.resuming, started: d.started, failed: d.err != nil,
 			processing: d.processing, moving: d.moving, fileMissing: d.fileMissing,
+			transferStarted: d.transferStarted(),
 		})
 	}
 	return rows

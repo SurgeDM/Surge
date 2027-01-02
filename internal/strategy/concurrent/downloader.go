@@ -917,8 +917,10 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 			req.Header.Set(key, val)
 		}
 	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", d.Runtime.GetUserAgent())
+	}
 	// Range must come after custom headers so a caller-supplied Range can't override the probe byte
-	req.Header.Set("User-Agent", d.Runtime.GetUserAgent())
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("Accept-Encoding", "identity")
 	pin := d.Validators[rawurl].IfRange
@@ -926,7 +928,13 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("failed to bootstrap concurrent download: %w", err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, fmt.Errorf("%w: %w", types.ErrSizeProbeClosed, err)
+		}
+		return 0, fmt.Errorf("could not determine download size: %w", err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32*utils.KiB))

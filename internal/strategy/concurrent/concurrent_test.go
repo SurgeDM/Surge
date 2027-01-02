@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +24,39 @@ import (
 func initTestState(t *testing.T) (string, func()) {
 	tmpDir := testutil.SetupStateDB(t)
 	return tmpDir, func() {}
+}
+
+func TestSizeProbeConnectionClosed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	defer server.Close()
+
+	d := NewConcurrentDownloader("test-id", nil, nil, types.DefaultRuntimeConfig())
+	_, err := d.bootstrapMetadata(t.Context(), server.Client(), server.URL)
+	if !errors.Is(err, types.ErrSizeProbeClosed) || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected size probe error wrapping EOF, got %v", err)
+	}
+}
+
+func TestSizeProbeKeepsForwardedUserAgent(t *testing.T) {
+	var got atomic.Value
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.UserAgent())
+		w.Header().Set("Content-Range", "bytes 0-0/7")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = fmt.Fprint(w, "p")
+	}))
+	defer server.Close()
+
+	d := NewConcurrentDownloader("test-id", nil, nil, types.DefaultRuntimeConfig())
+	d.Headers = map[string]string{"User-Agent": "Browser/1.0"}
+	if _, err := d.bootstrapMetadata(t.Context(), server.Client(), server.URL); err != nil {
+		t.Fatal(err)
+	}
+	if got.Load() != "Browser/1.0" {
+		t.Fatalf("User-Agent = %q", got.Load())
+	}
 }
 
 func TestConcurrentDownloader_Download(t *testing.T) {
