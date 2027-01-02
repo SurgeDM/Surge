@@ -126,12 +126,12 @@ func TestUpdate_BugReportOpenFailureCopiesURLToClipboardAndLogsHint(t *testing.T
 	defer func() { openBugReportBrowser = origOpen }()
 
 	copiedURL := ""
-	origWriteClipboard := writeBugReportClipboard
-	writeBugReportClipboard = func(text string) error {
+	origWriteClipboard := writeClipboard
+	writeClipboard = func(text string) error {
 		copiedURL = text
 		return nil
 	}
-	defer func() { writeBugReportClipboard = origWriteClipboard }()
+	defer func() { writeClipboard = origWriteClipboard }()
 
 	updated, _ := m.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
 	m2 := updated.(RootModel)
@@ -168,11 +168,11 @@ func TestUpdate_BugReportOpenFailureClipboardWriteFailureLogsTerminalHintWithout
 	}
 	defer func() { openBugReportBrowser = origOpen }()
 
-	origWriteClipboard := writeBugReportClipboard
-	writeBugReportClipboard = func(text string) error {
+	origWriteClipboard := writeClipboard
+	writeClipboard = func(text string) error {
 		return errors.New("clipboard failed")
 	}
-	defer func() { writeBugReportClipboard = origWriteClipboard }()
+	defer func() { writeClipboard = origWriteClipboard }()
 
 	updated, _ := m.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
 	m2 := updated.(RootModel)
