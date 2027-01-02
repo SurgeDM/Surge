@@ -244,7 +244,17 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	if downloadErr == nil {
 		// The response length may be unknown or differ from the completed file.
 		// Completion is emitted before the lifecycle promotes the working file.
-		if info, err := os.Stat(finalDestPath + types.IncompleteSuffix); err == nil && info.Mode().IsRegular() {
+		if verifyOnly {
+			// A queued resume may have waited since admission. The checkpoint
+			// is authoritative here, even when there is no expected digest.
+			info, err := os.Lstat(finalDestPath + types.IncompleteSuffix)
+			if err != nil {
+				return fmt.Errorf("check completed working file: %w", err)
+			}
+			if !info.Mode().IsRegular() || info.Size() != cfg.TotalSize {
+				return errors.New("working file no longer matches verification checkpoint")
+			}
+		} else if info, err := os.Stat(finalDestPath + types.IncompleteSuffix); err == nil && info.Mode().IsRegular() {
 			effectiveTotalSize = info.Size()
 		} else if info, err := os.Stat(finalDestPath); err == nil && info.Mode().IsRegular() {
 			effectiveTotalSize = info.Size()
@@ -268,6 +278,11 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 			cfg.Artifact.SHA256 = digest
 			if digest != cfg.Artifact.ExpectedSHA256 {
 				cfg.Artifact.Verification = "mismatch"
+				// A conclusive rejection invalidates even a fully synced file.
+				// An interrupted hash above leaves the checkpoint retryable.
+				if err := clearRangeCheckpoint(cfg, finalDestPath); err != nil {
+					return errors.Join(types.ErrIntegrityMismatch, err)
+				}
 				return types.ErrIntegrityMismatch
 			}
 			cfg.Artifact.Verification = "verified"
@@ -320,12 +335,10 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	return downloadErr
 }
 
-// Invalidate the checkpoint before discarding any bytes it references.
-// A crash between the two operations must leave a restart from byte zero.
-func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
+func clearRangeCheckpoint(cfg *types.DownloadRecord, finalDestPath string) error {
 	checkpoint, err := store.LoadState(cfg.URL, finalDestPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("load range checkpoint for fallback: %w", err)
+		return fmt.Errorf("load range checkpoint: %w", err)
 	}
 	if checkpoint != nil {
 		checkpoint.Status = ""
@@ -336,10 +349,18 @@ func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
 		checkpoint.Elapsed = 0
 		checkpoint.FileHash = ""
 		if err := store.SaveStateWithOptions(cfg.URL, finalDestPath, checkpoint, store.SaveStateOptions{SkipFileHash: true}); err != nil {
-			return fmt.Errorf("invalidate range checkpoint for fallback: %w", err)
+			return fmt.Errorf("invalidate range checkpoint: %w", err)
 		}
 	}
+	return nil
+}
 
+// Invalidate the checkpoint before discarding any bytes it references.
+// A crash between the two operations must leave a restart from byte zero.
+func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
+	if err := clearRangeCheckpoint(cfg, finalDestPath); err != nil {
+		return err
+	}
 	surgePath := finalDestPath + types.IncompleteSuffix
 	if err := os.Truncate(surgePath, 0); err != nil {
 		return fmt.Errorf("reset working file for range fallback: %w", err)

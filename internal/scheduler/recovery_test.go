@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -112,5 +113,63 @@ func TestInterruptedVerificationUsesLocalBytes(t *testing.T) {
 	}
 	if err := RunDownload(context.Background(), &cfg); err != nil || cfg.Artifact.Verification != "verified" {
 		t.Fatalf("verification = %+v, %v", cfg.Artifact, err)
+	}
+}
+
+func TestVerifyOnlyRechecksWorkingFile(t *testing.T) {
+	for _, change := range []string{"truncated", "missing", "directory"} {
+		t.Run(change, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "payload")
+			path := dest + types.IncompleteSuffix
+			// An unrelated destination must never substitute for the partial.
+			if err := os.WriteFile(dest, []byte("abc"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "truncated":
+				if err := os.WriteFile(path, []byte("a"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "directory":
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := types.DownloadRecord{ID: "job", DestPath: dest, TotalSize: 3, IsResume: true, Status: "verifying"}
+			if err := RunDownload(context.Background(), &cfg); err == nil || cfg.TotalSize != 3 {
+				t.Fatalf("accepted changed working file: size=%d err=%v", cfg.TotalSize, err)
+			}
+		})
+	}
+}
+
+func TestDigestMismatchRetiresVerificationCheckpoint(t *testing.T) {
+	dest := filepath.Join(testutil.SetupStateDB(t), "payload")
+	cfg := types.DownloadRecord{
+		ID: "job", URL: "https://example.org/file", DestPath: dest, TotalSize: 3, Downloaded: 3,
+		IsResume: true, Status: "verifying", Artifact: types.ArtifactPolicy{ExpectedSHA256: "0000000000000000000000000000000000000000000000000000000000000000"},
+	}
+	testutil.SeedMasterList(t, cfg)
+	if err := os.WriteFile(dest+types.IncompleteSuffix, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCheckpoint(t.Context(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := RunDownload(ctx, &cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted verification: %v", err)
+	}
+	saved, err := store.LoadStateByID(cfg.ID)
+	if err != nil || saved == nil || saved.Status != "verifying" {
+		t.Fatalf("interrupted verification lost its checkpoint: %v", err)
+	}
+	if err := RunDownload(context.Background(), &cfg); !errors.Is(err, types.ErrIntegrityMismatch) {
+		t.Fatalf("unexpected verification outcome: %v", err)
+	}
+	saved, err = store.LoadStateByID(cfg.ID)
+	if err != nil || saved == nil || saved.IsRecoveryCheckpoint() || saved.Downloaded != 0 || len(saved.Tasks) > 0 {
+		t.Fatalf("rejected bytes remain resumable: %+v, %v", saved, err)
 	}
 }
