@@ -1,14 +1,87 @@
 package tui
 
 import (
+	"slices"
+
 	"charm.land/lipgloss/v2"
 
 	"github.com/SurgeDM/Surge/internal/tui/colors"
 	"github.com/SurgeDM/Surge/internal/tui/components"
 )
 
+type listBoxRenderKey struct {
+	width, height                       int
+	listWidth, listHeight               int
+	index, page, itemCount              int
+	activeTab, pinnedTab                int
+	activeCount, queuedCount, doneCount int
+	searchActive                        bool
+	searchQuery, searchView             string
+	searchShortcut                      string
+	logFocused                          bool
+}
+
+// listRowKey holds everything a row draws. Rows point at live downloads, so
+// comparing values catches state changes that never rebuild the list.
+type listRowKey struct {
+	title, category, spinner                         string
+	downloaded, total, rateLimit                     int64
+	speed                                            float64
+	rateLimitSet, done, paused, pausing, resuming    bool
+	started, failed, processing, moving, fileMissing bool
+}
+
+type listBoxCache struct {
+	renderCache[listBoxRenderKey]
+	rows []listRowKey
+}
+
+func (m *RootModel) visibleListRows() []listRowKey {
+	items := m.list.VisibleItems()
+	start, end := m.list.Paginator.GetSliceBounds(len(items))
+	rows := make([]listRowKey, 0, end-start)
+	for _, item := range items[start:end] {
+		i, ok := item.(DownloadItem)
+		if !ok {
+			continue
+		}
+		d := i.download
+		rows = append(rows, listRowKey{
+			title: i.Title(), category: i.category, spinner: i.spinnerView,
+			downloaded: d.Downloaded, total: d.Total, rateLimit: d.RateLimit, speed: d.Speed,
+			rateLimitSet: d.RateLimitSet, done: d.done, paused: d.paused, pausing: d.pausing,
+			resuming: d.resuming, started: d.started, failed: d.err != nil,
+			processing: d.processing, moving: d.moving, fileMissing: d.fileMissing,
+		})
+	}
+	return rows
+}
+
 // renderDownloadsBox generates the download list box with the top-left corner search bar string.
 func (m *RootModel) renderDownloadsBox(width, height int, stats ViewStats) string {
+	if width < 1 || height < 1 {
+		return ""
+	}
+	if m.listBoxCache == nil {
+		m.listBoxCache = &listBoxCache{}
+	}
+	searchView := ""
+	if m.searchActive {
+		searchView = m.searchInput.View()
+	}
+	key := listBoxRenderKey{
+		width: width, height: height, listWidth: m.list.Width(), listHeight: m.list.Height(),
+		index: m.list.Index(), page: m.list.Paginator.Page, itemCount: len(m.list.Items()),
+		activeTab: m.activeTab, pinnedTab: m.pinnedTab,
+		activeCount: stats.ActiveCount, queuedCount: stats.QueuedCount, doneCount: stats.DownloadedCount,
+		searchActive: m.searchActive, searchQuery: m.searchQuery, searchView: searchView,
+		searchShortcut: m.keys.Dashboard.Search.Help().Key, logFocused: m.logFocused,
+	}
+	rows := m.visibleListRows()
+	if render, ok := m.listBoxCache.Get(key); ok && slices.Equal(m.listBoxCache.rows, rows) {
+		return render
+	}
+
 	contentWidth := width - components.BorderFrameWidth
 	contentHeight := height - components.BorderFrameHeight
 
@@ -81,5 +154,7 @@ func (m *RootModel) renderDownloadsBox(width, height int, stats ViewStats) strin
 
 	rightTitle := PaneTitleStyle.Render(" Downloads ")
 
-	return renderBtopBox(leftTitle, rightTitle, innerContent, width, height, downloadsBorderColor)
+	render := renderBtopBox(leftTitle, rightTitle, innerContent, width, height, downloadsBorderColor)
+	m.listBoxCache.rows = rows
+	return m.listBoxCache.Set(key, render)
 }

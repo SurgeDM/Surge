@@ -116,7 +116,7 @@ func TestWorkerNoEligibleMirrorsCleansUpActiveTask(t *testing.T) {
 				}
 				d := NewConcurrentDownloader("unsupported", nil, state, nil)
 				mirror := "https://example.invalid/file"
-				d.nonRangeMirrors = map[string]bool{mirror: true}
+				d.rejectedSources = map[string]error{mirror: types.ErrRangeUnsupported}
 				if withGate {
 					d.concurrencyGate = newAdaptiveConcurrencyGate(1, time.Second)
 				}
@@ -261,5 +261,65 @@ func TestTwoDownloadsShareLearnedHostConnectionBudget(t *testing.T) {
 	}
 	if peak.Load() > 2 || peak.Load() == 0 {
 		t.Fatalf("aggregate host requests=%d, want <= learned cap 2", peak.Load())
+	}
+}
+
+func TestInvalidRangeRejectsSourceBeforeWrite(t *testing.T) {
+	var hits atomic.Int32
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Range", "bytes 0-3/5")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("oops"))
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path+types.IncompleteSuffix, []byte("safe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := NewConcurrentDownloader("invalid", nil, nil, &types.RuntimeConfig{Workers: 1})
+	err := d.Download(t.Context(), server.URL, nil, nil, path, 4)
+	if !errors.Is(err, types.ErrInvalidContentRange) || hits.Load() != 1 {
+		t.Fatalf("hits=%d err=%v", hits.Load(), err)
+	}
+	if got, err := os.ReadFile(path + types.IncompleteSuffix); err != nil || string(got) != "safe" {
+		t.Fatalf("file=%q err=%v", got, err)
+	}
+}
+
+func TestRangePrefixRequeuesOnlyUnservedBytes(t *testing.T) {
+	dir, cleanup := initTestState(t)
+	defer cleanup()
+	var hits atomic.Int32
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.Header.Get("Range") {
+		case "bytes=0-7":
+			w.Header().Set("Content-Range", "bytes 0-3/*")
+			w.WriteHeader(http.StatusPartialContent)
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte("abcdJUNK"))
+		case "bytes=4-7":
+			w.Header().Set("Content-Range", "bytes 4-7/8")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("efgh"))
+		default:
+			t.Errorf("unexpected range %s", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		}
+	}))
+	defer server.Close()
+	path := filepath.Join(dir, "prefix")
+	if err := os.WriteFile(path+types.IncompleteSuffix, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := NewConcurrentDownloader("prefix", nil, progress.New("prefix", 8), &types.RuntimeConfig{Workers: 1})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := d.Download(ctx, server.URL, nil, nil, path, 8); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path + types.IncompleteSuffix); err != nil || string(got) != "abcdefgh" || hits.Load() != 2 {
+		t.Fatalf("file=%q requests=%d err=%v", got, hits.Load(), err)
 	}
 }

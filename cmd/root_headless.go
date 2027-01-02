@@ -45,7 +45,11 @@ func StartHeadlessConsumer(ctx context.Context, service service.DownloadService)
 					fmt.Printf("Resumed: %s [%s]\n", msg.Filename, truncateID(msg.DownloadID))
 				case types.EventRemoved:
 					fmt.Printf("Removed: %s [%s]\n", msg.Filename, truncateID(msg.DownloadID))
-				case types.EventProgress, types.EventRequest, types.EventBatchRequest, types.EventBatchProgress, types.EventSystem:
+				case types.EventSystem:
+					if msg.Err != nil {
+						fmt.Printf("Error: [%s]: %v\n", truncateID(msg.DownloadID), msg.Err)
+					}
+				case types.EventProgress, types.EventRequest, types.EventBatchRequest, types.EventBatchProgress:
 					// Streaming/internal events are intentionally not logged to stdout.
 				}
 			}

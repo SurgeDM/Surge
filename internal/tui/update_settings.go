@@ -9,7 +9,6 @@ import (
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
-	"github.com/SurgeDM/Surge/internal/clipboard"
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/utils"
 )
@@ -369,7 +368,12 @@ func (m RootModel) updateSettings(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if typ == "auth_token" {
 			token := GetAuthToken()
 			if token != "" {
-				_ = clipboard.Write(token)
+				if err := writeClipboard(token); err != nil {
+					m.ExtensionTokenCopied = false
+					m.settingsError = "Failed to copy token to clipboard"
+					return m, nil
+				}
+				m.settingsError = ""
 				m.ExtensionTokenCopied = true
 				return m, tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
 					return extensionTokenFlashFadeMsg{}

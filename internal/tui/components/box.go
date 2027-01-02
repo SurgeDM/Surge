@@ -147,13 +147,18 @@ func RenderBtopBox(leftTitle, rightTitle string, content string, width, height i
 		}
 		// Pad or truncate line to fit innerWidth
 		lineWidth := lipgloss.Width(line)
-		if lineWidth < innerWidth {
-			line = line + strings.Repeat(" ", innerWidth-lineWidth)
-		} else if lineWidth > innerWidth {
+		if lineWidth > innerWidth {
 			line = truncStyle.Render(line)
+			// Cutting before a double-width character leaves the line a cell short.
+			lineWidth = lipgloss.Width(line)
+		}
+		if lineWidth < innerWidth {
+			line += strings.Repeat(" ", innerWidth-lineWidth)
 		}
 		wrappedLines = append(wrappedLines, borderStyler.Render(vertical)+line+borderStyler.Render(vertical))
 	}
 
-	return lipgloss.JoinVertical(lipgloss.Left, topBorder, strings.Join(wrappedLines, "\n"), bottomBorder)
+	// Every component line is already padded to the exact box width above, so
+	// joining directly avoids Lipgloss remeasuring and repadding each line.
+	return strings.Join([]string{topBorder, strings.Join(wrappedLines, "\n"), bottomBorder}, "\n")
 }
