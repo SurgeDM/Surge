@@ -38,7 +38,8 @@ func ParseCurl(text string) (string, map[string]string) {
 			}
 			continue
 		}
-		if url == "" && (strings.HasPrefix(arg, "http://") || strings.HasPrefix(arg, "https://")) {
+		scheme, _, found := strings.Cut(arg, "://")
+		if url == "" && found && (strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")) {
 			url = arg
 		}
 	}

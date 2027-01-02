@@ -213,7 +213,19 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, previousSizePro
 			useConcurrent = false
 		}
 
-		if shouldFallbackToSingle(downloadErr) {
+		var downloaded int64
+		if progState != nil {
+			downloaded = progState.Bytes.Downloaded.Load()
+		}
+
+		if shouldFallbackToSingle(downloadErr, downloaded) {
+			// A pause or cancel that arrived meanwhile must not start another request.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if progState != nil && (progState.IsPaused() || progState.IsPausing()) {
+				return context.Canceled
+			}
 			if recovering && len(cfg.Tasks) > 0 {
 				return fmt.Errorf("server rejected recovery ranges, restart the download: %w", downloadErr)
 			}
@@ -417,10 +429,12 @@ func isUntouched(cfg *types.DownloadRecord, finalDestPath string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Size() == 0
 }
 
-// shouldFallbackToSingle permits a restart only for confirmed range rejection.
+// shouldFallbackToSingle permits a restart only for confirmed range rejection,
+// or for an unknown total size before any bytes are written.
 // Pause, cancellation and disk-full errors take precedence in joined errors.
-func shouldFallbackToSingle(err error) bool {
-	return errors.Is(err, types.ErrRangeUnsupported) &&
+func shouldFallbackToSingle(err error, downloaded int64) bool {
+	unknownSize := downloaded == 0 && errors.Is(err, types.ErrUnknownSize)
+	return (unknownSize || errors.Is(err, types.ErrRangeUnsupported)) &&
 		!errors.Is(err, types.ErrInvalidContentRange) &&
 		!errors.Is(err, types.ErrFileIdentityChanged) &&
 		!errors.Is(err, types.ErrPaused) &&

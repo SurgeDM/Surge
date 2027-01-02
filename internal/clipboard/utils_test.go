@@ -35,6 +35,11 @@ func TestParseCurl(t *testing.T) {
 			url:  "https://example.org/it's.zip",
 		},
 		{
+			name: "upper-case scheme",
+			cmd:  `curl "HTTPS://example.org/file.zip"`,
+			url:  "HTTPS://example.org/file.zip",
+		},
+		{
 			name:    "escaped quotes in double-quoted header",
 			cmd:     `curl --header "sec-ch-ua: \"Sample\";v=\"123\"" https://example.org/file.zip`,
 			url:     "https://example.org/file.zip",

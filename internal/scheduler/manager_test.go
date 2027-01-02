@@ -19,11 +19,17 @@ import (
 )
 
 func TestShouldFallbackToSingleRequiresRangeUnsupportedSentinel(t *testing.T) {
-	if shouldFallbackToSingle(errors.New("server ignored range request")) {
+	if shouldFallbackToSingle(errors.New("server ignored range request"), 0) {
 		t.Fatal("unwrapped ignored-range text must not trigger fallback")
 	}
-	if !shouldFallbackToSingle(fmt.Errorf("download failed: %w", types.ErrRangeUnsupported)) {
+	if !shouldFallbackToSingle(fmt.Errorf("download failed: %w", types.ErrRangeUnsupported), 1) {
 		t.Fatal("wrapped ErrRangeUnsupported must trigger fallback")
+	}
+	if !shouldFallbackToSingle(fmt.Errorf("bootstrap failed: %w", types.ErrUnknownSize), 0) {
+		t.Fatal("wrapped ErrUnknownSize with zero downloaded bytes must trigger fallback")
+	}
+	if shouldFallbackToSingle(fmt.Errorf("bootstrap failed: %w", types.ErrUnknownSize), 1) {
+		t.Fatal("wrapped ErrUnknownSize after bytes were written must not truncate and restart")
 	}
 }
 

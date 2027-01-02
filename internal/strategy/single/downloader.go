@@ -240,10 +240,18 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		}
 	}()
 
+	// Single-stream downloads always restart from byte 0; clear any stale bytes
+	// left behind by an earlier failed attempt.
+	if err := outFile.Truncate(0); err != nil {
+		return fmt.Errorf("failed to reset working file: %w", err)
+	}
+
+	preallocated := false
 	if fileSize > 0 {
 		if err := preallocate(outFile, fileSize); err != nil {
 			return fmt.Errorf("failed to preallocate file: %w", err)
 		}
+		preallocated = true
 	}
 
 	start := time.Now()
@@ -281,9 +289,10 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		return fmt.Errorf("copy error: %w", err)
 	}
 
-	// Drop unused preallocation and any longer tail left by an earlier attempt.
-	if err := outFile.Truncate(written); err != nil {
-		return fmt.Errorf("truncate error: %w", err)
+	if preallocated && written != fileSize {
+		if err := outFile.Truncate(written); err != nil {
+			return fmt.Errorf("truncate error: %w", err)
+		}
 	}
 
 	if err := outFile.Sync(); err != nil {
