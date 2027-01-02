@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -18,7 +19,7 @@ func newAddCommand() *cobra.Command {
 		Long:  "Add URLs to a running Surge instance and report acceptance receipts, not completed downloads.",
 		RunE:  runAdd,
 	}
-	command.Flags().StringP("batch", "b", "", "File containing URLs to download (one per line)")
+	command.Flags().StringP("batch", "b", "", "File containing URLs to download (.txt, .csv, or .json)")
 	command.Flags().StringP("output", "o", "", "Output directory (defaults to current working directory)")
 	command.Flags().Bool("confirm", false, "Request confirmation in the running TUI before starting downloads")
 	command.Flags().String("output-version", "", "Use a versioned JSON contract (supported: 1)")
@@ -40,7 +41,11 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	if batchFile != "" {
 		fileURLs, err := utils.ReadURLsFromFile(batchFile)
 		if err != nil {
-			return clioutput.NewError(clioutput.InvalidArguments, "Could not read the batch URL file.", fmt.Errorf("error reading batch file: %w", err))
+			message := "Could not read the batch URL file."
+			if entryErr, ok := errors.AsType[*utils.BatchFormatError](err); ok {
+				message = "Could not read the batch URL file: " + entryErr.Error() + "."
+			}
+			return clioutput.NewError(clioutput.InvalidArguments, message, fmt.Errorf("error reading batch file: %w", err))
 		}
 		urls = append(urls, fileURLs...)
 	}

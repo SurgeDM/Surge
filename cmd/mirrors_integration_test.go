@@ -135,6 +135,18 @@ func TestParseURLArg_Unit(t *testing.T) {
 			expectedMirrors: []string{"https://primary.com/file?a=1,http:", "http://mirror.example.com/file"},
 		},
 		{
+			name:            "Consecutive commas in URL",
+			input:           "https://a.com/a,,b.zip",
+			expectedURL:     "https://a.com/a,,b.zip",
+			expectedMirrors: []string{"https://a.com/a,,b.zip"},
+		},
+		{
+			name:            "Empty segments around mirrors",
+			input:           ",http://a.com,,http://b.com,",
+			expectedURL:     "http://a.com",
+			expectedMirrors: []string{"http://a.com", "http://b.com"},
+		},
+		{
 			name:            "Empty URL",
 			input:           "",
 			expectedURL:     "",
