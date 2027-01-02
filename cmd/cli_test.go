@@ -370,10 +370,10 @@ func TestReadURLsFromFile_CSVWithoutHeader(t *testing.T) {
 	tmpDir := t.TempDir()
 	urlFile := filepath.Join(tmpDir, "urls.csv")
 	content := "first,https://example.com/file1.zip\n" +
-		"https://example.com/file2.zip,second\n" +
+		"\"https://example.com/file2.zip\",second\n" +
 		"example.com/file3.zip\n" +
 		"third,HTTPS://example.com/file4.zip\n" +
-		"HtTpS://example.com/file5.zip,fifth\n"
+		"\"HtTpS://example.com/file5.zip\",fifth\n"
 	if err := os.WriteFile(urlFile, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write url file: %v", err)
 	}
@@ -412,8 +412,8 @@ func TestReadURLsFromFile_CSVMissingURLColumn(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected missing URL column to return an error")
 	}
-	if !strings.Contains(err.Error(), "row 3") || !strings.Contains(err.Error(), "URL column 2") {
-		t.Fatalf("expected row and column details in error, got %v", err)
+	if !strings.Contains(err.Error(), "line 3") || !strings.Contains(err.Error(), "URL column 2") {
+		t.Fatalf("expected line and column details in error, got %v", err)
 	}
 }
 

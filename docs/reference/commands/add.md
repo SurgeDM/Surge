@@ -62,8 +62,12 @@ https://example.com/one.iso
 https://example.com/two.iso
 ```
 
-CSV files can use a `url` column, while JSON files can contain a `urls`,
+CSV files can use a `url` column and may be separated by commas, semicolons, or
+tabs. Quote a URL that contains the separator. JSON files can contain a `urls`,
 `links`, or `downloads` array of strings or objects with a `url` field.
+
+If an entry has no URL or is ambiguous, the import stops and reports it instead
+of skipping it.
 
 ```bash
 surge add --batch urls.txt
