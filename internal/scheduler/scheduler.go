@@ -926,7 +926,9 @@ func (p *Scheduler) worker() {
 
 		state := progress.CfgProgress(&localCfg)
 		paused := state != nil && state.IsPaused()
-		interrupted := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		// A full disk can be joined with another worker's timeout and must still be reported.
+		interrupted := !types.IsInsufficientDiskSpace(err) &&
+			(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 		switch {
 		case err == nil:
 			// Physical success takes precedence over a late pause.

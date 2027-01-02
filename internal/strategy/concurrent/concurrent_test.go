@@ -928,6 +928,16 @@ func TestConcurrentDownloader_PauseDuringRetryBackoff(t *testing.T) {
 }
 
 func TestConcurrentDownloader_PausePreservesDiskFullError(t *testing.T) {
+	t.Run("disk full", func(t *testing.T) {
+		testPausePreservesDiskFullError(t, types.ErrInsufficientDiskSpace)
+	})
+	t.Run("joined with a timeout", func(t *testing.T) {
+		testPausePreservesDiskFullError(t, errors.Join(context.DeadlineExceeded, types.ErrInsufficientDiskSpace))
+	})
+}
+
+func testPausePreservesDiskFullError(t *testing.T, writeErr error) {
+	t.Helper()
 	const fileSize = 4
 	const id = "pause-disk-full"
 	destPath := filepath.Join(testutil.SetupStateDB(t), "disk-full.bin")
@@ -944,7 +954,7 @@ func TestConcurrentDownloader_PausePreservesDiskFullError(t *testing.T) {
 	t.Cleanup(func() { writeAtFn = originalWriteAt })
 	writeAtFn = func(_ *os.File, _ []byte, _ int64) (int, error) {
 		state.Pause()
-		return 0, types.ErrInsufficientDiskSpace
+		return 0, writeErr
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
