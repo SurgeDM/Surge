@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/SurgeDM/Surge/internal/config"
 	probing "github.com/SurgeDM/Surge/internal/probe"
 	"github.com/SurgeDM/Surge/internal/progress"
 	"github.com/SurgeDM/Surge/internal/store"
@@ -198,6 +199,11 @@ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadReques
 	probeResult, err := mgr.probeDownload(ctx, req, runtime)
 	if err != nil {
 		return "", "", err
+	}
+	if probeResult != nil &&
+		config.Resolve[bool](settings.General.BlockWebpageDownloads) &&
+		probing.LooksLikeWebpage(probeResult.Filename, probeResult.ContentType) {
+		return "", "", types.ErrWebpageDownloadBlocked
 	}
 
 	for attempt := 0; attempt < maxWorkingFileReservationAttempts; attempt++ {

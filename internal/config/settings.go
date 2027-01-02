@@ -107,6 +107,7 @@ type Settings struct {
 type GeneralSettings struct {
 	DefaultDownloadDir           *Setting `json:"default_download_dir"`
 	WarnOnDuplicate              *Setting `json:"warn_on_duplicate"`
+	BlockWebpageDownloads        *Setting `json:"block_webpage_downloads"`
 	DownloadCompleteNotification *Setting `json:"download_complete_notification"`
 	AutoShutdownAfterDownloads   *Setting `json:"auto_shutdown_after_downloads"`
 	AllowRemoteOpenActions       *Setting `json:"allow_remote_open_actions"`
@@ -327,6 +328,7 @@ func (s *Settings) initializeCategoriesList() {
 		{Name: "General", Settings: []*Setting{
 			s.General.DefaultDownloadDir,
 			s.General.WarnOnDuplicate,
+			s.General.BlockWebpageDownloads,
 			s.General.DownloadCompleteNotification,
 			s.General.AutoShutdownAfterDownloads,
 			s.General.AllowRemoteOpenActions,
@@ -380,7 +382,7 @@ func (s *Settings) initializeCategoriesList() {
 // settingsDisplayGroups is independent of the stable config and API sections.
 var settingsDisplayGroups = map[string][]string{
 	"General":    {"auto_start", "auto_resume", "auto_shutdown_after_downloads", "clipboard_monitor", "download_complete_notification", "skip_update_check"},
-	"Downloads":  {"default_download_dir", "warn_on_duplicate", "max_concurrent_downloads", "max_connections_per_host", "global_rate_limit", "default_download_rate_limit", "sequential_download"},
+	"Downloads":  {"default_download_dir", "warn_on_duplicate", "block_webpage_downloads", "max_concurrent_downloads", "max_connections_per_host", "global_rate_limit", "default_download_rate_limit", "sequential_download"},
 	"Appearance": {"theme", "theme_path", "transparent_background", "show_speed_graph", "live_speed_graph"},
 	"Network":    {"proxy_url", "custom_dns", "user_agent", "allow_remote_open_actions", "bind_host"},
 	"Categories": {"category_enabled"},
@@ -619,6 +621,14 @@ func DefaultSettings() *Settings {
 				Type:         TypeBool,
 				DefaultValue: true,
 				Value:        true,
+			},
+			BlockWebpageDownloads: &Setting{
+				Key:          "block_webpage_downloads",
+				Label:        "Block webpage downloads",
+				Description:  "Reject downloads when the server returns HTML or the filename ends with .html, .htm, or .xhtml.",
+				Type:         TypeBool,
+				DefaultValue: false,
+				Value:        false,
 			},
 			DownloadCompleteNotification: &Setting{
 				Key:          "download_complete_notification",
