@@ -61,6 +61,7 @@ func TestReadURLsFromFileStructuredFormats(t *testing.T) {
 		{name: "quoted number sign", file: "u.csv", body: "\"#1\"," + a + "\n\"#2\"," + b + "\n", want: []string{a, b}},
 		{name: "quoted number sign with semicolons", file: "u.csv", body: "\"#1\";" + a + "\n \"#2\";" + b + "\n", want: []string{a, b}},
 		{name: "only spaces in last row", file: "u.csv", body: a + "\n ", want: []string{a}},
+		{name: "note named url", file: "u.csv", body: "\"" + a + "\",url\n\"" + b + "\",note\n", want: []string{a, b}},
 		{name: "only comments", file: "u.csv", body: "# a\n# b", wantErr: "no valid URLs"},
 
 		{name: "URL and list", file: "u.json", body: `{"url":"https://e.com/page","downloads":["` + a + `","` + b + `"]}`, want: []string{"https://e.com/page", a, b}},

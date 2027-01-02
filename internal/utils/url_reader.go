@@ -332,6 +332,9 @@ func looksLikeURL(value string) bool {
 // csvURLColumn finds the URL column of a header row, using the same precedence
 // as JSON fields. Plural names are accepted too.
 func csvURLColumn(header []string) int {
+	if slices.ContainsFunc(header, hasHTTPScheme) {
+		return -1 // a download whose note happens to be "url"
+	}
 	for _, name := range jsonURLFieldNames {
 		for i, field := range header {
 			if normalized := normalizeJSONFieldName(field); normalized == name || normalized == name+"s" {
