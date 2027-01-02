@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/SurgeDM/Surge/internal/clipboard"
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/selfupdate"
 	"github.com/SurgeDM/Surge/internal/utils"
@@ -14,6 +15,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 )
+
+var writeClipboard = clipboard.Write
 
 func (m RootModel) updatePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	if m.state == DashboardState {

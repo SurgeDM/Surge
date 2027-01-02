@@ -9,14 +9,12 @@ import (
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/bugreport"
-	"github.com/SurgeDM/Surge/internal/clipboard"
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 )
 
 var openBugReportBrowser = utils.OpenBrowser
-var writeBugReportClipboard = clipboard.Write
 
 func (m RootModel) updateSpeedLimits(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.speedLimitsIsEditing {
@@ -511,7 +509,7 @@ func (m RootModel) tryOpenBugReportURL(reportURL string) RootModel {
 	}
 
 	if err := openBugReportBrowser(reportURL); err != nil {
-		if err := writeBugReportClipboard(reportURL); err == nil {
+		if err := writeClipboard(reportURL); err == nil {
 			m.addStyledLogEntry(logError, "\u2717 Could not open browser. URL copied to clipboard.")
 			return m
 		}
