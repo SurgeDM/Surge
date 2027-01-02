@@ -919,6 +919,7 @@ func (p *Scheduler) worker() {
 			p.wg.Done()
 			continue
 		}
+		ad.config.Validators = localCfg.Validators
 		ad.config.TotalSize = localCfg.TotalSize
 		ad.config.SupportsRange = localCfg.SupportsRange
 		ad.config.Runtime = localCfg.Runtime
@@ -1092,7 +1093,7 @@ func shouldRetryFailedDownload(isShuttingDown bool, err error, retries int) bool
 	if errors.Is(err, types.ErrIntegrityMismatch) || errors.Is(err, types.ErrDestinationExists) || errors.Is(err, types.ErrCompleted) {
 		return false
 	}
-	if types.IsPermanentHTTPError(err) {
+	if types.IsPermanentHTTPError(err) || errors.Is(err, types.ErrInvalidContentRange) || errors.Is(err, types.ErrFileIdentityChanged) {
 		return false
 	}
 	if errors.Is(err, types.ErrRetryBudgetExceeded) {

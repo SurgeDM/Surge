@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
+
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,12 +38,13 @@ type ConcurrentDownloader struct {
 	RateLimitSet      bool
 	TotalSize         int64
 	bufPool           sync.Pool
+	Validators        types.SourceValidators
 	Headers           map[string]string // Custom HTTP headers from browser (cookies, auth, etc.)
 	hostLimiter       *transport.HostRateLimiter
 	workerHosts       []string
 	soft403Mu         sync.Mutex
 	forbiddenByMirror map[string]int
-	nonRangeMirrors   map[string]bool
+	rejectedSources   map[string]error
 	soft403Progress   int64
 	soft403Since      time.Time
 	concurrencyGate   *adaptiveConcurrencyGate
@@ -257,7 +258,7 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 
 	d.soft403Mu.Lock()
 	d.forbiddenByMirror = make(map[string]int)
-	d.nonRangeMirrors = make(map[string]bool)
+	d.rejectedSources = make(map[string]error)
 	d.soft403Progress = 0
 	d.soft403Since = time.Time{}
 	d.soft403Mu.Unlock()
@@ -917,6 +918,8 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 	req.Header.Set("User-Agent", d.Runtime.GetUserAgent())
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("Accept-Encoding", "identity")
+	pin := d.Validators[rawurl].IfRange
+	transport.SetIfRange(req, pin)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -927,6 +930,9 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 		_ = resp.Body.Close()
 	}()
 
+	if err := transport.CheckIfRange(resp, pin); err != nil {
+		return 0, err
+	}
 	if resp.StatusCode != http.StatusPartialContent {
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			now := time.Now()
@@ -952,28 +958,13 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 		return 0, fmt.Errorf("concurrent bootstrap requires 206 response, got %d", resp.StatusCode)
 	}
 
-	contentRange := resp.Header.Get("Content-Range")
-	if contentRange == "" {
-		return 0, fmt.Errorf("concurrent bootstrap missing Content-Range header")
+	fileSize, _, err := transport.ValidateContentRange(resp, 0, 0, 0)
+	if err != nil {
+		return 0, fmt.Errorf("concurrent bootstrap: %w", err)
 	}
-	idx := strings.LastIndex(contentRange, "/")
-	if idx == -1 || idx+1 >= len(contentRange) {
-		return 0, fmt.Errorf("concurrent bootstrap invalid Content-Range header: %q", contentRange)
-	}
-
-	sizeStr := contentRange[idx+1:]
-	if sizeStr == "*" {
-		return 0, fmt.Errorf("concurrent bootstrap returned unknown size")
-	}
-
-	fileSize, err := strconv.ParseInt(sizeStr, 10, 64)
-	if err != nil || fileSize <= 0 {
-		return 0, fmt.Errorf("concurrent bootstrap invalid file size %q", sizeStr)
-	}
-
 	if d.State != nil {
 		d.State.SetTotalSize(fileSize)
 	}
-
+	d.Validators.Pin(rawurl, transport.HTTPValidator(resp.Header))
 	return fileSize, nil
 }

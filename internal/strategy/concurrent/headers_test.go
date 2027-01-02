@@ -132,6 +132,7 @@ func TestConcurrentDownloader_DefaultUserAgent(t *testing.T) {
 		w.Header().Set("Content-Length", "32768")
 		w.Header().Set("Accept-Ranges", "bytes")
 		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-32767/32768")
 			w.WriteHeader(http.StatusPartialContent)
 		}
 		data := make([]byte, fileSize)
@@ -196,6 +197,7 @@ func TestConcurrentDownloader_RangeHeaderNotOverridden(t *testing.T) {
 		w.Header().Set("Content-Length", "32768")
 		w.Header().Set("Accept-Ranges", "bytes")
 		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-32767/32768")
 			w.WriteHeader(http.StatusPartialContent)
 		}
 		data := make([]byte, fileSize)
@@ -269,6 +271,7 @@ func TestConcurrentDownloader_HeadersForwardedOnRedirect(t *testing.T) {
 		w.Header().Set("Content-Length", "32768")
 		w.Header().Set("Accept-Ranges", "bytes")
 		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-32767/32768")
 			w.WriteHeader(http.StatusPartialContent)
 		}
 		data := make([]byte, fileSize)

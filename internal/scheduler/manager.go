@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/probe"
@@ -106,18 +108,20 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		return cfg.RateLimit, cfg.RateLimitSet
 	}
 
+	cfg.Validators = maps.Clone(cfg.Validators)
 	// A crash before the first checkpoint leaves no tasks, even on a
 	// range-capable origin. Probe in the scheduled job so Resume stays quick.
 	recovering := cfg.ErrorCode == types.Interrupted || (cfg.IsResume && cfg.IsRecoveryCheckpoint())
 	verifyOnly := recovering && cfg.Status == "verifying"
 	if recovering && !verifyOnly {
-		result, err := probe.ProbeServerWithProxy(ctx, cfg.URL, finalFilename, cfg.Headers, cfg.Runtime)
+		result, err := probe.ProbePinned(ctx, cfg.URL, finalFilename, cfg.Headers, cfg.Runtime, cfg.Validators[cfg.URL].IfRange)
 		if err != nil {
 			return fmt.Errorf("probe interrupted download: %w", err)
 		}
 		if len(cfg.Tasks) > 0 && (!result.SupportsRange || result.FileSize != cfg.TotalSize) {
 			return errors.New("source size or range support changed, restart the download")
 		}
+		cfg.Validators.Pin(cfg.URL, result.Validator)
 		cfg.SupportsRange = result.SupportsRange
 		cfg.TotalSize = result.FileSize
 	}
@@ -161,33 +165,23 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	if !verifyOnly && useConcurrent {
 		utils.Debug("Using concurrent downloader")
 
-		mirrors := append([]string(nil), cfg.Mirrors...)
+		// The primary has its own authenticated probe. Never refresh its
+		// validator from an anonymous mirror probe.
+		mirrors := slices.DeleteFunc(slices.Clone(cfg.Mirrors), func(url string) bool { return url == cfg.URL })
 		var activeMirrors []string
 		if len(mirrors) > 0 {
-			utils.Debug("Probing %d mirrors", len(mirrors))
-			// Always check primary + mirrors to ensure we are using the best set
-			allToCheck := append([]string{cfg.URL}, mirrors...)
-			runCfg := &types.RuntimeConfig{
-				ProxyURL:  cfg.Runtime.ProxyURL,
-				CustomDNS: cfg.Runtime.CustomDNS,
-			}
-			valid, errs := probe.ProbeMirrorsWithProxy(ctx, allToCheck, runCfg)
-
-			// Log errors
+			valid, validators, errs := probe.ProbeMirrorSources(ctx, mirrors, cfg.Runtime, cfg.Validators)
 			for u, e := range errs {
 				utils.Debug("Mirror probe failed for %s: %v", u, e)
 			}
-
-			// Filter valid mirrors (excluding primary as it is handled separately)
-			for _, v := range valid {
-				if v != cfg.URL {
-					activeMirrors = append(activeMirrors, v)
-				}
+			for _, url := range valid {
+				cfg.Validators.Pin(url, validators[url])
 			}
-			utils.Debug("Found %d active mirrors from %d candidates", len(activeMirrors), len(mirrors))
+			activeMirrors = valid
 		}
 
 		d := concurrent.NewConcurrentDownloader(cfg.ID, cfg.ProgressCh, progState, cfg.Runtime)
+		d.Validators = cfg.Validators
 		d.ImportThrottleState(cfg)
 		d.Headers = cfg.Headers // Forward custom headers from browser extension
 		d.Limiter = cfg.Limiter
@@ -195,7 +189,8 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		d.RateLimitSet = cfg.RateLimitSet
 		utils.Debug("Calling Download with mirrors: %v", mirrors)
 		// Pass effectiveTotalSize to avoid unnecessary bootstrap if state already knows the size
-		downloadErr = d.Download(ctx, cfg.URL, mirrors, activeMirrors, finalDestPath, effectiveTotalSize)
+		downloadErr = d.Download(ctx, cfg.URL, cfg.Mirrors, activeMirrors, finalDestPath, effectiveTotalSize)
+		cfg.Validators = d.Validators
 		d.ExportThrottleState(cfg)
 		if d.TotalSize > 0 {
 			effectiveTotalSize = d.TotalSize
@@ -384,6 +379,8 @@ func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
 // Pause, cancellation and disk-full errors take precedence in joined errors.
 func shouldFallbackToSingle(err error) bool {
 	return errors.Is(err, types.ErrRangeUnsupported) &&
+		!errors.Is(err, types.ErrInvalidContentRange) &&
+		!errors.Is(err, types.ErrFileIdentityChanged) &&
 		!errors.Is(err, types.ErrPaused) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded) &&

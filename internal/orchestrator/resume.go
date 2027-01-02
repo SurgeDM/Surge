@@ -29,6 +29,9 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
 	if saved.TotalSize > 0 {
 		cfg.TotalSize = saved.TotalSize
 	}
+	if len(saved.Validators) > 0 {
+		cfg.Validators = maps.Clone(saved.Validators)
+	}
 	if len(saved.Tasks) > 0 {
 		cfg.SupportsRange = true
 		cfg.Tasks = saved.Tasks
@@ -281,6 +284,7 @@ func buildResumeConfig(id, outputPath string, entry *types.DownloadRecord, saved
 	if savedState == nil {
 		cfg.Mirrors = []string{identity.URL}
 	} else {
+		cfg.Validators = maps.Clone(savedState.Validators)
 		cfg.Headers = maps.Clone(savedState.Headers)
 		cfg.SupportsRange = len(savedState.Tasks) > 0
 		cfg.Tasks = savedState.Tasks

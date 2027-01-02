@@ -34,6 +34,9 @@ var (
 	// the user's quota has been exhausted. Retry is pointless.
 	ErrInsufficientDiskSpace = errors.New("insufficient disk space")
 
+	ErrFileIdentityChanged = errors.New("source changed or ignored If-Range, restart the download")
+	ErrInvalidContentRange = errors.New("invalid Content-Range header or response length")
+
 	// ErrRangeUnsupported indicates the server returned 200 OK without range content when requested
 	ErrRangeUnsupported = errors.New("server indicated success (200) but ignored range request (expected 206)")
 
