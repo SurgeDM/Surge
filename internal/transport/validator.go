@@ -39,15 +39,12 @@ func strongETag(tag string) bool {
 }
 
 // CheckIfRange accepts omission of representation headers on a conditional
-// 206, but a full response or an explicit contradiction invalidates the pin.
+// 206. A 200 may ignore Range, but must explicitly confirm the pin.
 func CheckIfRange(resp *http.Response, pin string) error {
 	if pin == "" {
 		return nil
 	}
-	if resp.StatusCode == http.StatusOK {
-		return types.ErrFileIdentityChanged
-	}
-	if resp.StatusCode != http.StatusPartialContent {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return nil
 	}
 	key := "Last-Modified"
@@ -55,7 +52,7 @@ func CheckIfRange(resp *http.Response, pin string) error {
 		key = "ETag"
 	}
 	values := resp.Header.Values(key)
-	if len(values) == 0 {
+	if len(values) == 0 && resp.StatusCode == http.StatusPartialContent {
 		return nil
 	}
 	if len(values) == 1 {

@@ -31,3 +31,24 @@ func TestIfRangeSelection(t *testing.T) {
 		t.Fatal("accepted changed date")
 	}
 }
+
+func TestFullResponseRequiresMatchingPin(t *testing.T) {
+	for _, pin := range []string{`"v1"`, "Mon, 01 Jun 2020 00:00:00 GMT"} {
+		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
+		if CheckIfRange(resp, pin) == nil {
+			t.Fatal("accepted missing validator")
+		}
+		key := "ETag"
+		if pin[0] != '"' {
+			key = "Last-Modified"
+		}
+		resp.Header.Set(key, pin)
+		if err := CheckIfRange(resp, pin); err != nil {
+			t.Fatal(err)
+		}
+		resp.Header.Add(key, pin)
+		if CheckIfRange(resp, pin) == nil {
+			t.Fatal("accepted duplicate validators")
+		}
+	}
+}

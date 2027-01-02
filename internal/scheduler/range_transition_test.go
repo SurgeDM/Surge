@@ -20,7 +20,7 @@ import (
 )
 
 func TestProbe206ThenTransfer200RestartsSafely(t *testing.T) {
-	for _, mode := range []string{"fresh", "partial-progress", "resume"} {
+	for _, mode := range []string{"fresh", "partial-progress", "resume", "matching-etag"} {
 		t.Run(mode, func(t *testing.T) {
 			testutil.SetupStateDB(t)
 			dir := t.TempDir()
@@ -30,6 +30,12 @@ func TestProbe206ThenTransfer200RestartsSafely(t *testing.T) {
 			var fullGets, progressBeforeFallback atomic.Int64
 			server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rng := r.Header.Get("Range")
+				if mode == "matching-etag" {
+					w.Header().Set("ETag", `"stable"`)
+					if rng != "" && rng != "bytes=0-0" && r.Header.Get("If-Range") != `"stable"` {
+						t.Error("missing pinned If-Range")
+					}
+				}
 				if rng == "bytes=0-0" {
 					w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", size))
 					w.WriteHeader(http.StatusPartialContent)
@@ -77,6 +83,7 @@ func TestProbe206ThenTransfer200RestartsSafely(t *testing.T) {
 				OutputPath: dir, DestPath: path, TotalSize: size, SupportsRange: metadata.SupportsRange,
 				ProgressState: state, Runtime: &types.RuntimeConfig{Workers: 2, MaxConnectionsPerDownload: 2, MinChunkSize: 32768},
 			}
+			cfg.Validators.Pin(cfg.URL, metadata.Validator)
 			initial := []byte(nil)
 			if mode == "resume" {
 				initial = append(bytes.Clone(payload[:size/2]), bytes.Repeat([]byte("x"), int(size/2))...)
@@ -109,7 +116,7 @@ func TestProbe206ThenTransfer200RestartsSafely(t *testing.T) {
 			if mode == "partial-progress" && progressBeforeFallback.Load() == 0 {
 				t.Fatal("test did not exercise fallback after partial progress")
 			}
-			if mode != "fresh" {
+			if mode == "resume" || mode == "partial-progress" {
 				checkpoint, err := store.LoadState(cfg.URL, path)
 				if err != nil || checkpoint == nil || len(checkpoint.Tasks) != 0 || len(checkpoint.ChunkBitmap) != 0 || checkpoint.Downloaded != 0 {
 					t.Fatalf("stale range checkpoint survived fallback: %+v err=%v", checkpoint, err)
