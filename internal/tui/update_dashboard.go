@@ -422,7 +422,7 @@ func (m RootModel) handleClipboardPaste(text string) (tea.Model, tea.Cmd) {
 	isCurl := url != ""
 	if !isCurl {
 		url = strings.TrimSpace(text)
-		if !strings.HasPrefix(url, "http") {
+		if len(url) < 4 || !strings.EqualFold(url[:4], "http") {
 			return m, nil
 		}
 		headers = nil
