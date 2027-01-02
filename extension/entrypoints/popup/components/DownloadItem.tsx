@@ -150,7 +150,7 @@ export default function DownloadItem(props: Props) {
   return (
     <div class={`download-item${expanded() ? ' expanded' : ''}`} data-id={dl().id}>
       <span id={summaryId()} class="sr-only">
-        {STATUS_LABELS[status()]}, {formatSpeed(dl().speed)}, ETA {formatETA(dl().eta)}
+        {STATUS_LABELS[status()]}, {formatSpeed(dl().speed)}, ETA {formatETA(dl().eta)}, {dl().progress.toFixed(0)}%
       </span>
       <button
         type="button"

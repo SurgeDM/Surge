@@ -39,7 +39,9 @@ describe('DownloadItem', () => {
       expect(header?.getAttribute('aria-describedby')).toBe('download-summary-dl-1');
       const summary = document.getElementById('download-summary-dl-1');
       expect(summary?.textContent).toContain('Downloading');
-      expect(summary?.textContent).toContain('ETA');
+      expect(summary?.textContent).toContain('1.5 MB/s');
+      expect(summary?.textContent).toContain('30s');
+      expect(summary?.textContent).toContain('25%');
       expect(details?.id).toBe('download-details-dl-1');
       expect(header?.querySelector('button')).toBeNull();
       expect(details?.querySelectorAll('button.action-btn').length).toBeGreaterThan(0);
