@@ -278,7 +278,7 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				break
 			}
 
-			if errors.Is(lastErr, types.ErrRangeUnsupported) || errors.Is(lastErr, types.ErrInvalidContentRange) {
+			if errors.Is(lastErr, types.ErrRangeUnsupported) || errors.Is(lastErr, types.ErrInvalidContentRange) || errors.Is(lastErr, types.ErrFileIdentityChanged) {
 				d.soft403Mu.Lock()
 				if prev := d.rejectedSources[currentURL]; prev == nil || errors.Is(prev, types.ErrRangeUnsupported) {
 					d.rejectedSources[currentURL] = lastErr
@@ -389,6 +389,8 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 	// Range header is always set for partial downloads (overrides any browser Range header)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", task.Offset, task.Offset+task.Length-1))
 	req.Header.Set("Accept-Encoding", "identity")
+	pin := d.Validators[rawurl].IfRange
+	transport.SetIfRange(req, pin)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -406,6 +408,9 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 		return &rateLimitError{retryAfter: ra, explicit: ok}
 	}
 
+	if err := transport.CheckIfRange(resp, pin); err != nil {
+		return err
+	}
 	// Validate status code
 	if resp.StatusCode == http.StatusOK {
 		// Valid only if we requested the full file

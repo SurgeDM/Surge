@@ -774,12 +774,15 @@ func TestConcurrentDownloader_Download_BootstrapSize(t *testing.T) {
 	expectedSize := int64(1024)
 	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("ETag", `"bootstrap"`)
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", expectedSize))
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write([]byte("x"))
 			return
 		}
-		// Subsequent chunk requests
+		if got := r.Header.Get("If-Range"); got != `"bootstrap"` {
+			t.Errorf("If-Range = %q", got)
+		}
 		serveRequestedRange(w, r, expectedSize)
 	}))
 	defer server.Close()

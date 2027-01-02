@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -125,6 +126,7 @@ func TestSaveState_PersistsHeadersOnlyInDetailState(t *testing.T) {
 	destPath := filepath.Join(tmpDir, "file.zip")
 	state := &types.DownloadRecord{
 		ID:            "headers-detail-id",
+		Validators:    types.SourceValidators{url: {ETag: `"v1"`, IfRange: `"v1"`}},
 		URL:           url,
 		DestPath:      destPath,
 		Filename:      "file.zip",
@@ -149,6 +151,9 @@ func TestSaveState_PersistsHeadersOnlyInDetailState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadState failed: %v", err)
 	}
+	if loaded.Validators[url] != state.Validators[url] {
+		t.Fatal("lost source validator")
+	}
 	if got := loaded.Headers["Cookie"]; got != "session=secret" {
 		t.Errorf("persisted Cookie = %q, want original value", got)
 	}
@@ -163,7 +168,7 @@ func TestSaveState_PersistsHeadersOnlyInDetailState(t *testing.T) {
 	if err != nil || master == nil {
 		t.Fatalf("GetDownload failed: %v", err)
 	}
-	if master.Headers != nil || master.ProgressState != nil || master.Runtime != nil {
+	if master.Validators != nil || master.Headers != nil || master.ProgressState != nil || master.Runtime != nil {
 		t.Error("credentials or runtime fields leaked into master state")
 	}
 }
@@ -2075,5 +2080,15 @@ func TestStateLookupsLeaveHistoryUntouched(t *testing.T) {
 	}
 	if !info.ModTime().Equal(wantTime) {
 		t.Fatalf("read rewrote history: mtime %v", info.ModTime())
+	}
+}
+
+func TestLegacyCheckpointChecksumOmitsAbsentValidators(t *testing.T) {
+	data, err := json.Marshal(toPersistedDetail(&types.DownloadRecord{ID: "legacy"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte(`"Validators"`)) {
+		t.Fatal("empty validators change legacy checkpoint checksum input")
 	}
 }

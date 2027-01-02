@@ -337,6 +337,7 @@ func (mgr *LifecycleManager) admitDownload(ctx context.Context, req *DownloadReq
 			TotalSize:    cfg.TotalSize,
 			Workers:      queuedEvent.Workers,
 			MinChunkSize: queuedEvent.MinChunkSize,
+			Validators:   cfg.Validators,
 			Headers:      cfg.Headers,
 		}, state.GetRateLimit); err != nil {
 			utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
@@ -408,6 +409,7 @@ func (mgr *LifecycleManager) buildDownloadRecord(req *DownloadRequest, requestID
 		MinChunkSize:       minChunkSize,
 	}
 
+	cfg.Validators.Pin(req.URL, probeResult.Validator)
 	if mgr.eventBus != nil {
 		cfg.ProgressCh = mgr.eventBus.InputCh
 	}

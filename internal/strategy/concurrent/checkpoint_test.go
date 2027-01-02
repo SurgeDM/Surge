@@ -26,6 +26,7 @@ func TestCheckpointPersistsOnlyWrittenRanges(t *testing.T) {
 	d := NewConcurrentDownloader("job", nil, state, nil)
 	d.DestPath, d.URL, d.TotalSize = path, "https://example.org/file", size
 	d.Headers = map[string]string{"X-Test": "saved"}
+	d.Validators.Pin(d.URL, types.HTTPValidator{ETag: `"v1"`, IfRange: `"v1"`})
 	testutil.SeedMasterList(t, types.DownloadRecord{ID: d.ID, Status: "downloading", URL: d.URL, DestPath: path})
 	if err := f.Truncate(size); err != nil {
 		t.Fatal(err)
@@ -43,6 +44,9 @@ func TestCheckpointPersistsOnlyWrittenRanges(t *testing.T) {
 	got, err := store.LoadStateByID(d.ID)
 	if err != nil || got.Downloaded != 35 || !slices.Equal(got.Tasks, want) || got.Headers["X-Test"] != "saved" {
 		t.Fatalf("checkpoint = %+v, %v", got, err)
+	}
+	if got.Validators[d.URL] != d.Validators[d.URL] {
+		t.Fatal("lost checkpoint validator")
 	}
 	entry, err := store.GetDownload(d.ID)
 	if err != nil || entry.Status != "downloading" || entry.Downloaded != 0 || state.TakePendingResumeState() != nil {

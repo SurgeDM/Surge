@@ -70,6 +70,7 @@ type persistedDetailRecord struct {
 	RateLimitSet    bool
 	Workers         int
 	MinChunkSize    int64
+	Validators      types.SourceValidators `json:",omitempty"` // Preserve checksums of pre-validator checkpoints.
 	Headers         map[string]string
 }
 
@@ -105,6 +106,7 @@ func toPersistedDetail(state *types.DownloadRecord) *persistedDetailRecord {
 		RateLimitSet:    state.RateLimitSet,
 		Workers:         state.Workers,
 		MinChunkSize:    state.MinChunkSize,
+		Validators:      maps.Clone(state.Validators),
 		Headers:         maps.Clone(state.Headers),
 	}
 }
@@ -141,6 +143,7 @@ func fromPersistedDetail(state *persistedDetailRecord) *types.DownloadRecord {
 		RateLimitSet:    state.RateLimitSet,
 		Workers:         state.Workers,
 		MinChunkSize:    state.MinChunkSize,
+		Validators:      maps.Clone(state.Validators),
 		Headers:         maps.Clone(state.Headers),
 	}
 }
@@ -586,8 +589,9 @@ func LoadMasterList() (*types.MasterList, error) {
 }
 
 func sanitizeMasterDownload(download *types.DownloadRecord) bool {
-	needsScrub := download.Headers != nil || download.ProgressState != nil || download.Runtime != nil ||
+	needsScrub := download.Validators != nil || download.Headers != nil || download.ProgressState != nil || download.Runtime != nil ||
 		download.IsResume || download.IsExplicitCategory || download.SupportsRange
+	download.Validators = nil
 	download.Headers = nil
 	download.ProgressCh = nil
 	download.ProgressState = nil
@@ -695,7 +699,7 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 	return saveMasterListLocked(list)
 }
 
-// InsertToMasterList saves a new download and its optional header snapshot.
+// InsertToMasterList saves a new download and its optional HTTP metadata.
 // readRate must only read the reservation's rate. Capture it under the same
 // lock as default-rate writes so a reload can update the record after insertion.
 func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRate func() (int64, bool)) error {
@@ -733,7 +737,7 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 	if err != nil {
 		return err
 	}
-	if len(entry.Headers) > 0 {
+	if len(entry.Headers) > 0 || len(entry.Validators) > 0 {
 		if err := ensureDirsLocked(); err != nil {
 			return err
 		}
@@ -741,7 +745,7 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 		detail.CreatedAt = time.Now().Unix()
 		detail.PausedAt = detail.CreatedAt
 		if err := atomicWriteContext(ctx, detailPath, DetailState{Version: 2, State: detail}); err != nil {
-			return fmt.Errorf("persist queued download headers: %w", err)
+			return fmt.Errorf("persist queued download metadata: %w", err)
 		}
 	} else if err := utils.RemoveFile(detailPath); err != nil {
 		// A prior removal may have committed without deleting the old checkpoint.
@@ -750,7 +754,7 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 
 	list.Downloads = append(list.Downloads, entry)
 	if err := saveMasterListContextLocked(ctx, list); err != nil {
-		if len(entry.Headers) > 0 {
+		if len(entry.Headers) > 0 || len(entry.Validators) > 0 {
 			if removeErr := os.Remove(detailPath); removeErr != nil {
 				return errors.Join(err, fmt.Errorf("remove uncommitted download detail: %w", removeErr))
 			}

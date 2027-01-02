@@ -3,6 +3,7 @@ package scheduler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -190,5 +191,54 @@ func TestRangeFallbackKeepsAcceptedPause(t *testing.T) {
 	}
 	if pool.ExtractPausedConfig(cfg.ID) != nil {
 		t.Fatal("resume overtook pause publication")
+	}
+}
+
+func TestPinnedRangeRejectsChangedSource(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusPartialContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			testutil.SetupStateDB(t)
+			dir := t.TempDir()
+			const tag = `"v1"`
+			var requests atomic.Int32
+			server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") == "bytes=0-0" {
+					w.Header().Set("ETag", tag)
+					w.Header().Set("Content-Range", "bytes 0-0/4")
+					w.WriteHeader(206)
+					_, _ = w.Write([]byte("s"))
+					return
+				}
+				requests.Add(1)
+				if r.Header.Get("If-Range") != tag || r.Header.Get("Range") != "bytes=0-3" {
+					t.Errorf("unexpected headers %v", r.Header)
+				}
+				w.Header().Set("ETag", `"v2"`)
+				if status == 206 {
+					w.Header().Set("Content-Range", "bytes 0-3/4")
+				}
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte("oops"))
+			}))
+			defer server.Close()
+			meta, err := probe.ProbeServer(t.Context(), server.URL, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := types.DownloadRecord{ID: "pinned", URL: server.URL, Filename: "file", OutputPath: dir, TotalSize: 4, SupportsRange: true, ProgressState: progress.New("pinned", 4), Headers: map[string]string{"If-Range": "ignored"}}
+			cfg.Validators.Pin(server.URL, meta.Validator)
+			cfg.Validators.Pin(server.URL, types.HTTPValidator{IfRange: `"v2"`})
+			path := filepath.Join(dir, "file") + types.IncompleteSuffix
+			if err := os.WriteFile(path, []byte("safe"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err = RunDownload(t.Context(), &cfg)
+			if !errors.Is(err, types.ErrFileIdentityChanged) || shouldRetryFailedDownload(false, err, 0) || requests.Load() != 1 {
+				t.Fatalf("requests=%d err=%v", requests.Load(), err)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != "safe" {
+				t.Fatalf("file=%q err=%v", got, err)
+			}
+		})
 	}
 }

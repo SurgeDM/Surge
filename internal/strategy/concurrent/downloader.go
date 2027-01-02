@@ -38,6 +38,7 @@ type ConcurrentDownloader struct {
 	RateLimitSet      bool
 	TotalSize         int64
 	bufPool           sync.Pool
+	Validators        types.SourceValidators
 	Headers           map[string]string // Custom HTTP headers from browser (cookies, auth, etc.)
 	hostLimiter       *transport.HostRateLimiter
 	workerHosts       []string
@@ -917,6 +918,8 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 	req.Header.Set("User-Agent", d.Runtime.GetUserAgent())
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("Accept-Encoding", "identity")
+	pin := d.Validators[rawurl].IfRange
+	transport.SetIfRange(req, pin)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -927,6 +930,9 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 		_ = resp.Body.Close()
 	}()
 
+	if err := transport.CheckIfRange(resp, pin); err != nil {
+		return 0, err
+	}
 	if resp.StatusCode != http.StatusPartialContent {
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			now := time.Now()
@@ -959,6 +965,6 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 	if d.State != nil {
 		d.State.SetTotalSize(fileSize)
 	}
-
+	d.Validators.Pin(rawurl, transport.HTTPValidator(resp.Header))
 	return fileSize, nil
 }

@@ -102,6 +102,7 @@ func (d *ConcurrentDownloader) resumeRecord(destPath string, size, downloaded in
 		RateLimitSet: rateLimitSet,
 		Workers:      d.Runtime.GetWorkers(),
 		MinChunkSize: d.Runtime.GetMinChunkSize(),
+		Validators:   maps.Clone(d.Validators),
 		Headers:      maps.Clone(d.Headers),
 	}
 }

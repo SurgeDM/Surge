@@ -57,6 +57,7 @@ func TestProbeServer_UsesConfiguredProxy(t *testing.T) {
 func TestProbeMirrors_PreservesCallerOrderAfterDedupe(t *testing.T) {
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(75 * time.Millisecond)
+		w.Header().Set("ETag", `"slow"`)
 		w.Header().Set("Content-Range", "bytes 0-0/10")
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write([]byte("x"))
@@ -64,6 +65,7 @@ func TestProbeMirrors_PreservesCallerOrderAfterDedupe(t *testing.T) {
 	defer slow.Close()
 
 	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"fast"`)
 		w.Header().Set("Content-Range", "bytes 0-0/10")
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write([]byte("x"))
@@ -76,12 +78,15 @@ func TestProbeMirrors_PreservesCallerOrderAfterDedupe(t *testing.T) {
 	}))
 	defer invalid.Close()
 
-	valid, errs := probe.ProbeMirrorsWithProxy(context.Background(), []string{
+	valid, pins, errs := probe.ProbeMirrorSources(context.Background(), []string{
 		slow.URL,
 		fast.URL,
 		slow.URL,
 		invalid.URL,
-	}, nil)
+	}, nil, nil)
+	if pins[slow.URL].IfRange != `"slow"` || pins[fast.URL].IfRange != `"fast"` {
+		t.Fatalf("unexpected source validators %v", pins)
+	}
 
 	want := []string{slow.URL, fast.URL}
 	if len(valid) != len(want) {
