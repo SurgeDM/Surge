@@ -128,6 +128,20 @@ func TestDetermineFilename_PriorityOrder(t *testing.T) {
 			expected: "internal_id_123.txt",
 		},
 		{
+			name:     "ZIP Header name is sanitized",
+			url:      "https://example.com",
+			headers:  http.Header{},
+			body:     makeZipHeader("dir\\\x1b]0;title\x07re:port\x1b[31m.txt"),
+			expected: "]0;titlere_port[31m.txt",
+		},
+		{
+			name:     "ZIP Header name with only control characters is replaced",
+			url:      "https://example.com",
+			headers:  http.Header{},
+			body:     makeZipHeader("\x1b\x07"),
+			expected: "_.zip",
+		},
+		{
 			name:     "Priority 5: MIME sniffing adds extension to generic name",
 			url:      "https://example.com/get-file",
 			headers:  http.Header{},
