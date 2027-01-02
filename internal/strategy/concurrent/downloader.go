@@ -372,14 +372,17 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 	remainingTasks := queue.DrainRemaining()
 
 	// A pause at the last byte wins over worker cancellation, but must
-	// still pass through the same sync and verification handoff.
-	if d.State != nil && d.State.IsPaused() {
+	// still pass through the same sync and verification handoff. A full disk
+	// is reported instead, or the user would only see a paused download.
+	if d.State != nil && d.State.IsPaused() && !types.IsInsufficientDiskSpace(downloadErr) {
 		if err := d.handlePause(outFile, destPath, fileSize, remainingTasks, candidateMirrors); err != nil {
 			return err
 		}
 	} else if downloadErr != nil {
 		// Save state so that retries (like rate limit backoffs) resume from the correct progress
-		if d.State != nil && !errors.Is(downloadErr, context.Canceled) && !errors.Is(downloadErr, context.DeadlineExceeded) {
+		// A full disk can be joined with another worker's timeout.
+		interrupted := errors.Is(downloadErr, context.Canceled) || errors.Is(downloadErr, context.DeadlineExceeded)
+		if d.State != nil && (!interrupted || types.IsInsufficientDiskSpace(downloadErr)) {
 			if saveErr := d.saveStateSnapshot(outFile, destPath, fileSize, remainingTasks, candidateMirrors, false); saveErr != nil {
 				return errors.Join(downloadErr, fmt.Errorf("save resume state: %w", saveErr))
 			}

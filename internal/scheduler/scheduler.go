@@ -926,7 +926,9 @@ func (p *Scheduler) worker() {
 
 		state := progress.CfgProgress(&localCfg)
 		paused := state != nil && state.IsPaused()
-		interrupted := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		// A full disk can be joined with another worker's timeout and must still be reported.
+		interrupted := !types.IsInsufficientDiskSpace(err) &&
+			(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 		switch {
 		case err == nil:
 			// Physical success takes precedence over a late pause.
@@ -943,7 +945,8 @@ func (p *Scheduler) worker() {
 		default:
 			delete(p.downloads, id)
 
-			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) {
+			// Retrying would restart a download the user asked to pause.
+			if !paused && shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) {
 				if state != nil {
 					state.SetPausing(false)
 				}
