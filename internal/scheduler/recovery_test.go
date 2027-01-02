@@ -74,7 +74,7 @@ func TestInterruptedTransferProbesBeforeChoosingStrategy(t *testing.T) {
 				cfg.Status = "downloading"
 				cfg.Downloaded = 4
 				testutil.SeedMasterList(t, types.DownloadRecord{ID: cfg.ID, URL: cfg.URL, DestPath: dest, Status: "error"})
-				if err := store.SaveCheckpoint(&cfg); err != nil {
+				if err := store.SaveCheckpoint(t.Context(), &cfg); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.Truncate(path, size); err != nil {

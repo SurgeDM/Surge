@@ -397,7 +397,7 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 		_, _, elapsed, _, _, _ := d.State.GetProgress()
 		ready := d.resumeRecord(destPath, fileSize, fileSize, nil, candidateMirrors, elapsed)
 		ready.Status = "verifying"
-		if err := store.SaveCheckpoint(ready); err != nil {
+		if err := store.SaveCheckpoint(ctx, ready); err != nil {
 			utils.Debug("Could not save verification checkpoint for %s: %v", d.ID, err)
 		}
 	}

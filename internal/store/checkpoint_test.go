@@ -1,7 +1,9 @@
 package store
 
 import (
+	"context"
 	"encoding/gob"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,7 +40,7 @@ func TestRecoverInterruptedDownload(t *testing.T) {
 				record.Downloaded = 3
 			}
 			if scenario != "before first checkpoint" {
-				if err := SaveCheckpoint(&record); err != nil {
+				if err := SaveCheckpoint(t.Context(), &record); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -132,7 +134,7 @@ func TestUpdateURLPreservesInterruptedCheckpoint(t *testing.T) {
 	}
 	job.Downloaded = 4
 	job.Tasks = []types.Task{{Offset: 4, Length: 4}}
-	if err := SaveCheckpoint(&job); err != nil {
+	if err := SaveCheckpoint(t.Context(), &job); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := NormalizeStaleDownloads(); err != nil {
@@ -156,5 +158,51 @@ func TestUpdateURLPreservesInterruptedCheckpoint(t *testing.T) {
 	saved.DestPath += ".other"
 	if err := ValidateRecovery(entry, saved); err == nil {
 		t.Fatal("accepted another destination after URL replacement")
+	}
+}
+
+func TestCanceledCheckpointCannotReclaimRemovedID(t *testing.T) {
+	dir := setupTestDB(t)
+	job := types.DownloadRecord{ID: "reuse", URL: "https://example.org/file", DestPath: filepath.Join(dir, "a"), Status: "downloading", TotalSize: 8}
+	if err := AddToMasterList(job); err != nil {
+		t.Fatal(err)
+	}
+	path, err := getDetailPath(dir, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The old writer is blocked after staging, while cancellation and
+	// removal finish and a replacement can claim the same ID.
+	tmp, err := prepareWrite(path, DetailState{Version: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(tmp) }()
+	cancel()
+	if err := DeleteState(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitCheckpoint(ctx, dir, job.ID, tmp, path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("removed download accepted staged write: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("removed detail recreated: %v", err)
+	}
+	if err := AddToMasterList(job); err != nil {
+		t.Fatal(err)
+	}
+	job.Downloaded = 1
+	job.Tasks = []types.Task{{Offset: 1, Length: 7}}
+	if err := SaveCheckpoint(t.Context(), &job); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitCheckpoint(ctx, dir, job.ID, tmp, path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stale write committed over replacement: %v", err)
+	}
+	saved, err := LoadStateByID(job.ID)
+	if err != nil || saved == nil || saved.Downloaded != 1 {
+		t.Fatalf("lost replacement: %+v %v", saved, err)
 	}
 }

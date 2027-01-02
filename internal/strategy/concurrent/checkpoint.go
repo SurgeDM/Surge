@@ -34,7 +34,7 @@ func (d *ConcurrentDownloader) runCheckpoints(ctx context.Context, file *os.File
 			case <-ctx.Done():
 				return
 			}
-			downloaded, err := d.checkpoint(file, mirrors)
+			downloaded, err := d.checkpoint(ctx, file, mirrors)
 			<-checkpointSlot
 			if err != nil {
 				utils.Debug("Could not save crash recovery progress for %s: %v", d.ID, err)
@@ -59,7 +59,7 @@ func (d *ConcurrentDownloader) runCheckpoints(ctx context.Context, file *os.File
 
 // Workers credit coverage only after WriteAt succeeds. Copy that coverage
 // before syncing so writes racing with Sync are left for the next checkpoint.
-func (d *ConcurrentDownloader) checkpoint(file *os.File, mirrors []string) (int64, error) {
+func (d *ConcurrentDownloader) checkpoint(ctx context.Context, file *os.File, mirrors []string) (int64, error) {
 	ranges := d.State.Bitmap.GetCompletedRanges()
 	missing := make([]types.Task, 0, len(ranges)+1)
 	var cursor, downloaded int64
@@ -83,7 +83,7 @@ func (d *ConcurrentDownloader) checkpoint(file *os.File, mirrors []string) (int6
 	if err := d.syncFile(file); err != nil {
 		return 0, err
 	}
-	return downloaded, store.SaveCheckpoint(record)
+	return downloaded, store.SaveCheckpoint(ctx, record)
 }
 
 func (d *ConcurrentDownloader) resumeRecord(destPath string, size, downloaded int64, tasks []types.Task, mirrors []string, elapsed time.Duration) *types.DownloadRecord {

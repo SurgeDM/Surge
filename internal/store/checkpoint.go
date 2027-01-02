@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -17,7 +18,10 @@ const checkpointVersion = 3
 
 // SaveCheckpoint updates only the active transfer's detail file. The downloader
 // joins its checkpoint helper before handing ownership to a lifecycle event.
-func SaveCheckpoint(record *types.DownloadRecord) error {
+func SaveCheckpoint(ctx context.Context, record *types.DownloadRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir := StateDirectory()
 	if dir == "" {
 		return errors.New("state backend not configured")
@@ -42,7 +46,7 @@ func SaveCheckpoint(record *types.DownloadRecord) error {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp) }()
-	if err := commitCheckpoint(dir, record.ID, tmp, path); err != nil {
+	if err := commitCheckpoint(ctx, dir, record.ID, tmp, path); err != nil {
 		return err
 	}
 	if runtime.GOOS == "windows" {
@@ -56,9 +60,14 @@ func SaveCheckpoint(record *types.DownloadRecord) error {
 	return parent.Sync()
 }
 
-func commitCheckpoint(dir, id, tmp, path string) error {
+func commitCheckpoint(ctx context.Context, dir, id, tmp, path string) error {
 	masterMu.Lock()
 	defer masterMu.Unlock()
+	// Cancel precedes removal. Recheck under the removal lock after staging:
+	// by now a different transfer may already own the same ID.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if baseDir != dir || clearedFailures[id] {
 		return types.ErrNotFound
 	}

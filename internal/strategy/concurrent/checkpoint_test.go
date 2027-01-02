@@ -36,7 +36,7 @@ func TestCheckpointPersistsOnlyWrittenRanges(t *testing.T) {
 		}
 		state.UpdateChunkStatus(r.Offset, r.Length, types.ChunkCompleted)
 	}
-	if n, err := d.checkpoint(f, nil); err != nil || n != 35 {
+	if n, err := d.checkpoint(t.Context(), f, nil); err != nil || n != 35 {
 		t.Fatalf("checkpoint = %d, %v", n, err)
 	}
 	want := []types.Task{{Offset: 0, Length: 5}, {Offset: 20, Length: 50}, {Offset: 90, Length: 10}}
@@ -54,7 +54,7 @@ func TestCheckpointPersistsOnlyWrittenRanges(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.checkpoint(f, nil); err == nil {
+	if _, err := d.checkpoint(t.Context(), f, nil); err == nil {
 		t.Fatal("checkpoint succeeded on closed file")
 	}
 	got, err = store.LoadStateByID(d.ID)

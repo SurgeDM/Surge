@@ -439,7 +439,7 @@ func TestConcurrentDownloader_PauseAtCompletionFinalizesAsCompleted(t *testing.T
 	testutil.SeedMasterList(t, job)
 	job.Downloaded = fileSize / 2
 	job.Tasks = []types.Task{{Offset: job.Downloaded, Length: fileSize - job.Downloaded}}
-	if err := store.SaveCheckpoint(&job); err != nil {
+	if err := store.SaveCheckpoint(t.Context(), &job); err != nil {
 		t.Fatal(err)
 	}
 
