@@ -368,17 +368,13 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 	wgHelpers.Wait()
 	remainingTasks := queue.DrainRemaining()
 
-	// Handle pause request: must return types.ErrPaused to prevent finalization
+	// A pause at the last byte wins over worker cancellation, but must
+	// still pass through the same sync and verification handoff.
 	if d.State != nil && d.State.IsPaused() {
-		pauseErr := d.handlePause(outFile, destPath, fileSize, remainingTasks, candidateMirrors)
-		if pauseErr == nil {
-			// Pause was requested at completion boundary, so handlePause finalized it.
-			return d.syncFile(outFile)
+		if err := d.handlePause(outFile, destPath, fileSize, remainingTasks, candidateMirrors); err != nil {
+			return err
 		}
-		return pauseErr
-	}
-
-	if downloadErr != nil {
+	} else if downloadErr != nil {
 		// Save state so that retries (like rate limit backoffs) resume from the correct progress
 		if d.State != nil && !errors.Is(downloadErr, context.Canceled) && !errors.Is(downloadErr, context.DeadlineExceeded) {
 			if saveErr := d.saveStateSnapshot(outFile, destPath, fileSize, remainingTasks, candidateMirrors, false); saveErr != nil {
@@ -386,9 +382,8 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 			}
 		}
 		return downloadErr
-	}
-	if downloadCtx.Err() != nil {
-		return downloadCtx.Err()
+	} else if err := downloadCtx.Err(); err != nil {
+		return err
 	}
 
 	// Note: Download completion notifications are handled by the TUI via DownloadCompleteMsg

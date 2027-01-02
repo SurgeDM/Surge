@@ -427,9 +427,20 @@ func TestConcurrentDownloader_PauseAtCompletionFinalizesAsCompleted(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Pre-create incomplete file (simulating processing layer)
-	if f, err := os.Create(destPath + ".surge"); err == nil {
-		_ = f.Close()
+	// Resume a partial file so even a fast completion needs a durable
+	// verification checkpoint. The pending pause cancels the worker context.
+	path := destPath + types.IncompleteSuffix
+	if err := os.WriteFile(path, make([]byte, fileSize), 0600); err != nil {
+		t.Fatal(err)
+	}
+	job := types.DownloadRecord{
+		ID: downloader.ID, URL: server.URL(), DestPath: destPath, Status: "downloading", TotalSize: fileSize,
+	}
+	testutil.SeedMasterList(t, job)
+	job.Downloaded = fileSize / 2
+	job.Tasks = []types.Task{{Offset: job.Downloaded, Length: fileSize - job.Downloaded}}
+	if err := store.SaveCheckpoint(&job); err != nil {
+		t.Fatal(err)
 	}
 
 	err := downloader.Download(ctx, server.URL(), nil, nil, destPath, fileSize)
@@ -441,6 +452,10 @@ func TestConcurrentDownloader_PauseAtCompletionFinalizesAsCompleted(t *testing.T
 	}
 	if err := testutil.VerifyFileSize(destPath+types.IncompleteSuffix, fileSize); err != nil {
 		t.Fatal(err)
+	}
+	saved, err := store.LoadStateByID(downloader.ID)
+	if err != nil || saved == nil || saved.Status != "verifying" || saved.Downloaded != fileSize || len(saved.Tasks) != 0 {
+		t.Fatalf("completion-boundary checkpoint = %+v, %v", saved, err)
 	}
 }
 
