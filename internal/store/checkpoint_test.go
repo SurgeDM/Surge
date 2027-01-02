@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -120,11 +121,17 @@ func TestRecoverInterruptedDownload(t *testing.T) {
 }
 
 func TestUpdateURLPreservesInterruptedCheckpoint(t *testing.T) {
+	for _, status := range []string{"downloading", "error", "paused"} {
+		t.Run(status, func(t *testing.T) { testCheckpointURLUpdate(t, status) })
+	}
+}
+
+func testCheckpointURLUpdate(t *testing.T, status string) {
 	dir := setupTestDB(t)
 	const replacement = "https://example.org/file?token=fresh"
 	job := types.DownloadRecord{
 		ID: "renew", URL: "https://example.org/file?token=expired", DestPath: filepath.Join(dir, "file"),
-		Status: "downloading", TotalSize: 8,
+		Status: status, TotalSize: 8,
 	}
 	if err := AddToMasterList(job); err != nil {
 		t.Fatal(err)
@@ -132,15 +139,26 @@ func TestUpdateURLPreservesInterruptedCheckpoint(t *testing.T) {
 	if err := os.WriteFile(job.DestPath+types.IncompleteSuffix, []byte("keep...."), 0600); err != nil {
 		t.Fatal(err)
 	}
+	job.Status = "downloading"
 	job.Downloaded = 4
 	job.Tasks = []types.Task{{Offset: 4, Length: 4}}
+	if status == "paused" {
+		job.Status = "verifying"
+		job.Downloaded = job.TotalSize
+		job.Tasks = nil
+	}
 	if err := SaveCheckpoint(t.Context(), &job); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := NormalizeStaleDownloads(); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate a process exit after the detail rename, before history commits.
+	entry, err := GetDownload(job.ID)
+	if err != nil || entry == nil {
+		t.Fatalf("load history: %v", err)
+	}
+
+	// Simulate a process exit between the detail rename and history commit.
 	path, err := getDetailPath(dir, job.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -160,23 +178,28 @@ func TestUpdateURLPreservesInterruptedCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	original, err := LoadStateByID(job.ID)
-	if err != nil || original == nil || original.URL != job.URL || original.URLHash != URLHash(job.URL) || original.Downloaded != 4 {
+	if err != nil || original == nil || original.URL != job.URL || original.URLHash != URLHash(job.URL) ||
+		original.Downloaded != job.Downloaded || original.Status != job.Status || !slices.Equal(original.Tasks, job.Tasks) {
 		t.Fatalf("uncommitted replacement survived startup: %v", err)
 	}
 
+	got, err := GetDownload(job.ID)
+	if err != nil || got == nil || got.Status != entry.Status || got.ErrorCode != entry.ErrorCode {
+		t.Fatalf("history changed during reconciliation: %+v, %v", got, err)
+	}
 	if err := UpdateURL(job.ID, replacement); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := NormalizeStaleDownloads(); err != nil {
 		t.Fatal(err)
 	}
-	entry, err := GetDownload(job.ID)
+	entry, err = GetDownload(job.ID)
 	if err != nil || entry == nil || entry.URL != replacement || entry.URLHash != URLHash(replacement) {
 		t.Fatalf("history URL was not updated: %v", err)
 	}
 	saved, err := LoadStateByID(job.ID)
 	if err != nil || saved == nil || saved.URL != replacement || saved.URLHash != entry.URLHash ||
-		len(saved.Tasks) != 1 || saved.Tasks[0] != job.Tasks[0] {
+		!slices.Equal(saved.Tasks, job.Tasks) || saved.Status != job.Status {
 		t.Fatalf("replacement lost checkpoint identity or coverage: %v", err)
 	}
 	if err := ValidateRecovery(entry, saved); err != nil {

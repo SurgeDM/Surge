@@ -139,8 +139,14 @@ func loadRecoveryDetail(entry *types.DownloadRecord) (*types.DownloadRecord, err
 	if err != nil || detail.State == nil {
 		return nil, err
 	}
-	s := detail.State
-	if s.URL != entry.URL && s.ID == entry.ID && s.DestPath == entry.DestPath && s.PreviousURLHash == URLHash(entry.URL) {
+	saved := fromPersistedDetail(detail.State)
+	// A failed probe or a pause can clear the history code while the
+	// transfer still has a partial or verification-only checkpoint.
+	if (entry.Status == "paused" || entry.Status == "error") && entry.ErrorCode != types.Interrupted && !saved.IsRecoveryCheckpoint() {
+		return saved, nil
+	}
+	if saved.URL != entry.URL && saved.ID == entry.ID && saved.DestPath == entry.DestPath &&
+		detail.State.PreviousURLHash == URLHash(entry.URL) {
 		rolledBack, err := detail.withURL(entry.URL, "")
 		if err != nil {
 			return nil, err
@@ -148,9 +154,9 @@ func loadRecoveryDetail(entry *types.DownloadRecord) (*types.DownloadRecord, err
 		if err := atomicWrite(path, rolledBack); err != nil {
 			return nil, err
 		}
-		detail = &rolledBack
+		saved.URL, saved.URLHash = rolledBack.State.URL, rolledBack.State.URLHash
 	}
-	return fromPersistedDetail(detail.State), nil
+	return saved, nil
 }
 
 // ValidateRecovery checks an interrupted transfer both at startup and again

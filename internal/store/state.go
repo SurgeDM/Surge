@@ -1058,12 +1058,12 @@ func NormalizeStaleDownloads() (int, error) {
 	for i := range list.Downloads {
 		entry := &list.Downloads[i]
 		active := entry.Status == "downloading" || entry.Status == "queued"
-		if !active && (entry.Status != "paused" || entry.ErrorCode != types.Interrupted) {
+		if !active && entry.Status != "paused" && entry.Status != "error" {
 			continue
 		}
 		saved, err := loadRecoveryDetail(entry)
 		if !active {
-			// A bad paused record must not prevent other jobs from recovering.
+			// Reconcile source changes without reclassifying paused or failed jobs.
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				utils.Debug("Recovery: cannot reconcile source for %s: %v", entry.ID, err)
 			}
