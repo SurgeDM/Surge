@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -40,7 +41,11 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	if batchFile != "" {
 		fileURLs, err := utils.ReadURLsFromFile(batchFile)
 		if err != nil {
-			return clioutput.NewError(clioutput.InvalidArguments, "Could not read the batch URL file.", fmt.Errorf("error reading batch file: %w", err))
+			message := "Could not read the batch URL file."
+			if entryErr, ok := errors.AsType[*utils.BatchFormatError](err); ok {
+				message = "Could not read the batch URL file: " + entryErr.Error() + "."
+			}
+			return clioutput.NewError(clioutput.InvalidArguments, message, fmt.Errorf("error reading batch file: %w", err))
 		}
 		urls = append(urls, fileURLs...)
 	}

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -100,6 +101,16 @@ func readTextURLs(r io.Reader, addURL func(string)) error {
 	return scanner.Err()
 }
 
+// BatchFormatError describes an entry that cannot be read reliably. Its text
+// gives the position only, never file contents, which may hold credentials.
+type BatchFormatError struct{ msg string }
+
+func (e *BatchFormatError) Error() string { return e.msg }
+
+func batchFormatErrorf(format string, args ...any) error {
+	return &BatchFormatError{msg: fmt.Sprintf(format, args...)}
+}
+
 // readCSVURLs rejects rows it cannot read reliably. Skipping or guessing would
 // silently lose a download or fetch the wrong URL.
 func readCSVURLs(r io.Reader, addURL func(string)) error {
@@ -107,76 +118,92 @@ func readCSVURLs(r io.Reader, addURL func(string)) error {
 	if err != nil {
 		return err
 	}
-	reader := newCSVReader(data, csvDelimiter(data))
+	data, skipped := skipCSVPreamble(data)
 	lines := bytes.Split(data, []byte("\n"))
+	comma, header := detectCSVFormat(data, lines)
+	urlColumn := csvURLColumn(header)
+	reader := newCSVReader(data, comma)
+	if len(header) > 1 {
+		// A row under a header may be numbered "#1", so # is not always a comment.
+		reader.Comment = 0
+	}
 
-	urlColumn, columns := -1, 0
-	firstRecord := true
-	for {
+	for first := true; ; first = false {
 		record, err := reader.Read()
 		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
+			if parseErr, ok := errors.AsType[*csv.ParseError](err); ok {
+				return batchFormatErrorf("CSV line %d is not valid: %v", parseErr.StartLine+skipped, parseErr.Err)
+			}
 			return fmt.Errorf("failed to parse CSV: %w", err)
 		}
-		line, _ := reader.FieldPos(0)
-		if strings.TrimSpace(strings.Join(record, "")) == "" {
+		if (first && header != nil) || isBlankCSV(record) {
 			continue
 		}
-		if isCSVComment(record) && (urlColumn < 0 || !slices.ContainsFunc(record, hasHTTPScheme)) {
-			continue
+		fileLine, _ := reader.FieldPos(0)
+		line := fileLine + skipped
+		isQuoted := func(i int) bool {
+			fieldLine, column := reader.FieldPos(i)
+			return lines[fieldLine-1][column-1] == '"'
 		}
 
-		isFirst := firstRecord
-		firstRecord = false
-		if isFirst {
-			if urlColumn = csvURLColumn(record); urlColumn >= 0 {
-				columns = len(record)
+		switch {
+		case len(header) > 1:
+			hash := strings.HasPrefix(record[0], "#")
+			if hash && len(record) == 1 {
 				continue
 			}
-		}
-
-		if urlColumn >= 0 {
-			if columns == 1 {
-				// Nothing else can share the row, so separators belong to the URL.
-				addURL(strings.Join(record, string(reader.Comma)))
-				continue
+			if urlColumn >= len(record) || strings.TrimSpace(record[urlColumn]) == "" || (hash && !looksLikeURL(record[urlColumn])) {
+				return batchFormatErrorf("CSV line %d is missing URL column %d", line, urlColumn+1)
 			}
-			if urlColumn >= len(record) || strings.TrimSpace(record[urlColumn]) == "" {
-				return fmt.Errorf("CSV line %d is missing URL column %d", line, urlColumn+1)
-			}
-			if len(record) > columns && strings.TrimSpace(strings.Join(record[columns:], "")) != "" {
-				return fmt.Errorf("CSV line %d has more columns than the header; quote values that contain %q", line, reader.Comma)
+			if len(record) > len(header) && !isBlankCSV(record[len(header):]) {
+				return batchFormatErrorf("CSV line %d has more columns than the header; quote values that contain %q", line, comma)
 			}
 			addURL(record[urlColumn])
-			continue
-		}
 
-		if len(record) == 1 {
+		case len(header) == 1:
+			url := record[0]
+			if extra := record[1:]; !isBlankCSV(extra) {
+				if isQuoted(0) || slices.ContainsFunc(extra, hasHTTPScheme) {
+					return batchFormatErrorf("CSV line %d has more columns than the header", line)
+				}
+				// The header has no other column, so the separator belongs to the URL.
+				url = strings.Join(record, string(comma))
+			}
+			addURL(url)
+
+		case len(record) == 1:
+			if strings.HasPrefix(record[0], "#") {
+				continue
+			}
 			for _, url := range strings.Fields(record[0]) {
 				addURL(url)
 			}
-			continue
-		}
-		found := false
-		for i, field := range record {
-			if !hasHTTPScheme(field) {
-				continue
+
+		default:
+			found := false
+			for i, field := range record {
+				if !hasHTTPScheme(field) {
+					continue
+				}
+				// An unquoted URL can itself contain the separator, so the fields
+				// up to the next URL may be the rest of it.
+				rest := record[i+1:]
+				if next := slices.IndexFunc(rest, hasHTTPScheme); next >= 0 {
+					rest = rest[:next]
+				}
+				if !isBlankCSV(rest) && !isQuoted(i) {
+					return batchFormatErrorf("CSV line %d: cannot tell where the URL ends; quote it or add a header row with a url column", line)
+				}
+				addURL(field)
+				found = true
 			}
-			// An unquoted URL can itself contain the separator, so the next field
-			// may be the rest of the URL.
-			fieldLine, column := reader.FieldPos(i)
-			quoted := lines[fieldLine-1][column-1] == '"'
-			if !quoted && i+1 < len(record) && strings.TrimSpace(record[i+1]) != "" && !hasHTTPScheme(record[i+1]) {
-				return fmt.Errorf("CSV line %d: cannot tell where the URL ends; quote it or add a header row with a url column", line)
+			// The first row may be a header without a recognized URL column.
+			if !found && !first {
+				return batchFormatErrorf("CSV line %d has no URL", line)
 			}
-			addURL(field)
-			found = true
-		}
-		// The first row may be a header without a recognized URL column.
-		if !found && !isFirst {
-			return fmt.Errorf("CSV line %d has no URL", line)
 		}
 	}
 }
@@ -184,38 +211,85 @@ func readCSVURLs(r io.Reader, addURL func(string)) error {
 func newCSVReader(data []byte, comma rune) *csv.Reader {
 	reader := csv.NewReader(bytes.NewReader(data))
 	reader.Comma = comma
+	reader.Comment = '#'
 	reader.FieldsPerRecord = -1
-	reader.LazyQuotes = true
 	reader.TrimLeadingSpace = true
 	return reader
 }
 
-// csvDelimiter detects semicolon and tab separated exports from the first row.
-func csvDelimiter(data []byte) rune {
-	for _, comma := range []rune{',', ';', '\t'} {
-		reader := newCSVReader(data, comma)
-		record, err := reader.Read()
-		for err == nil && (isCSVComment(record) || strings.TrimSpace(strings.Join(record, "")) == "") {
-			record, err = reader.Read()
+var csvDelimiters = []rune{',', ';', '\t'}
+
+// skipCSVPreamble drops blank and comment lines before the first row and
+// reports how many it dropped. A header such as "#,url" is not a comment.
+func skipCSVPreamble(data []byte) ([]byte, int) {
+	for skipped := 0; ; skipped++ {
+		line, rest, more := bytes.Cut(data, []byte("\n"))
+		text := bytes.TrimSpace(line)
+		if !more || (len(text) > 0 && (text[0] != '#' || csvHeader(line) != nil)) {
+			return data, skipped
 		}
-		if err != nil {
-			continue
-		}
-		// A URL may contain a separator, so only a URL in a later column counts.
-		if csvURLColumn(record) >= 0 || slices.ContainsFunc(record[1:], hasHTTPScheme) {
-			return comma
-		}
+		data = rest
 	}
-	return ','
 }
 
-func isCSVComment(record []string) bool {
-	return strings.HasPrefix(strings.TrimSpace(record[0]), "#")
+// csvHeader returns the columns of a header row that names a URL column.
+func csvHeader(line []byte) []string {
+	for _, comma := range csvDelimiters {
+		if header := readCSVHeader(line, comma); header != nil {
+			return header
+		}
+	}
+	return nil
+}
+
+func readCSVHeader(data []byte, comma rune) []string {
+	reader := newCSVReader(data, comma)
+	reader.Comment = 0
+	record, err := reader.Read()
+	if err != nil || csvURLColumn(record) < 0 {
+		return nil
+	}
+	return record
+}
+
+// detectCSVFormat picks the delimiter and returns the header row, if any.
+// Without a header it needs a row where the delimiter clearly separates a URL
+// from another column, because a plain URL may contain a delimiter itself.
+func detectCSVFormat(data []byte, lines [][]byte) (rune, []string) {
+	for _, comma := range csvDelimiters {
+		if header := readCSVHeader(data, comma); header != nil {
+			return comma, header
+		}
+	}
+	for _, comma := range csvDelimiters {
+		reader := newCSVReader(data, comma)
+		for {
+			record, err := reader.Read()
+			if err != nil {
+				break
+			}
+			line, column := reader.FieldPos(0)
+			quoted := len(record) > 1 && hasHTTPScheme(record[0]) && lines[line-1][column-1] == '"'
+			if quoted || slices.ContainsFunc(record[1:], hasHTTPScheme) {
+				return comma, nil
+			}
+		}
+	}
+	return ',', nil
+}
+
+func isBlankCSV(fields []string) bool {
+	return strings.TrimSpace(strings.Join(fields, "")) == ""
 }
 
 func hasHTTPScheme(value string) bool {
 	value = strings.ToLower(strings.TrimSpace(value))
 	return strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://")
+}
+
+func looksLikeURL(value string) bool {
+	value = strings.TrimSpace(value)
+	return hasHTTPScheme(value) || (strings.Contains(value, ".") && !strings.ContainsAny(value, " \t"))
 }
 
 // csvURLColumn finds the URL column of a header row, using the same precedence
@@ -271,7 +345,7 @@ func collectJSONURLs(value any, addURL func(string)) (bool, error) {
 				return false, err
 			}
 			if !itemFound {
-				return false, fmt.Errorf("JSON entry %d has no URL; expected a string or an object with a %s field", i+1, strings.Join(jsonURLFieldNames, ", "))
+				return false, batchFormatErrorf("JSON entry %d has no URL; expected a string or an object with a %s field", i+1, strings.Join(jsonURLFieldNames, ", "))
 			}
 			found = true
 		}
@@ -284,7 +358,7 @@ func collectJSONURLs(value any, addURL func(string)) (bool, error) {
 			for _, key := range matchingJSONKeys(value, listName) {
 				listFound, err := collectJSONURLs(value[key], addURL)
 				if err != nil {
-					return false, fmt.Errorf("%s: %w", key, err)
+					return false, batchFormatErrorf("%s: %v", listName, err)
 				}
 				found = found || listFound
 			}

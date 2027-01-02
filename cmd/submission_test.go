@@ -209,3 +209,19 @@ func TestAddRequiresInputAndHonorsOutputFailures(t *testing.T) {
 		}
 	})
 }
+
+func TestAddReportsBatchEntryLocation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret-name.csv")
+	if err := os.WriteFile(path, []byte("name,url\none,https://user:pass@example.com/a\ntwo,\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, diagnostic bytes.Buffer
+	root := newOutputTestRoot(t)
+	root.AddCommand(newAddCommand())
+	if code := runCommand(root, []string{"add", "--output-version=1", "--batch", path}, &out, &diagnostic); code == 0 {
+		t.Fatal("invalid batch file was accepted")
+	}
+	if got := out.String(); !strings.Contains(got, "CSV line 3 is missing URL column 2") || strings.Contains(got, "pass@") || strings.Contains(got, "secret-name") {
+		t.Fatalf("unexpected v1 error: %s", got)
+	}
+}
