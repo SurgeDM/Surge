@@ -230,12 +230,8 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 		return types.ErrMoving
 	}
 
-	detailPath, err := getDetailPath(baseDir, state.ID)
-	if err != nil {
+	if err := writeDetailLocked(detail); err != nil {
 		return err
-	}
-	if err := atomicWrite(detailPath, detail); err != nil {
-		return fmt.Errorf("failed to write detail state: %w", err)
 	}
 
 	// Update the lightweight index (MasterList)
@@ -271,6 +267,17 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 		utils.Debug("SaveState: ID %s not found in master list; call AddToMasterList first", state.ID)
 	}
 
+	return nil
+}
+
+func writeDetailLocked(detail DetailState) error {
+	detailPath, err := getDetailPath(baseDir, detail.State.ID)
+	if err != nil {
+		return err
+	}
+	if err := atomicWrite(detailPath, detail); err != nil {
+		return fmt.Errorf("failed to write detail state: %w", err)
+	}
 	return nil
 }
 
@@ -1096,6 +1103,16 @@ func NormalizeStaleDownloads() (int, error) {
 		if saved == nil || (len(saved.Tasks) == 0 && saved.Status != "verifying") {
 			entry.Downloaded = 0
 			continue
+		}
+		// A crash before the first checkpoint can leave a pause snapshot.
+		// Keep recovery active even if a failed probe replaces the history code.
+		if !saved.IsRecoveryCheckpoint() {
+			saved.Status = "downloading"
+			if err := writeDetailLocked(DetailState{Version: 2, State: toPersistedDetail(saved)}); err != nil {
+				entry.Status = "error"
+				entry.Error = "Cannot save recovery data: " + err.Error()
+				continue
+			}
 		}
 		entry.Downloaded = saved.Downloaded
 		entry.TotalSize = saved.TotalSize

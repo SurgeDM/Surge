@@ -190,3 +190,50 @@ func TestDigestMismatchRetiresVerificationCheckpoint(t *testing.T) {
 		t.Fatalf("rejected bytes remain resumable: %+v, %v", saved, err)
 	}
 }
+
+// A crash just after resume can leave the previous pause snapshot on disk.
+func TestInterruptedPauseSurvivesFailedProbe(t *testing.T) {
+	dir := testutil.SetupStateDB(t)
+	var requests atomic.Int32
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Length", "8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("replaced"))
+	}))
+	defer server.Close()
+
+	job := types.DownloadRecord{
+		ID: "resume", URL: server.URL, DestPath: filepath.Join(dir, "file"), Filename: "file",
+		TotalSize: 8, Downloaded: 4, Tasks: []types.Task{{Offset: 4, Length: 4}},
+	}
+	path := job.DestPath + types.IncompleteSuffix
+	if err := os.WriteFile(path, []byte("keep...."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testutil.SeedMasterList(t, types.DownloadRecord{ID: job.ID, URL: job.URL, DestPath: job.DestPath, Status: "downloading"})
+	if err := store.SaveState(job.URL, job.DestPath, &job); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.NormalizeStaleDownloads(); err != nil || n != 1 {
+		t.Fatalf("normalize: %d, %v", n, err)
+	}
+
+	// Only the first attempt has the interruption code in history.
+	for _, code := range []string{types.Interrupted, ""} {
+		cfg, err := store.LoadStateByID(job.ID)
+		if err != nil || cfg == nil {
+			t.Fatalf("load snapshot: %v", err)
+		}
+		cfg.IsResume, cfg.SupportsRange, cfg.ErrorCode = true, true, code
+		cfg.ProgressState = progress.New(job.ID, job.TotalSize)
+		cfg.Runtime = &types.RuntimeConfig{Workers: 2, MinChunkSize: 1 << 20}
+		before := requests.Load()
+		if err := RunDownload(t.Context(), cfg); err == nil || requests.Load() == before {
+			t.Fatalf("expected range probe rejection with history code %q, got %v", code, err)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "keep...." {
+			t.Fatalf("working file changed: %q, %v", data, err)
+		}
+	}
+}
