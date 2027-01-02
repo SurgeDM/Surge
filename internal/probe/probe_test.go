@@ -83,7 +83,7 @@ func TestProbeMirrors_PreservesCallerOrderAfterDedupe(t *testing.T) {
 		fast.URL,
 		slow.URL,
 		invalid.URL,
-	}, nil, nil)
+	}, nil, nil, 10)
 	if pins[slow.URL].IfRange != `"slow"` || pins[fast.URL].IfRange != `"fast"` {
 		t.Fatalf("unexpected source validators %v", pins)
 	}

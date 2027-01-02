@@ -358,3 +358,41 @@ func TestResumeBatchRefusesUnsupportedHistoryWithReadableDetail(t *testing.T) {
 		t.Fatalf("resume returned %v, want unsupported master version", err)
 	}
 }
+
+func TestResumeRejectsChangedETagAtSameSize(t *testing.T) {
+	dir := testutil.SetupStateDB(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-Range") != `"v1"` || r.Header.Get("Range") != "bytes=2-3" {
+			t.Errorf("unexpected resume headers: %v", r.Header)
+		}
+		w.Header().Set("ETag", `"v2"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("new!"))
+	}))
+	defer server.Close()
+
+	paused := types.DownloadRecord{
+		ID: "changed", URL: server.URL, Filename: "file", DestPath: filepath.Join(dir, "file"),
+		Status: "paused", TotalSize: 4, Downloaded: 2, Tasks: []types.Task{{Offset: 2, Length: 2}},
+	}
+	paused.Validators.Pin(server.URL, types.HTTPValidator{IfRange: `"v1"`})
+	path := paused.DestPath + types.IncompleteSuffix
+	if err := os.WriteFile(path, []byte("ol.."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testutil.SeedMasterList(t, paused)
+	if err := store.SaveState(paused.URL, paused.DestPath, &paused); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.LoadStateByID(paused.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := buildResumeConfig(paused.ID, dir, nil, saved, config.DefaultSettings())
+	if err := scheduler.RunDownload(t.Context(), &cfg); !errors.Is(err, types.ErrFileIdentityChanged) {
+		t.Fatalf("resume returned %v, want identity change", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "ol.." {
+		t.Fatalf("partial file changed: %q, %v", got, err)
+	}
+}

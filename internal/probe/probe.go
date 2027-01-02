@@ -333,12 +333,13 @@ func ProbeMirrors(ctx context.Context, mirrors []string) (valid []string, errs m
 
 // ProbeMirrorsWithProxy preserves caller order so mirror priority remains stable.
 func ProbeMirrorsWithProxy(ctx context.Context, mirrors []string, runCfg *types.RuntimeConfig) (valid []string, errs map[string]error) {
-	valid, _, errs = ProbeMirrorSources(ctx, mirrors, runCfg, nil)
+	valid, _, errs = ProbeMirrorSources(ctx, mirrors, runCfg, nil, 0)
 	return valid, errs
 }
 
-// ProbeMirrorSources returns each source's own validator in addition to its availability.
-func ProbeMirrorSources(ctx context.Context, mirrors []string, runCfg *types.RuntimeConfig, pins types.SourceValidators) (valid []string, validators types.SourceValidators, errs map[string]error) {
+// ProbeMirrorSources checks range support and returns each mirror's own validator.
+// An expectedSize of zero checks availability only.
+func ProbeMirrorSources(ctx context.Context, mirrors []string, runCfg *types.RuntimeConfig, pins types.SourceValidators, expectedSize int64) (valid []string, validators types.SourceValidators, errs map[string]error) {
 	candidates := orderedUniqueMirrors(mirrors)
 	utils.Debug("Probing %d mirrors...", len(candidates))
 
@@ -346,7 +347,6 @@ func ProbeMirrorSources(ctx context.Context, mirrors []string, runCfg *types.Run
 	errs = make(map[string]error)
 
 	type mirrorProbeResult struct {
-		valid     bool
 		validator types.HTTPValidator
 		err       error
 	}
@@ -367,14 +367,15 @@ func ProbeMirrorSources(ctx context.Context, mirrors []string, runCfg *types.Run
 			result, err := ProbePinned(probeCtx, target, "", nil, runCfg, pins[target].IfRange)
 
 			outcome := mirrorProbeResult{}
-			if err != nil {
+			switch {
+			case err != nil:
 				outcome.err = err
-			} else {
+			case !result.SupportsRange:
+				outcome.err = fmt.Errorf("does not support ranges")
+			case expectedSize > 0 && result.FileSize != expectedSize:
+				outcome.err = fmt.Errorf("mirror size %d differs from primary size %d", result.FileSize, expectedSize)
+			default:
 				outcome.validator = result.Validator
-				outcome.valid = result.SupportsRange
-				if !result.SupportsRange {
-					outcome.err = fmt.Errorf("does not support ranges")
-				}
 			}
 			results[idx] = outcome
 		}(i, url)
@@ -383,14 +384,12 @@ func ProbeMirrorSources(ctx context.Context, mirrors []string, runCfg *types.Run
 	wg.Wait()
 
 	for i, target := range candidates {
-		if results[i].valid {
-			validators.Pin(target, results[i].validator)
-			valid = append(valid, target)
+		if err := results[i].err; err != nil {
+			errs[target] = err
 			continue
 		}
-		if results[i].err != nil {
-			errs[target] = results[i].err
-		}
+		validators.Pin(target, results[i].validator)
+		valid = append(valid, target)
 	}
 
 	utils.Debug("Mirror probing complete: %d valid, %d failed", len(valid), len(errs))

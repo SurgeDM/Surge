@@ -3,6 +3,7 @@ package scheduler
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -247,5 +248,45 @@ func TestPinnedRangeRejectsChangedSource(t *testing.T) {
 				t.Fatalf("file=%q err=%v", got, err)
 			}
 		})
+	}
+}
+
+func TestRejectDifferentSizeMirrorBeforeDispatch(t *testing.T) {
+	testutil.SetupStateDB(t)
+	dir := t.TempDir()
+	primary := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-3/4")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("safe"))
+	}))
+	defer primary.Close()
+	var probes atomic.Int32
+	mirror := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=0-0" {
+			t.Error("mismatched mirror received a worker request")
+		}
+		probes.Add(1)
+		w.Header().Set("ETag", `"other"`)
+		w.Header().Set("Content-Range", "bytes 0-0/5")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
+	}))
+	defer mirror.Close()
+	state := progress.New("mirror-size", 4)
+	cfg := types.DownloadRecord{
+		ID: "mirror-size", URL: primary.URL, Mirrors: []string{mirror.URL},
+		Filename: "file", OutputPath: dir, TotalSize: 4, SupportsRange: true,
+		ProgressState: state,
+		Artifact:      types.ArtifactPolicy{ExpectedSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("safe")))},
+	}
+	if err := os.WriteFile(filepath.Join(dir, "file")+types.IncompleteSuffix, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunDownload(t.Context(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	mirrors := state.GetMirrors()
+	if probes.Load() != 1 || len(mirrors) != 2 || mirrors[1].Active || !mirrors[1].Error || cfg.Validators[mirror.URL].IfRange != "" {
+		t.Fatalf("probes=%d mirrors=%+v validators=%v", probes.Load(), mirrors, cfg.Validators)
 	}
 }
