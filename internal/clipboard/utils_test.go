@@ -40,6 +40,17 @@ func TestParseCurl(t *testing.T) {
 			url:     "https://example.org/file.zip",
 			headers: map[string]string{"sec-ch-ua": `"Sample";v="123"`},
 		},
+		{
+			name: "stop at a shell terminator after the URL",
+			cmd:  `curl 'https://example.org/file.zip'; curl 'https://other.example/' -H 'X-Other: ignored'`,
+			url:  "https://example.org/file.zip",
+		},
+		{
+			name:    "keep separators inside quotes",
+			cmd:     `curl "https://example.org/a;b?x=1&y=2" -H 'X-Note: one;two'&& echo done`,
+			url:     "https://example.org/a;b?x=1&y=2",
+			headers: map[string]string{"X-Note": "one;two"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

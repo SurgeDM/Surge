@@ -47,6 +47,9 @@ func ParseCurl(text string) (string, map[string]string) {
 // nextCurlArg reads one argument without evaluating shell expressions.
 func nextCurlArg(args string) (string, string) {
 	args = strings.TrimLeft(args, " \t\r\n")
+	if args != "" && strings.ContainsRune(";|&", rune(args[0])) {
+		return "", ""
+	}
 	var word strings.Builder
 	var quote byte
 	for i := 0; i < len(args); i++ {
@@ -63,6 +66,9 @@ func nextCurlArg(args string) (string, string) {
 			word.WriteByte(args[i])
 		case quote != 0 && c == quote:
 			quote = 0
+			if i+1 < len(args) && strings.ContainsRune(";|&", rune(args[i+1])) {
+				return word.String(), ""
+			}
 		case quote != 0:
 			word.WriteByte(c)
 		case c == '\'' || c == '"':
