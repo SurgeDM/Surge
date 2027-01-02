@@ -108,8 +108,9 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 
 	// A crash before the first checkpoint leaves no tasks, even on a
 	// range-capable origin. Probe in the scheduled job so Resume stays quick.
-	verifyOnly := cfg.ErrorCode == types.Interrupted && cfg.Status == "verifying"
-	if cfg.ErrorCode == types.Interrupted && !verifyOnly {
+	recovering := cfg.ErrorCode == types.Interrupted || (cfg.IsResume && cfg.IsRecoveryCheckpoint())
+	verifyOnly := recovering && cfg.Status == "verifying"
+	if recovering && !verifyOnly {
 		result, err := probe.ProbeServerWithProxy(ctx, cfg.URL, finalFilename, cfg.Headers, cfg.Runtime)
 		if err != nil {
 			return fmt.Errorf("probe interrupted download: %w", err)
@@ -201,7 +202,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		}
 
 		if shouldFallbackToSingle(downloadErr) {
-			if cfg.ErrorCode == types.Interrupted && len(cfg.Tasks) > 0 {
+			if recovering && len(cfg.Tasks) > 0 {
 				return fmt.Errorf("server rejected recovery ranges, restart the download: %w", downloadErr)
 			}
 			utils.Debug("Concurrent download failed: %v - falling back to single-threaded", downloadErr)

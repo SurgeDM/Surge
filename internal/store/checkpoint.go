@@ -105,7 +105,7 @@ func (detail DetailState) validateCheckpoint(id string) error {
 // ValidateRecovery checks an interrupted transfer both at startup and again
 // at manual resume, since the working file can change while paused.
 func ValidateRecovery(entry, saved *types.DownloadRecord) error {
-	if entry.Status == "error" {
+	if entry.Status == "error" && entry.ErrorCode == types.Interrupted {
 		return errors.New(entry.Error)
 	}
 	if saved == nil && entry.Downloaded > 0 {

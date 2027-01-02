@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/SurgeDM/Surge/internal/progress"
+	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/testutil"
 	"github.com/SurgeDM/Surge/internal/types"
 )
@@ -21,10 +22,12 @@ func TestInterruptedTransferProbesBeforeChoosingStrategy(t *testing.T) {
 		size         int
 		rangeSupport bool
 		partial      bool
+		rejectWorker bool
 	}{
-		{"before first checkpoint", size, true, false},
-		{"new size", size + 1, true, true},
-		{"no longer supports ranges", size, false, true},
+		{"range rejected after retry", size, true, true, true},
+		{"before first checkpoint", size, true, false, false},
+		{"new size", size + 1, true, true, false},
+		{"no longer supports ranges", size, false, true, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := testutil.SetupStateDB(t)
@@ -47,6 +50,10 @@ func TestInterruptedTransferProbesBeforeChoosingStrategy(t *testing.T) {
 				}
 				if end > start {
 					ranges.Add(1)
+					if tt.rejectWorker {
+						w.WriteHeader(http.StatusOK)
+						return
+					}
 				}
 				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, tt.size))
 				w.Header().Set("Content-Length", fmt.Sprint(end-start+1))
@@ -62,12 +69,27 @@ func TestInterruptedTransferProbesBeforeChoosingStrategy(t *testing.T) {
 			if tt.partial {
 				cfg.Tasks = []types.Task{{Offset: 4, Length: size - 4}}
 			}
+			if tt.rejectWorker {
+				cfg.ErrorCode = ""
+				cfg.Status = "downloading"
+				cfg.Downloaded = 4
+				testutil.SeedMasterList(t, types.DownloadRecord{ID: cfg.ID, URL: cfg.URL, DestPath: dest, Status: "error"})
+				if err := store.SaveCheckpoint(&cfg); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(path, size); err != nil {
+					t.Fatal(err)
+				}
+			}
 			err := RunDownload(context.Background(), &cfg)
 			if tt.partial {
 				if err == nil {
 					t.Fatal("reused partial download with incompatible source")
 				}
-				if got, readErr := os.ReadFile(path); readErr != nil || string(got) != "keep" {
+				if tt.rejectWorker && ranges.Load() == 0 {
+					t.Fatal("expected a worker request after the retry probe")
+				}
+				if got, readErr := os.ReadFile(path); readErr != nil || len(got) < 4 || string(got[:4]) != "keep" {
 					t.Fatalf("lost working file: %v", readErr)
 				}
 			} else if err != nil || !cfg.SupportsRange || ranges.Load() < 2 {

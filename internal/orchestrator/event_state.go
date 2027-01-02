@@ -88,7 +88,7 @@ func persistPausedWithoutSnapshot(event types.DownloadEvent, existing *types.Dow
 	}
 	// A periodic checkpoint contains out-of-order writes. A scalar byte
 	// count cannot identify which gap the workers filled after that sync.
-	if saved.Status == "downloading" || saved.Status == "verifying" {
+	if saved.IsRecoveryCheckpoint() {
 		return
 	}
 	prevDownloaded := saved.Downloaded

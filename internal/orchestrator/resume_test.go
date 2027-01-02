@@ -312,3 +312,24 @@ func TestBuildResumeConfigInterrupted(t *testing.T) {
 		t.Fatalf("recovered %d/%d in %s", got, total, elapsed)
 	}
 }
+
+func TestRecoveryAfterTransientError(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(dest+types.IncompleteSuffix, []byte("keep...."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry := &types.DownloadRecord{
+		ID: "job", URL: "https://example.org/file", DestPath: dest, Status: "error", Error: "probe failed", TotalSize: 8,
+	}
+	saved := *entry
+	saved.Status = "downloading"
+	saved.Downloaded = 4
+	saved.Tasks = []types.Task{{Offset: 4, Length: 4}}
+	if err := store.ValidateRecovery(entry, &saved); err != nil {
+		t.Fatalf("transient failure prevented retry: %v", err)
+	}
+	cfg := buildResumeConfig(entry.ID, "", entry, &saved, config.DefaultSettings())
+	if !cfg.IsResume || !cfg.IsRecoveryCheckpoint() || !cfg.SupportsRange || len(cfg.Tasks) != 1 {
+		t.Fatal("failed probe lost range recovery state")
+	}
+}

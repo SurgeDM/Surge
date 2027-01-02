@@ -95,6 +95,12 @@ type DownloadRecord struct {
 	SupportsRange      bool                 `json:"-"`
 }
 
+// IsRecoveryCheckpoint identifies a live or fully synced crash snapshot.
+// A later network error can replace the history entry's interruption code.
+func (r *DownloadRecord) IsRecoveryCheckpoint() bool {
+	return r != nil && (r.Status == "downloading" || r.Status == "verifying")
+}
+
 // MasterList holds all tracked downloads.
 type MasterList struct {
 	Downloads []DownloadRecord `json:"downloads"`

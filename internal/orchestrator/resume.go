@@ -23,6 +23,9 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
 	if err != nil || saved == nil {
 		return
 	}
+	if saved.IsRecoveryCheckpoint() {
+		cfg.Status = saved.Status
+	}
 	if saved.TotalSize > 0 {
 		cfg.TotalSize = saved.TotalSize
 	}
@@ -97,7 +100,7 @@ func (mgr *LifecycleManager) resumeFromRecords(id string, entry, snapshot *types
 	if entry != nil && entry.Status == "completed" {
 		return types.ErrCompleted
 	}
-	if entry != nil && entry.ErrorCode == types.Interrupted {
+	if entry != nil && (entry.ErrorCode == types.Interrupted || snapshot.IsRecoveryCheckpoint()) {
 		if err := store.ValidateRecovery(entry, snapshot); err != nil {
 			return err
 		}
@@ -296,7 +299,7 @@ func buildResumeConfig(id, outputPath string, entry *types.DownloadRecord, saved
 			state.SetMirrors(mirrors)
 		}
 	}
-	if identity.ErrorCode == types.Interrupted {
+	if identity.ErrorCode == types.Interrupted || savedState.IsRecoveryCheckpoint() {
 		cfg.Status = snapshot.Status
 		cfg.TotalSize = cmp.Or(snapshot.TotalSize, identity.TotalSize)
 		if len(snapshot.Mirrors) == 0 {
