@@ -34,6 +34,8 @@ var (
 	// the user's quota has been exhausted. Retry is pointless.
 	ErrInsufficientDiskSpace = errors.New("insufficient disk space")
 
+	ErrFileIdentityChanged = errors.New("source changed or ignored If-Range, restart the download")
+	ErrInvalidContentRange = errors.New("invalid Content-Range header or response length")
 	// ErrWebpageDownloadBlocked indicates the probe identified a web page rather
 	// than a binary download and the user enabled block_webpage_downloads.
 	ErrWebpageDownloadBlocked = errors.New("webpage download blocked by settings")

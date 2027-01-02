@@ -42,9 +42,11 @@ type MasterState struct {
 // resume state. It retains only fields needed to reconstruct a paused download,
 // including request headers, while excluding runtime handles and output paths.
 type persistedDetailRecord struct {
-	Artifact        types.ArtifactPolicy
-	ErrorCode       string
-	ID              string
+	Artifact  types.ArtifactPolicy
+	ErrorCode string
+	ID        string
+	// Omit this optional intent from legacy v3 checksums.
+	PreviousURLHash string `json:",omitempty"`
 	URLHash         string
 	URL             string
 	Filename        string
@@ -68,6 +70,7 @@ type persistedDetailRecord struct {
 	RateLimitSet    bool
 	Workers         int
 	MinChunkSize    int64
+	Validators      types.SourceValidators `json:",omitempty"` // Preserve checksums of pre-validator checkpoints.
 	Headers         map[string]string
 }
 
@@ -103,6 +106,7 @@ func toPersistedDetail(state *types.DownloadRecord) *persistedDetailRecord {
 		RateLimitSet:    state.RateLimitSet,
 		Workers:         state.Workers,
 		MinChunkSize:    state.MinChunkSize,
+		Validators:      maps.Clone(state.Validators),
 		Headers:         maps.Clone(state.Headers),
 	}
 }
@@ -139,13 +143,15 @@ func fromPersistedDetail(state *persistedDetailRecord) *types.DownloadRecord {
 		RateLimitSet:    state.RateLimitSet,
 		Workers:         state.Workers,
 		MinChunkSize:    state.MinChunkSize,
+		Validators:      maps.Clone(state.Validators),
 		Headers:         maps.Clone(state.Headers),
 	}
 }
 
 type DetailState struct {
-	Version int
-	State   *persistedDetailRecord
+	Checksum [sha256.Size]byte
+	Version  int
+	State    *persistedDetailRecord
 }
 
 func URLHash(url string) string {
@@ -227,12 +233,8 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 		return types.ErrMoving
 	}
 
-	detailPath, err := getDetailPath(baseDir, state.ID)
-	if err != nil {
+	if err := writeDetailLocked(detail); err != nil {
 		return err
-	}
-	if err := atomicWrite(detailPath, detail); err != nil {
-		return fmt.Errorf("failed to write detail state: %w", err)
 	}
 
 	// Update the lightweight index (MasterList)
@@ -268,6 +270,17 @@ func SaveStateWithOptions(url string, destPath string, state *types.DownloadReco
 		utils.Debug("SaveState: ID %s not found in master list; call AddToMasterList first", state.ID)
 	}
 
+	return nil
+}
+
+func writeDetailLocked(detail DetailState) error {
+	detailPath, err := getDetailPath(baseDir, detail.State.ID)
+	if err != nil {
+		return err
+	}
+	if err := atomicWrite(detailPath, detail); err != nil {
+		return fmt.Errorf("failed to write detail state: %w", err)
+	}
 	return nil
 }
 
@@ -380,15 +393,31 @@ func loadStateByID(dir, id string) (*types.DownloadRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	var detail DetailState
-	if err := loadGob(path, &detail); err != nil {
-		return nil, fmt.Errorf("failed to load detail state: %w", err)
+	detail, err := readDetail(path, id)
+	if err != nil {
+		return nil, err
 	}
 	state := fromPersistedDetail(detail.State)
 	if state != nil && state.ChunkBitmap == nil {
 		state.ChunkBitmap = []byte{}
 	}
 	return state, nil
+}
+
+func readDetail(path, id string) (*DetailState, error) {
+	var detail DetailState
+	if err := loadGob(path, &detail); err != nil {
+		return nil, fmt.Errorf("failed to load detail state: %w", err)
+	}
+	if detail.Version > checkpointVersion || (detail.Version != checkpointVersion && detail.Checksum != [sha256.Size]byte{}) {
+		return nil, fmt.Errorf("unsupported download detail version %d", detail.Version)
+	}
+	if detail.Version == checkpointVersion {
+		if err := detail.validateCheckpoint(id); err != nil {
+			return nil, err
+		}
+	}
+	return &detail, nil
 }
 
 func LoadStates(ids []string) (map[string]*types.DownloadRecord, error) {
@@ -532,7 +561,11 @@ func DeleteTasks(id string) error {
 	if ds.State == nil {
 		return nil
 	}
-	ds.State.Tasks = []types.Task{}
+	// Completion retires the active, checksummed range record.
+	ds.Version = 2
+	ds.Checksum = [sha256.Size]byte{}
+	ds.State.Status = "completed"
+	ds.State.Tasks = nil
 	if err := atomicWrite(detailPath, ds); err != nil {
 		return fmt.Errorf("failed to clear tasks: %w", err)
 	}
@@ -556,8 +589,9 @@ func LoadMasterList() (*types.MasterList, error) {
 }
 
 func sanitizeMasterDownload(download *types.DownloadRecord) bool {
-	needsScrub := download.Headers != nil || download.ProgressState != nil || download.Runtime != nil ||
+	needsScrub := download.Validators != nil || download.Headers != nil || download.ProgressState != nil || download.Runtime != nil ||
 		download.IsResume || download.IsExplicitCategory || download.SupportsRange
+	download.Validators = nil
 	download.Headers = nil
 	download.ProgressCh = nil
 	download.ProgressState = nil
@@ -665,7 +699,7 @@ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
 	return saveMasterListLocked(list)
 }
 
-// InsertToMasterList saves a new download and its optional header snapshot.
+// InsertToMasterList saves a new download and its optional HTTP metadata.
 // readRate must only read the reservation's rate. Capture it under the same
 // lock as default-rate writes so a reload can update the record after insertion.
 func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRate func() (int64, bool)) error {
@@ -703,7 +737,7 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 	if err != nil {
 		return err
 	}
-	if len(entry.Headers) > 0 {
+	if len(entry.Headers) > 0 || len(entry.Validators) > 0 {
 		if err := ensureDirsLocked(); err != nil {
 			return err
 		}
@@ -711,7 +745,7 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 		detail.CreatedAt = time.Now().Unix()
 		detail.PausedAt = detail.CreatedAt
 		if err := atomicWriteContext(ctx, detailPath, DetailState{Version: 2, State: detail}); err != nil {
-			return fmt.Errorf("persist queued download headers: %w", err)
+			return fmt.Errorf("persist queued download metadata: %w", err)
 		}
 	} else if err := utils.RemoveFile(detailPath); err != nil {
 		// A prior removal may have committed without deleting the old checkpoint.
@@ -720,7 +754,7 @@ func InsertToMasterList(ctx context.Context, entry types.DownloadRecord, readRat
 
 	list.Downloads = append(list.Downloads, entry)
 	if err := saveMasterListContextLocked(ctx, list); err != nil {
-		if len(entry.Headers) > 0 {
+		if len(entry.Headers) > 0 || len(entry.Validators) > 0 {
 			if removeErr := os.Remove(detailPath); removeErr != nil {
 				return errors.Join(err, fmt.Errorf("remove uncommitted download detail: %w", removeErr))
 			}
@@ -842,19 +876,38 @@ func UpdateURL(id string, newURL string) error {
 	if err != nil {
 		return err
 	}
-	found := false
-	for i, e := range list.Downloads {
-		if e.ID == id {
-			list.Downloads[i].URL = newURL
-			list.Downloads[i].URLHash = URLHash(newURL)
-			found = true
-			break
+	for i := range list.Downloads {
+		entry := &list.Downloads[i]
+		if entry.ID != id {
+			continue
 		}
+		path, err := getDetailPath(baseDir, id)
+		if err != nil {
+			return err
+		}
+		detail, err := readDetail(path, id)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		previousHash := URLHash(entry.URL)
+		entry.URL, entry.URLHash = newURL, URLHash(newURL)
+		if detail == nil || detail.State == nil {
+			return saveMasterListLocked(list)
+		}
+
+		updated, err := detail.withURL(newURL, previousHash)
+		if err != nil {
+			return err
+		}
+		if err := atomicWrite(path, updated); err != nil {
+			return err
+		}
+		if err := saveMasterListLocked(list); err != nil {
+			return errors.Join(err, atomicWrite(path, detail))
+		}
+		return nil
 	}
-	if !found {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-	return saveMasterListLocked(list)
+	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
 }
 
 func ListAllDownloads() ([]types.DownloadRecord, error) {
@@ -945,28 +998,36 @@ func UpdateRateLimit(id string, rate int64) error {
 	return saveMasterListLocked(list)
 }
 
-// UpdateDefaultRateLimit updates the inherited rate limit of a download
-// only if the download does not have a user-set override.
-func UpdateDefaultRateLimit(id string, rate int64) error {
+// UpdateDefaultRateLimits persists inherited limits in one master-list write.
+// Admission may still be in progress, and an override may have been set since
+// the scheduler snapshot. Only update matching records that still inherit.
+func UpdateDefaultRateLimits(ids map[string]struct{}, rate int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	masterMu.Lock()
 	defer masterMu.Unlock()
-	if movingDownloads[id] {
-		return types.ErrMoving
-	}
+
 	list, err := loadMasterListUnlocked()
 	if err != nil {
 		return err
 	}
-	for i, e := range list.Downloads {
-		if e.ID == id {
-			if e.RateLimitSet {
-				return nil // user override takes precedence, no write needed
-			}
-			list.Downloads[i].RateLimit = rate
-			return saveMasterListLocked(list)
+	changed := false
+	for i := range list.Downloads {
+		entry := &list.Downloads[i]
+		if _, ok := ids[entry.ID]; !ok || entry.RateLimitSet || entry.RateLimit == rate {
+			continue
 		}
+		if movingDownloads[entry.ID] {
+			return fmt.Errorf("%w: %s", types.ErrMoving, entry.ID)
+		}
+		entry.RateLimit = rate
+		changed = true
 	}
-	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
+	if !changed {
+		return nil
+	}
+	return saveMasterListLocked(list)
 }
 
 // ClearRateLimit removes a download-specific rate limit override.
@@ -1005,11 +1066,61 @@ func NormalizeStaleDownloads() (int, error) {
 		return 0, err
 	}
 	count := 0
-	for i, e := range list.Downloads {
-		if e.Status == "downloading" {
-			list.Downloads[i].Status = "paused"
-			count++
+	for i := range list.Downloads {
+		entry := &list.Downloads[i]
+		active := entry.Status == "downloading" || entry.Status == "queued"
+		if !active && entry.Status != "paused" && entry.Status != "error" {
+			continue
 		}
+		saved, err := loadRecoveryDetail(entry)
+		if !active {
+			// Reconcile source changes without reclassifying paused or failed jobs.
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				utils.Debug("Recovery: cannot reconcile source for %s: %v", entry.ID, err)
+			}
+			continue
+		}
+		// The start event may still be in flight when a helper commits.
+		if entry.Status == "queued" && !saved.IsRecoveryCheckpoint() && (err == nil || errors.Is(err, os.ErrNotExist)) {
+			continue
+		}
+		entry.Status = "paused"
+		entry.ErrorCode = types.Interrupted
+		entry.Error = "Download interrupted. Resume manually."
+		count++
+
+		// A preallocated file can be full-sized before the first write.
+		// Only the per-download detail identifies recoverable bytes.
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			entry.Status = "error"
+			entry.Error = "Cannot read recovery data. Restart the download."
+			continue
+		}
+		if recoverPublished(entry, saved) {
+			continue
+		}
+		if err := ValidateRecovery(entry, saved); err != nil {
+			entry.Status = "error"
+			entry.Error = err.Error()
+			continue
+		}
+		if saved == nil || (len(saved.Tasks) == 0 && saved.Status != "verifying") {
+			entry.Downloaded = 0
+			continue
+		}
+		// A crash before the first checkpoint can leave a pause snapshot.
+		// Keep recovery active even if a failed probe replaces the history code.
+		if !saved.IsRecoveryCheckpoint() {
+			saved.Status = "downloading"
+			if err := writeDetailLocked(DetailState{Version: 2, State: toPersistedDetail(saved)}); err != nil {
+				entry.Status = "error"
+				entry.Error = "Cannot save recovery data: " + err.Error()
+				continue
+			}
+		}
+		entry.Downloaded = saved.Downloaded
+		entry.TotalSize = saved.TotalSize
+		entry.TimeTaken = saved.Elapsed / int64(time.Millisecond)
 	}
 	if count > 0 {
 		err = saveMasterListLocked(list)
@@ -1051,7 +1162,11 @@ func ValidateIntegrity() (int, error) {
 
 		surgePath := e.DestPath + types.IncompleteSuffix
 
-		// Check if .surge file exists
+		// Preserve an interrupted entry so the user can see why recovery failed.
+		if e.ErrorCode == types.Interrupted {
+			out = append(out, e)
+			continue
+		}
 		_, statErr := os.Stat(surgePath)
 		if os.IsNotExist(statErr) {
 			// File missing - remove orphaned DB entry

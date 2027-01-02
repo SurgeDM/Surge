@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -125,6 +126,7 @@ func TestSaveState_PersistsHeadersOnlyInDetailState(t *testing.T) {
 	destPath := filepath.Join(tmpDir, "file.zip")
 	state := &types.DownloadRecord{
 		ID:            "headers-detail-id",
+		Validators:    types.SourceValidators{url: {ETag: `"v1"`, IfRange: `"v1"`}},
 		URL:           url,
 		DestPath:      destPath,
 		Filename:      "file.zip",
@@ -149,6 +151,9 @@ func TestSaveState_PersistsHeadersOnlyInDetailState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadState failed: %v", err)
 	}
+	if loaded.Validators[url] != state.Validators[url] {
+		t.Fatal("lost source validator")
+	}
 	if got := loaded.Headers["Cookie"]; got != "session=secret" {
 		t.Errorf("persisted Cookie = %q, want original value", got)
 	}
@@ -163,7 +168,7 @@ func TestSaveState_PersistsHeadersOnlyInDetailState(t *testing.T) {
 	if err != nil || master == nil {
 		t.Fatalf("GetDownload failed: %v", err)
 	}
-	if master.Headers != nil || master.ProgressState != nil || master.Runtime != nil {
+	if master.Validators != nil || master.Headers != nil || master.ProgressState != nil || master.Runtime != nil {
 		t.Error("credentials or runtime fields leaked into master state")
 	}
 }
@@ -1209,11 +1214,38 @@ func TestValidateIntegrity_SkipsLegacyInvalidID(t *testing.T) {
 	}
 }
 
+func TestUpdateDefaultRateLimitsCommitsTogetherAndHonorsOverrides(t *testing.T) {
+	setupTestDB(t)
+	for _, id := range []string{"first", "second", "override", "inactive"} {
+		if err := AddToMasterList(types.DownloadRecord{ID: id, RateLimit: 512, RateLimitSet: id == "override"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := map[string]struct{}{"first": {}, "second": {}, "override": {}, "removed": {}}
+	movingDownloads["second"] = true
+	err := UpdateDefaultRateLimits(ids, 1024)
+	delete(movingDownloads, "second")
+	if !errors.Is(err, types.ErrMoving) {
+		t.Fatalf("expected move conflict, got %v", err)
+	}
+	if first, err := GetDownload("first"); err != nil || first == nil || first.RateLimit != 512 {
+		t.Fatalf("partial batch persisted: %+v, %v", first, err)
+	}
+	if err := UpdateDefaultRateLimits(ids, 1024); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]int64{"first": 1024, "second": 1024, "override": 512, "inactive": 512} {
+		if got, err := GetDownload(id); err != nil || got == nil || got.RateLimit != want {
+			t.Fatalf("rate for %s: %+v, %v, want %d", id, got, err, want)
+		}
+	}
+}
+
 func TestInsertToMasterList_SerializesRateCaptureWithDefaultWrites(t *testing.T) {
 	setupTestDB(t)
 	const id = "reservation"
-	if err := UpdateDefaultRateLimit(id, 8192); !errors.Is(err, types.ErrNotFound) {
-		t.Fatalf("update before admission returned %v, want ErrNotFound", err)
+	if err := UpdateDefaultRateLimits(map[string]struct{}{id: {}}, 8192); err != nil {
+		t.Fatalf("update before admission: %v", err)
 	}
 	if err := InsertToMasterList(context.Background(), types.DownloadRecord{
 		ID: id, Status: "queued", RateLimit: 4096,
@@ -1322,16 +1354,21 @@ func TestAvgSpeedPersistence(t *testing.T) {
 }
 
 func TestNormalizeStaleDownloads(t *testing.T) {
-	setupTestDB(t)
+	dir := setupTestDB(t)
 
 	entries := []types.DownloadRecord{
-		{ID: "stale-1", URL: "https://a.com/1", DestPath: "/tmp/1", Status: "downloading"},
-		{ID: "stale-2", URL: "https://a.com/2", DestPath: "/tmp/2", Status: "downloading"},
+		{ID: "stale-1", URL: "https://a.com/1", DestPath: filepath.Join(dir, "1"), Status: "downloading"},
+		{ID: "stale-2", URL: "https://a.com/2", DestPath: filepath.Join(dir, "2"), Status: "downloading"},
 		{ID: "ok-3", URL: "https://a.com/3", DestPath: "/tmp/3", Status: "paused"},
 		{ID: "ok-4", URL: "https://a.com/4", DestPath: "/tmp/4", Status: "completed"},
 		{ID: "ok-5", URL: "https://a.com/5", DestPath: "/tmp/5", Status: "queued"},
 	}
 	for _, e := range entries {
+		if e.Status == "downloading" {
+			if err := os.WriteFile(e.DestPath+types.IncompleteSuffix, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := AddToMasterList(e); err != nil {
 			t.Fatalf("AddToMasterList failed: %v", err)
 		}
@@ -2043,5 +2080,15 @@ func TestStateLookupsLeaveHistoryUntouched(t *testing.T) {
 	}
 	if !info.ModTime().Equal(wantTime) {
 		t.Fatalf("read rewrote history: mtime %v", info.ModTime())
+	}
+}
+
+func TestLegacyCheckpointChecksumOmitsAbsentValidators(t *testing.T) {
+	data, err := json.Marshal(toPersistedDetail(&types.DownloadRecord{ID: "legacy"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte(`"Validators"`)) {
+		t.Fatal("empty validators change legacy checkpoint checksum input")
 	}
 }

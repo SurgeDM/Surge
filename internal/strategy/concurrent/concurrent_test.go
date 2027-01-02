@@ -409,38 +409,74 @@ func TestConcurrentDownloader_PauseAtCompletionFinalizesAsCompleted(t *testing.T
 	defer cleanup()
 
 	fileSize := int64(256 * utils.KiB)
-	server := testutil.NewMockServerT(t,
-		testutil.WithFileSize(fileSize),
-		testutil.WithRangeSupport(true),
-	)
+	workerCanceled := make(chan struct{})
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", fileSize/2, fileSize-1, fileSize))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, fileSize/2))
+		// Keep the response open so cancellation is observable at the origin.
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(workerCanceled)
+	}))
 	defer server.Close()
 
 	destPath := filepath.Join(tmpDir, "pause_completion_test.bin")
 	progressState := progress.New("pause-complete-test", fileSize)
-	progressState.Pause()
+
 	runtime := &types.RuntimeConfig{
-		MaxConnectionsPerDownload: 4,
-		MinChunkSize:              32 * utils.KiB,
+		Workers:      1,
+		MinChunkSize: 32 * utils.KiB,
 	}
 	downloader := NewConcurrentDownloader("pause-complete-id", nil, progressState, runtime)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Pre-create incomplete file (simulating processing layer)
-	if f, err := os.Create(destPath + ".surge"); err == nil {
-		_ = f.Close()
+	// Resume a partial file so even a fast completion needs a durable
+	// verification checkpoint. Pause only once the final write succeeds.
+	path := destPath + types.IncompleteSuffix
+	if err := os.WriteFile(path, make([]byte, fileSize), 0600); err != nil {
+		t.Fatal(err)
+	}
+	job := types.DownloadRecord{
+		ID: downloader.ID, URL: server.URL, DestPath: destPath, Status: "downloading", TotalSize: fileSize,
+	}
+	testutil.SeedMasterList(t, job)
+	job.Downloaded = fileSize / 2
+	job.Tasks = []types.Task{{Offset: job.Downloaded, Length: fileSize - job.Downloaded}}
+	if err := store.SaveCheckpoint(t.Context(), &job); err != nil {
+		t.Fatal(err)
 	}
 
-	err := downloader.Download(ctx, server.URL(), nil, nil, destPath, fileSize)
+	original := writeAtFn
+	defer func() { writeAtFn = original }()
+	writeAtFn = func(file *os.File, data []byte, offset int64) (int, error) {
+		n, err := original(file, data, offset)
+		if err == nil && offset+int64(n) == fileSize {
+			progressState.Pause()
+		}
+		return n, err
+	}
+
+	err := downloader.Download(ctx, server.URL, nil, nil, destPath, fileSize)
 	if err != nil {
 		t.Fatalf("Download failed: %v", err)
+	}
+	select {
+	case <-workerCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("completion-boundary pause did not cancel the active request")
 	}
 	if progressState.IsPaused() {
 		t.Fatal("progress state should be resumed after completion-boundary pause handling")
 	}
 	if err := testutil.VerifyFileSize(destPath+types.IncompleteSuffix, fileSize); err != nil {
 		t.Fatal(err)
+	}
+	saved, err := store.LoadStateByID(downloader.ID)
+	if err != nil || saved == nil || saved.Status != "verifying" || saved.Downloaded != fileSize || len(saved.Tasks) != 0 {
+		t.Fatalf("completion-boundary checkpoint = %+v, %v", saved, err)
 	}
 }
 
@@ -738,14 +774,16 @@ func TestConcurrentDownloader_Download_BootstrapSize(t *testing.T) {
 	expectedSize := int64(1024)
 	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("ETag", `"bootstrap"`)
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", expectedSize))
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write([]byte("x"))
 			return
 		}
-		// Subsequent chunk requests
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(make([]byte, 1024))
+		if got := r.Header.Get("If-Range"); got != `"bootstrap"` {
+			t.Errorf("If-Range = %q", got)
+		}
+		serveRequestedRange(w, r, expectedSize)
 	}))
 	defer server.Close()
 

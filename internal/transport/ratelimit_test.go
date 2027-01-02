@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/types"
@@ -293,22 +294,33 @@ func TestHostRateLimiter_PenalizeNegativeRetryAfter(t *testing.T) {
 }
 
 func TestHostRateLimiter_CleanupRemovesExpired(t *testing.T) {
-	h := NewHostRateLimiter()
-	now := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		h := NewHostRateLimiter()
+		now := time.Now()
+		h.Penalize("expired", time.Second, true, now)
+		h.Penalize("cooling", time.Hour, true, now)
+		h.ReportProgressBytes("idle", 1)
+		release, err := h.AcquireRequest(t.Context(), "active", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
 
-	h.Penalize("old.example.com", 1*time.Second, true, now)
-
-	h.Penalize("new.example.com", 10*time.Second, true, now.Add(types.RateLimitPenaltyDecay+2*time.Second))
-
-	bu := h.BlockedUntil("old.example.com", now.Add(types.RateLimitPenaltyDecay+3*time.Second))
-	if !bu.IsZero() {
-		t.Fatal("expected old host to be cleaned up after decay window + expiry")
-	}
-
-	bu2 := h.BlockedUntil("new.example.com", now.Add(types.RateLimitPenaltyDecay+3*time.Second))
-	if bu2.IsZero() {
-		t.Fatal("expected new host to still exist")
-	}
+		time.Sleep(29 * time.Minute)
+		h.ReportProgressBytes("recent", 1)
+		time.Sleep(6 * time.Minute)
+		h.ReportProgressBytes("new", 1)
+		for _, host := range []string{"idle", "expired"} {
+			if h.hosts[host] != nil {
+				t.Errorf("retained idle host %q", host)
+			}
+		}
+		for _, host := range []string{"active", "cooling", "recent", "new"} {
+			if h.hosts[host] == nil {
+				t.Errorf("lost host %q", host)
+			}
+		}
+	})
 }
 
 func TestHostRateLimiter_PenaltyDecayResetsConsecutive(t *testing.T) {

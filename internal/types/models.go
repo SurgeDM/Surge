@@ -31,6 +31,34 @@ func (t *Task) GobDecode(data []byte) error {
 	return nil
 }
 
+// Interrupted distinguishes crash recovery from a deliberate pause. Reusing
+// partial bytes after a crash requires an explicit resume.
+const Interrupted = "interrupted"
+
+// HTTPValidator retains the original metadata and the selected strong
+// validator, if any, for one source URL.
+type HTTPValidator struct {
+	ETag         string
+	LastModified string
+	IfRange      string
+}
+
+// SourceValidators is populated before dispatch and read-only for workers.
+type SourceValidators map[string]HTTPValidator
+
+// Pin preserves the first validator across retries and renewed probes.
+func (v *SourceValidators) Pin(url string, validator HTTPValidator) {
+	if validator == (HTTPValidator{}) {
+		return
+	}
+	if *v == nil {
+		*v = make(SourceValidators)
+	}
+	if _, exists := (*v)[url]; !exists {
+		(*v)[url] = validator
+	}
+}
+
 // DownloadRecord is the canonical representation of a download's static configuration,
 // persistent state, and runtime options. It replaces DownloadState, DownloadEntry, and DownloadConfig.
 type DownloadRecord struct {
@@ -69,11 +97,12 @@ type DownloadRecord struct {
 	FileHash        string `json:"file_hash,omitempty"`
 
 	// Configuration Options (Persistent)
-	Mirrors      []string `json:"mirrors,omitempty"`
-	RateLimit    int64    `json:"rate_limit,omitempty"`
-	RateLimitSet bool     `json:"rate_limit_set,omitempty"`
-	Workers      int      `json:"workers,omitempty"`
-	MinChunkSize int64    `json:"min_chunk_size,omitempty"`
+	Validators   SourceValidators `json:"-"`
+	Mirrors      []string         `json:"mirrors,omitempty"`
+	RateLimit    int64            `json:"rate_limit,omitempty"`
+	RateLimitSet bool             `json:"rate_limit_set,omitempty"`
+	Workers      int              `json:"workers,omitempty"`
+	MinChunkSize int64            `json:"min_chunk_size,omitempty"`
 
 	// Execution & Throttle State (Transient across retries)
 	ThrottleEpisodeStart time.Time `json:"-"`
@@ -89,6 +118,12 @@ type DownloadRecord struct {
 	Limiter            ByteLimiter          `json:"-"`
 	IsExplicitCategory bool                 `json:"-"`
 	SupportsRange      bool                 `json:"-"`
+}
+
+// IsRecoveryCheckpoint identifies a live or fully synced crash snapshot.
+// A later network error can replace the history entry's interruption code.
+func (r *DownloadRecord) IsRecoveryCheckpoint() bool {
+	return r != nil && (r.Status == "downloading" || r.Status == "verifying")
 }
 
 // MasterList holds all tracked downloads.

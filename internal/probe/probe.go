@@ -33,6 +33,7 @@ var ErrProbeRequestCreation = errors.New("failed to create probe request")
 
 // ProbeResult contains all metadata from server probe
 type ProbeResult struct {
+	Validator        types.HTTPValidator
 	FileSize         int64
 	SupportsRange    bool
 	Filename         string
@@ -40,9 +41,6 @@ type ProbeResult struct {
 	ContentType      string
 	Warning          string
 }
-
-// probeHeadersContextKey is used to pass custom headers to the HTTP client's CheckRedirect function
-type probeHeadersContextKey struct{}
 
 // ProbeServer is the convenience entry point for callers that already hold a
 // runtime config snapshot. For backwards compatibility, passing nil will use
@@ -104,6 +102,15 @@ func ProbeServerWithProxy(ctx context.Context, rawurl string, filenameHint strin
 // ProbeServerWithLimit uses a permit only while probing, after acquiring the host slot.
 // A nil permits channel disables the global limit.
 func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint string, headers map[string]string, runCfg *types.RuntimeConfig, permits chan struct{}) (*ProbeResult, error) {
+	return probeServer(ctx, rawurl, filenameHint, headers, runCfg, permits, "")
+}
+
+// ProbePinned reuses the existing recovery probe with a saved condition.
+func ProbePinned(ctx context.Context, rawurl, filenameHint string, headers map[string]string, runCfg *types.RuntimeConfig, pin string) (*ProbeResult, error) {
+	return probeServer(ctx, rawurl, filenameHint, headers, runCfg, nil, pin)
+}
+
+func probeServer(ctx context.Context, rawurl, filenameHint string, headers map[string]string, runCfg *types.RuntimeConfig, permits chan struct{}, pin string) (*ProbeResult, error) {
 	utils.Debug("Probing server host: %s", utils.URLHostForLog(rawurl))
 
 	// Sequentialize probes to the same host to prevent rate limiting (e.g., Google Drive).
@@ -120,13 +127,6 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			return nil, fmt.Errorf("probe aborted while waiting for a permit: %w", ctx.Err())
 		}
 	}
-
-	// Embed custom headers in context so CheckRedirect can use them
-	if headers != nil {
-		ctx = context.WithValue(ctx, probeHeadersContextKey{}, headers)
-	}
-
-	var resp *http.Response
 
 	var proxyURL, customDNS string
 	if runCfg != nil {
@@ -149,8 +149,6 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			return nil
 		},
 	}
-
-	var finalCancel context.CancelFunc
 
 	for attempt := range 3 {
 		if ctx.Err() != nil {
@@ -181,6 +179,8 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			break
 		}
 
+		var resp *http.Response
+		transport.SetIfRange(req, pin)
 		resp, err = client.Do(req)
 
 		// Some origins reject ranged probes outright; a second request without Range
@@ -199,22 +199,31 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 			resp, err = client.Do(reqNoRange)
 		}
 
-		if err == nil {
-			finalCancel = cancel
-			break
+		if err != nil {
+			cancel()
+			continue
 		}
 
-		cancel()
+		defer cancel()
+		if err := transport.CheckIfRange(resp, pin); err != nil {
+			_ = resp.Body.Close()
+			return nil, err
+		}
+		result, err := readProbeResponse(resp, rawurl, filenameHint)
+		if err != nil {
+			return nil, err
+		}
+		// A body timeout can leave usable metadata. Honor caller cancellation even then.
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("probe aborted while reading response: %w", err)
+		}
+		return result, nil
 	}
 
-	if err != nil {
-		return nil, fmt.Errorf("probe request failed after retries: %w", err)
-	}
+	return nil, fmt.Errorf("probe request failed after retries: %w", err)
+}
 
-	if finalCancel != nil {
-		defer finalCancel()
-	}
-
+func readProbeResponse(resp *http.Response, rawurl, filenameHint string) (*ProbeResult, error) {
 	defer func() {
 		// Only drain a small amount of data (32KB) to allow connection reuse for small responses (e.g., 206 Partial Content).
 		// For large responses (e.g., 200 OK), reading the whole file into discard takes too long.
@@ -229,17 +238,13 @@ func ProbeServerWithLimit(ctx context.Context, rawurl string, filenameHint strin
 	// downloader must fall back to a single sequential stream.
 	switch resp.StatusCode {
 	case http.StatusPartialContent: // 206
-		result.SupportsRange = true
-		contentRange := resp.Header.Get("Content-Range")
-		utils.Debug("Content-Range header: %s", contentRange)
-		if contentRange != "" {
-			if idx := strings.LastIndex(contentRange, "/"); idx != -1 {
-				sizeStr := contentRange[idx+1:]
-				if sizeStr != "*" {
-					result.FileSize, _ = strconv.ParseInt(sizeStr, 10, 64)
-				}
-			}
+		size, _, err := transport.ValidateContentRange(resp, 0, 0, 0)
+		if err != nil {
+			return nil, err
 		}
+		result.Validator = transport.HTTPValidator(resp.Header)
+		result.SupportsRange = true
+		result.FileSize = size
 		utils.Debug("Range supported, file size: %d", result.FileSize)
 
 	case http.StatusOK: // 200 - server ignores Range header
@@ -315,17 +320,9 @@ func newProbeRequest(ctx context.Context, rawurl string, headers map[string]stri
 	if err != nil {
 		return nil, err
 	}
-	applyProbeHeaders(req, headers, runCfg, includeRange)
-	return req, nil
-}
-
-func applyProbeHeaders(req *http.Request, headers map[string]string, runCfg *types.RuntimeConfig, includeRange bool) {
-	if req == nil {
-		return
-	}
 
 	for key, val := range headers {
-		if strings.EqualFold(key, "Range") || strings.EqualFold(key, "Accept-Encoding") {
+		if strings.EqualFold(key, "If-Range") || strings.EqualFold(key, "Range") || strings.EqualFold(key, "Accept-Encoding") {
 			continue
 		}
 		req.Header.Set(key, val)
@@ -340,6 +337,7 @@ func applyProbeHeaders(req *http.Request, headers map[string]string, runCfg *typ
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", runCfg.GetUserAgent())
 	}
+	return req, nil
 }
 
 // ProbeMirrors is the convenience wrapper for callers that need mirror probing
@@ -350,6 +348,12 @@ func ProbeMirrors(ctx context.Context, mirrors []string) (valid []string, errs m
 
 // ProbeMirrorsWithProxy preserves caller order so mirror priority remains stable.
 func ProbeMirrorsWithProxy(ctx context.Context, mirrors []string, runCfg *types.RuntimeConfig) (valid []string, errs map[string]error) {
+	valid, _, errs = ProbeMirrorSources(ctx, mirrors, runCfg, nil)
+	return valid, errs
+}
+
+// ProbeMirrorSources returns each source's own validator in addition to its availability.
+func ProbeMirrorSources(ctx context.Context, mirrors []string, runCfg *types.RuntimeConfig, pins types.SourceValidators) (valid []string, validators types.SourceValidators, errs map[string]error) {
 	candidates := orderedUniqueMirrors(mirrors)
 	utils.Debug("Probing %d mirrors...", len(candidates))
 
@@ -357,8 +361,9 @@ func ProbeMirrorsWithProxy(ctx context.Context, mirrors []string, runCfg *types.
 	errs = make(map[string]error)
 
 	type mirrorProbeResult struct {
-		valid bool
-		err   error
+		valid     bool
+		validator types.HTTPValidator
+		err       error
 	}
 
 	results := make([]mirrorProbeResult, len(candidates))
@@ -374,12 +379,13 @@ func ProbeMirrorsWithProxy(ctx context.Context, mirrors []string, runCfg *types.
 			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 
-			result, err := ProbeServerWithProxy(probeCtx, target, "", nil, runCfg)
+			result, err := ProbePinned(probeCtx, target, "", nil, runCfg, pins[target].IfRange)
 
 			outcome := mirrorProbeResult{}
 			if err != nil {
 				outcome.err = err
 			} else {
+				outcome.validator = result.Validator
 				outcome.valid = result.SupportsRange
 				if !result.SupportsRange {
 					outcome.err = fmt.Errorf("does not support ranges")
@@ -393,6 +399,7 @@ func ProbeMirrorsWithProxy(ctx context.Context, mirrors []string, runCfg *types.
 
 	for i, target := range candidates {
 		if results[i].valid {
+			validators.Pin(target, results[i].validator)
 			valid = append(valid, target)
 			continue
 		}
@@ -402,7 +409,7 @@ func ProbeMirrorsWithProxy(ctx context.Context, mirrors []string, runCfg *types.
 	}
 
 	utils.Debug("Mirror probing complete: %d valid, %d failed", len(valid), len(errs))
-	return valid, errs
+	return valid, validators, errs
 }
 
 func orderedUniqueMirrors(mirrors []string) []string {

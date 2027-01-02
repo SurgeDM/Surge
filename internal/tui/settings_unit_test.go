@@ -1,9 +1,11 @@
 package tui
 
 import (
+	"errors"
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/config"
 )
 
@@ -234,5 +236,33 @@ func TestSetSpeedLimitValue_AllowsInheritedDownloadRateLimit(t *testing.T) {
 		if err := m.setSpeedLimitValue("dl:test-id", value); err != nil {
 			t.Fatalf("setSpeedLimitValue rejected %q for dl: key: %v", value, err)
 		}
+	}
+}
+
+func TestSettingsTokenCopyFailureAndRetry(t *testing.T) {
+	m := confirmationSettingsModel(t, "Extension", "auth_token")
+	previousToken, previousWrite := authTokenCache, writeClipboard
+	t.Cleanup(func() { authTokenCache, writeClipboard = previousToken, previousWrite })
+	authTokenCache = "test-token"
+	writeClipboard = func(string) error { return errors.New("clipboard unavailable") }
+	m.ExtensionTokenCopied = true // A previous success flash may still be visible.
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+
+	updated, cmd := m.updateSettings(enter)
+	m = updated.(RootModel)
+	if m.ExtensionTokenCopied || m.settingsError == "" || cmd != nil {
+		t.Fatalf("failed copy: copied=%v, error=%q, scheduled=%t", m.ExtensionTokenCopied, m.settingsError, cmd != nil)
+	}
+
+	writeClipboard = func(value string) error {
+		if value != authTokenCache {
+			t.Error("unexpected clipboard content")
+		}
+		return nil
+	}
+	updated, cmd = m.updateSettings(enter)
+	m = updated.(RootModel)
+	if !m.ExtensionTokenCopied || m.settingsError != "" || cmd == nil {
+		t.Fatalf("retry: copied=%v, error=%q, scheduled=%t", m.ExtensionTokenCopied, m.settingsError, cmd != nil)
 	}
 }

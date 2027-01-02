@@ -23,8 +23,14 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
 	if err != nil || saved == nil {
 		return
 	}
+	if saved.IsRecoveryCheckpoint() {
+		cfg.Status = saved.Status
+	}
 	if saved.TotalSize > 0 {
 		cfg.TotalSize = saved.TotalSize
+	}
+	if len(saved.Validators) > 0 {
+		cfg.Validators = maps.Clone(saved.Validators)
 	}
 	if len(saved.Tasks) > 0 {
 		cfg.SupportsRange = true
@@ -96,6 +102,11 @@ func (mgr *LifecycleManager) resumeFromRecords(id string, entry, snapshot *types
 	}
 	if entry != nil && entry.Status == "completed" {
 		return types.ErrCompleted
+	}
+	if entry != nil && (entry.ErrorCode == types.Interrupted || snapshot.IsRecoveryCheckpoint()) {
+		if err := store.ValidateRecovery(entry, snapshot); err != nil {
+			return err
+		}
 	}
 	outputPath := cmp.Or(config.Resolve[string](settings.General.DefaultDownloadDir), ".")
 	cfg := buildResumeConfig(id, outputPath, entry, snapshot, settings)
@@ -195,9 +206,9 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 	removalVersion := mgr.removalVersion.Load()
 	states, _ := store.LoadStates(coldIDs)
 
-	downloads, mErr := store.ListAllDownloads()
+	downloads, masterErr := store.ListAllDownloads()
 	var masterMap map[string]*types.DownloadRecord
-	if mErr == nil {
+	if masterErr == nil {
 		masterMap = make(map[string]*types.DownloadRecord, len(downloads))
 		for i := range downloads {
 			e := &downloads[i]
@@ -212,6 +223,9 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 			// A removal may have finished since the batch snapshot was loaded.
 			if removalVersion != mgr.removalVersion.Load() {
 				err = mgr.resumeFromStore(id, settings)
+			} else if masterErr != nil && states[id] == nil {
+				// Without a detail snapshot, only a successful index read can establish absence.
+				err = masterErr
 			} else {
 				err = mgr.resumeFromRecords(id, masterMap[id], states[id], settings)
 			}
@@ -261,6 +275,7 @@ func buildResumeConfig(id, outputPath string, entry *types.DownloadRecord, saved
 		Filename:      identity.Filename,
 		TotalSize:     identity.TotalSize,
 		IsResume:      true,
+		ErrorCode:     identity.ErrorCode,
 		ProgressState: state,
 		Runtime:       runtime,
 		RateLimit:     rateLimit,
@@ -269,6 +284,7 @@ func buildResumeConfig(id, outputPath string, entry *types.DownloadRecord, saved
 	if savedState == nil {
 		cfg.Mirrors = []string{identity.URL}
 	} else {
+		cfg.Validators = maps.Clone(savedState.Validators)
 		cfg.Headers = maps.Clone(savedState.Headers)
 		cfg.SupportsRange = len(savedState.Tasks) > 0
 		cfg.Tasks = savedState.Tasks
@@ -285,6 +301,13 @@ func buildResumeConfig(id, outputPath string, entry *types.DownloadRecord, saved
 			}
 			cfg.Mirrors = append([]string(nil), savedState.Mirrors...)
 			state.SetMirrors(mirrors)
+		}
+	}
+	if identity.ErrorCode == types.Interrupted || savedState.IsRecoveryCheckpoint() {
+		cfg.Status = snapshot.Status
+		cfg.TotalSize = cmp.Or(snapshot.TotalSize, identity.TotalSize)
+		if len(snapshot.Mirrors) == 0 {
+			cfg.Mirrors = append([]string(nil), identity.Mirrors...)
 		}
 	}
 	if entry != nil && entry.Artifact != (types.ArtifactPolicy{}) {

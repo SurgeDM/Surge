@@ -166,3 +166,11 @@ func TestAutoResume_Disabled(t *testing.T) {
 		t.Error("Paused download was not loaded into the model")
 	}
 }
+
+func TestInterruptedDownloadRequiresExplicitResume(t *testing.T) {
+	st := types.DownloadStatus{ID: "interrupted", Status: "paused", ErrorCode: types.Interrupted, TotalSize: 100, Downloaded: 45, Progress: 45}
+	item := downloadModelFromStatus(st, true)
+	if !item.paused || item.resuming || item.phase != types.Interrupted || item.Downloaded != 45 {
+		t.Fatal("interrupted job lost progress or resumed automatically")
+	}
+}

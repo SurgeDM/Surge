@@ -280,6 +280,8 @@ func TestUpdate_PauseResumeEventsNormalizeFlags(t *testing.T) {
 		t.Fatalf("Expected paused=true and others false after DownloadPausedMsg, got paused=%v pausing=%v resuming=%v", d.paused, d.pausing, d.resuming)
 	}
 
+	// An explicit pause can follow resume before any progress event.
+	d.phase = types.Interrupted
 	updated, _ = m2.Update(types.DownloadEvent{
 		Type:       types.EventResumed,
 		DownloadID: "id-1",
@@ -287,8 +289,16 @@ func TestUpdate_PauseResumeEventsNormalizeFlags(t *testing.T) {
 	})
 	m3 := updated.(RootModel)
 	d = m3.downloads[0]
+	if d.phase == types.Interrupted {
+		t.Fatal("resumed transfer still displays Interrupted")
+	}
 	if d.paused || d.pausing || !d.resuming {
 		t.Fatalf("Expected paused/pausing cleared and resuming=true after DownloadResumedMsg, got paused=%v pausing=%v resuming=%v", d.paused, d.pausing, d.resuming)
+	}
+	updated, _ = m3.Update(types.DownloadEvent{Type: types.EventPaused, DownloadID: d.ID})
+	d = updated.(RootModel).downloads[0]
+	if !d.paused || d.phase == types.Interrupted {
+		t.Fatal("explicit pause before progress displayed an interruption")
 	}
 }
 

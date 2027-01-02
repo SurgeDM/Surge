@@ -100,8 +100,8 @@ func DetermineFilename(rawurl string, resp *http.Response) (string, io.Reader, e
 		if end <= len(header) {
 			zipName := string(header[start:end])
 			if zipName != "" {
-				filename = filepath.Base(zipName)
-				Debug("ZIP internal filename: %s", zipName)
+				filename = sanitizeFilename(zipName)
+				Debug("ZIP internal filename: %q", zipName)
 			}
 		}
 	}

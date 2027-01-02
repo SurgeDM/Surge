@@ -35,9 +35,10 @@ type hostPenalty struct {
 }
 
 type HostRateLimiter struct {
-	mu      sync.Mutex
-	hosts   map[string]*hostPenalty
-	changed chan struct{}
+	mu          sync.Mutex
+	hosts       map[string]*hostPenalty
+	changed     chan struct{}
+	nextCleanup time.Time
 }
 
 func NewHostRateLimiter() *HostRateLimiter {
@@ -52,6 +53,16 @@ func (h *HostRateLimiter) notifyLocked() {
 	h.changed = make(chan struct{})
 }
 
+func (h *HostRateLimiter) penaltyLocked(host string, configuredMax int, now time.Time) *hostPenalty {
+	if p := h.hosts[host]; p != nil {
+		return p
+	}
+	h.cleanupLocked(now)
+	p := &hostPenalty{concurrencyCap: min(UnknownHostInitialCap, configuredMax)}
+	h.hosts[host] = p
+	return p
+}
+
 // AcquireRequest shares the learned connection budget across downloads using
 // the same host. Existing streams keep their permits when the cap is reduced.
 func (h *HostRateLimiter) AcquireRequest(ctx context.Context, host string, configuredMax int) (func(), error) {
@@ -62,12 +73,9 @@ func (h *HostRateLimiter) AcquireRequest(ctx context.Context, host string, confi
 			h.mu.Unlock()
 			return nil, err
 		}
-		p := h.hosts[host]
-		if p == nil {
-			p = &hostPenalty{concurrencyCap: min(UnknownHostInitialCap, configuredMax)}
-			h.hosts[host] = p
-		}
-		wait := time.Until(p.until)
+		now := time.Now()
+		p := h.penaltyLocked(host, configuredMax, now)
+		wait := p.until.Sub(now)
 		if wait <= 0 && p.activeRequests < h.concurrencyCapLocked(host, configuredMax) {
 			p.activeRequests++
 			h.mu.Unlock()
@@ -159,12 +167,7 @@ func (h *HostRateLimiter) ReportThrottle(host string, currentCap int, retryAfter
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	p, ok := h.hosts[host]
-	if !ok {
-		p = &hostPenalty{concurrencyCap: UnknownHostInitialCap}
-		h.hosts[host] = p
-	}
-
+	p := h.penaltyLocked(host, UnknownHostInitialCap, now)
 	if p.concurrencyCap <= 0 {
 		p.concurrencyCap = UnknownHostInitialCap
 	}
@@ -223,7 +226,7 @@ func (h *HostRateLimiter) ReportThrottle(host string, currentCap int, retryAfter
 		p.until = deadline
 	}
 
-	h.cleanupLocked()
+	h.cleanupLocked(now)
 	h.notifyLocked()
 	return p.until, p.concurrencyCap
 }
@@ -235,13 +238,10 @@ func (h *HostRateLimiter) ReportProgressBytes(host string, bytes int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	p, ok := h.hosts[host]
-	if !ok {
-		p = &hostPenalty{concurrencyCap: UnknownHostInitialCap}
-		h.hosts[host] = p
-	}
+	now := time.Now()
+	p := h.penaltyLocked(host, UnknownHostInitialCap, now)
 	p.successfulBytes += bytes
-	p.lastProgress = time.Now()
+	p.lastProgress = now
 }
 
 // ReportHealthyProgress recovers at most one connection per sustained healthy
@@ -249,11 +249,8 @@ func (h *HostRateLimiter) ReportProgressBytes(host string, bytes int64) {
 func (h *HostRateLimiter) ReportHealthyProgress(host string, bytes int64, configuredMax int, interval time.Duration, now time.Time) (int, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	p := h.hosts[host]
-	if p == nil {
-		p = &hostPenalty{concurrencyCap: min(UnknownHostInitialCap, configuredMax), lastRecovery: now}
-		h.hosts[host] = p
-	}
+
+	p := h.penaltyLocked(host, configuredMax, now)
 	p.successfulBytes += bytes
 	p.lastProgress = now
 	if p.lastRecovery.IsZero() {
@@ -278,12 +275,7 @@ func (h *HostRateLimiter) ReportCompletedRange(host string, configuredMax int, n
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	p, ok := h.hosts[host]
-	if !ok {
-		p = &hostPenalty{concurrencyCap: UnknownHostInitialCap}
-		h.hosts[host] = p
-	}
-
+	p := h.penaltyLocked(host, UnknownHostInitialCap, now)
 	if p.concurrencyCap <= 0 {
 		p.concurrencyCap = UnknownHostInitialCap
 	}
@@ -373,8 +365,12 @@ func (h *HostRateLimiter) PickMirror(hosts []string, startIdx int, now time.Time
 	return earliestIdx, wait
 }
 
-func (h *HostRateLimiter) cleanupLocked() {
-	now := time.Now()
+// Sweep on new hosts and throttles, at most once every five minutes.
+func (h *HostRateLimiter) cleanupLocked(now time.Time) {
+	if now.Before(h.nextCleanup) {
+		return
+	}
+	h.nextCleanup = now.Add(5 * time.Minute)
 	for host, p := range h.hosts {
 		lastActivity := p.lastHit
 		if p.lastProgress.After(lastActivity) {
