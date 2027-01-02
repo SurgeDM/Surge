@@ -1450,6 +1450,65 @@ func TestScheduler_WorkerRealErrorWithPauseFlagDoesNotSwallowError(t *testing.T)
 	}
 }
 
+func TestScheduler_WorkerRetryableErrorWhilePausedDoesNotRetry(t *testing.T) {
+	ch := make(chan types.DownloadEvent, 16)
+	pool := New(ch, 1)
+	t.Cleanup(func() { pool.GracefulShutdown() })
+
+	server := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
+
+	id := "test-error-not-swallowed"
+	state := progress.New(id, 0)
+	// Simulate isPaused == true when worker finishes with a real error
+	state.Paused.Store(true)
+
+	pool.Add(types.DownloadRecord{
+		ID:            id,
+		URL:           server.URL,
+		ProgressState: state,
+		ProgressCh:    ch,
+		Runtime:       types.DefaultRuntimeConfig(),
+	})
+
+	// Deterministic wait for worker to complete via WaitGroup
+	done := make(chan struct{})
+	go func() {
+		pool.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for worker completion")
+	}
+
+	// A retryable error should end the paused attempt and still reach the user.
+	var errorReceived bool
+	for len(ch) > 0 {
+		msg := <-ch
+		switch msg.Type {
+		case types.EventPaused, types.EventQueued:
+			t.Fatalf("unexpected event after paused worker failed: %+v", msg)
+		case types.EventError:
+			errorReceived = true
+		}
+	}
+	if !errorReceived {
+		t.Error("expected EventError to be emitted for real error despite isPaused=true")
+	}
+
+	pool.mu.RLock()
+	_, inDownloads := pool.downloads[id]
+	_, inQueue := pool.queued[id]
+	pool.mu.RUnlock()
+	if inDownloads || inQueue {
+		t.Error("failed paused download was still active or queued")
+	}
+}
+
 func BenchmarkProgressSourcesWithLargeQueue(b *testing.B) {
 	const queued = 2000
 	pool := &Scheduler{

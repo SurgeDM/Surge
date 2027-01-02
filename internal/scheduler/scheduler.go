@@ -943,7 +943,8 @@ func (p *Scheduler) worker() {
 		default:
 			delete(p.downloads, id)
 
-			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) {
+			// Retrying would restart a download the user asked to pause.
+			if !paused && shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) {
 				if state != nil {
 					state.SetPausing(false)
 				}
