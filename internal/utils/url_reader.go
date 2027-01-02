@@ -7,6 +7,15 @@ import (
 	"strings"
 )
 
+// NormalizeURLForComparison removes trailing path slashes while preserving
+// query strings and fragments exactly as supplied.
+func NormalizeURLForComparison(raw string) string {
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		return strings.TrimRight(raw[:i], "/") + raw[i:]
+	}
+	return strings.TrimRight(raw, "/")
+}
+
 // ReadURLsFromFile reads URLs from a file.
 // Accepts one URL per line or whitespace-separated URLs, and ignores comments.
 // Trailing-slash-only variants are treated as the same URL so batch imports
@@ -43,7 +52,7 @@ func ReadURLsFromFile(filepath string) ([]string, error) {
 			continue
 		}
 		for _, u := range strings.Fields(line) {
-			normalized := strings.TrimRight(u, "/")
+			normalized := NormalizeURLForComparison(u)
 			if !seen[normalized] {
 				seen[normalized] = true
 				urls = append(urls, u)

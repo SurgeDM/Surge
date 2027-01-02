@@ -1,11 +1,10 @@
 package orchestrator
 
 import (
-	"strings"
-
 	"github.com/SurgeDM/Surge/internal/progress"
 	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/types"
+	"github.com/SurgeDM/Surge/internal/utils"
 )
 
 // DuplicateResult represents the outcome of a duplicate check
@@ -22,13 +21,13 @@ type DuplicateResult struct {
 // responsibility. This separation is required so that headless mode can always
 // distinguish duplicates from new downloads, even when WarnOnDuplicate is off.
 func CheckForDuplicate(url string, activeDownloads func() map[string]*types.DownloadRecord) *DuplicateResult {
-	normalizedInputURL := strings.TrimRight(url, "/")
+	normalizedInputURL := utils.NormalizeURLForComparison(url)
 
 	// Check active downloads
 	if activeDownloads != nil {
 		active := activeDownloads()
 		for _, d := range active {
-			normalizedExistingURL := strings.TrimRight(d.URL, "/")
+			normalizedExistingURL := utils.NormalizeURLForComparison(d.URL)
 			if normalizedExistingURL == normalizedInputURL {
 				isActive := false
 				if d.ProgressState != nil && !progress.CfgProgress(d).Done.Load() {

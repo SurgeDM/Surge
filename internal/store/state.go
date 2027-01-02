@@ -823,8 +823,9 @@ func CheckDownloadExists(url string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	key := utils.NormalizeURLForComparison(url)
 	for _, e := range list.Downloads {
-		if e.URL == url {
+		if utils.NormalizeURLForComparison(e.URL) == key {
 			return true, nil
 		}
 	}
