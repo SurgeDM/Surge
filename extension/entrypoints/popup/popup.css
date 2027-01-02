@@ -1007,7 +1007,13 @@ body {
 }
 
 /* === Duplicate Modal === */
-.modal-overlay {
+.modal-overlay[open] {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  color: inherit;
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.7);
@@ -1020,7 +1026,7 @@ body {
   animation: fadeIn 0.2s ease-out;
 }
 
-.modal-overlay.hidden { display: none; }
+.modal-overlay::backdrop { background: transparent; }
 
 .modal-container {
   background: var(--bg-elevated);
