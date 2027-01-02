@@ -169,8 +169,8 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		// validator from an anonymous mirror probe.
 		mirrors := slices.DeleteFunc(slices.Clone(cfg.Mirrors), func(url string) bool { return url == cfg.URL })
 		var activeMirrors []string
-		if len(mirrors) > 0 {
-			valid, validators, errs := probe.ProbeMirrorSources(ctx, mirrors, cfg.Runtime, cfg.Validators)
+		if len(mirrors) > 0 && effectiveTotalSize > 0 {
+			valid, validators, errs := probe.ProbeMirrorSources(ctx, mirrors, cfg.Runtime, cfg.Validators, effectiveTotalSize)
 			for u, e := range errs {
 				utils.Debug("Mirror probe failed for %s: %v", u, e)
 			}

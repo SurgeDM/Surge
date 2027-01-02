@@ -1037,3 +1037,33 @@ func TestSingleDownloader_Download_UnknownLength(t *testing.T) {
 		})
 	}
 }
+
+func TestDownloadTruncatesStaleTail(t *testing.T) {
+	body := bytes.Repeat([]byte("x"), 1<<20)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.(http.Flusher).Flush() // No Content-Length or range support.
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	for _, size := range []int64{0, int64(len(body))} {
+		t.Run(fmt.Sprintf("size=%d", size), func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "output.bin")
+			path := dest + types.IncompleteSuffix
+			if err := os.WriteFile(path, make([]byte, 2<<20), 0600); err != nil {
+				t.Fatal(err)
+			}
+			d := NewSingleDownloader("tail", nil, progress.New("tail", size), &types.RuntimeConfig{})
+			if err := d.Download(t.Context(), server.URL, dest, size, "output.bin"); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, body) {
+				t.Fatalf("output differs: got %d bytes, want %d", len(got), len(body))
+			}
+		})
+	}
+}

@@ -236,12 +236,10 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		}
 	}()
 
-	preallocated := false
 	if fileSize > 0 {
 		if err := preallocate(outFile, fileSize); err != nil {
 			return fmt.Errorf("failed to preallocate file: %w", err)
 		}
-		preallocated = true
 	}
 
 	start := time.Now()
@@ -278,10 +276,8 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		return fmt.Errorf("copy error: %w", err)
 	}
 
-	if preallocated && written != fileSize {
-		if err := outFile.Truncate(written); err != nil {
-			return fmt.Errorf("truncate error: %w", err)
-		}
+	if err := outFile.Truncate(written); err != nil {
+		return fmt.Errorf("truncate error: %w", err)
 	}
 
 	if err := outFile.Sync(); err != nil {

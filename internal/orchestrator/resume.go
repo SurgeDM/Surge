@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"cmp"
+	"errors"
 	"maps"
 	"time"
 
@@ -204,9 +205,15 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
 	}
 
 	removalVersion := mgr.removalVersion.Load()
-	states, _ := store.LoadStates(coldIDs)
-
 	downloads, masterErr := store.ListAllDownloads()
+	// A readable detail cannot authorize writes to an incompatible history.
+	if _, unsupported := errors.AsType[*store.UnsupportedMasterVersionError](masterErr); unsupported {
+		for _, index := range coldIndices {
+			errs[index] = masterErr
+		}
+		return errs
+	}
+	states, _ := store.LoadStates(coldIDs)
 	var masterMap map[string]*types.DownloadRecord
 	if masterErr == nil {
 		masterMap = make(map[string]*types.DownloadRecord, len(downloads))
