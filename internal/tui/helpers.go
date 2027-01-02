@@ -114,6 +114,7 @@ func (m *RootModel) refreshLogViewportContent() {
 	} else if selectedEnd > m.logViewport.YOffset()+height {
 		m.logViewport.SetYOffset(min(selectedStart, selectedEnd-height))
 	}
+	m.logRenderVersion++
 }
 
 // removeDownloadByID removes a download from the in-memory list.
