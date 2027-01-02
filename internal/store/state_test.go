@@ -2072,3 +2072,24 @@ func TestStateLookupsLeaveHistoryUntouched(t *testing.T) {
 		t.Fatalf("read rewrote history: mtime %v", info.ModTime())
 	}
 }
+
+func TestInsertToMasterList_RejectsCaseInsensitiveDuplicateID(t *testing.T) {
+	setupTestDB(t)
+	noopRate := func() (int64, bool) { return 0, false }
+	first := types.DownloadRecord{ID: "Job-ABC", URL: "https://example.test/one", Status: "queued"}
+	if err := InsertToMasterList(context.Background(), first, noopRate); err != nil {
+		t.Fatalf("first insert failed: %v", err)
+	}
+	second := types.DownloadRecord{ID: "job-abc", URL: "https://example.test/two", Status: "queued"}
+	err := InsertToMasterList(context.Background(), second, noopRate)
+	if !errors.Is(err, types.ErrIDExists) {
+		t.Fatalf("case-only duplicate insert error = %v, want ErrIDExists", err)
+	}
+	list, err := LoadMasterList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Downloads) != 1 || list.Downloads[0].ID != first.ID {
+		t.Fatalf("master list mutated: %+v", list.Downloads)
+	}
+}

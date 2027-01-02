@@ -1298,6 +1298,21 @@ func TestProcessDownloads_RemoteAndLocal(t *testing.T) {
 	t.Run("local-mode", func(t *testing.T) {
 		setupIsolatedCmdState(t)
 
+		globalLifecycleMu.Lock()
+		origLifecycle := GlobalLifecycle
+		origService := GlobalService
+		globalLifecycleMu.Unlock()
+		origPool := GlobalPool
+		origProgressCh := GlobalProgressCh
+		t.Cleanup(func() {
+			globalLifecycleMu.Lock()
+			GlobalLifecycle = origLifecycle
+			GlobalService = origService
+			globalLifecycleMu.Unlock()
+			GlobalPool = origPool
+			GlobalProgressCh = origProgressCh
+		})
+
 		GlobalProgressCh = make(chan types.DownloadEvent, 10)
 		if GlobalPool != nil {
 			GlobalPool.GracefulShutdown()

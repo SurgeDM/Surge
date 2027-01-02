@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,11 +22,11 @@ func TestApprovalCannotDropArtifactPolicy(t *testing.T) {
 	service := &publishRecordingHTTPService{httpAPITestService: &httpAPITestService{}}
 	resolved := &resolvedDownloadRequest{settings: settings, request: DownloadRequest{URL: "https://example.com/model", Artifact: types.ArtifactPolicy{OnExists: "fail", ExpectedSHA256: strings.Repeat("a", 64)}}}
 	recorder := httptest.NewRecorder()
-	if !maybeRequireDownloadApproval(recorder, service, resolved) || recorder.Code != http.StatusConflict || len(service.published) != 0 {
+	if !maybeRequireDownloadApproval(context.Background(), recorder, service, resolved) || recorder.Code != http.StatusConflict || len(service.published) != 0 {
 		t.Fatalf("unsafe approval: status=%d events=%+v", recorder.Code, service.published)
 	}
 	resolved.request.SkipApproval = true
-	if maybeRequireDownloadApproval(httptest.NewRecorder(), service, resolved) {
+	if maybeRequireDownloadApproval(context.Background(), httptest.NewRecorder(), service, resolved) {
 		t.Fatal("immediate artifact request incorrectly requires approval")
 	}
 }

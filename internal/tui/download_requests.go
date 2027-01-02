@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -10,12 +11,68 @@ import (
 )
 
 func (m RootModel) handleDownloadRequestMsg(msg types.DownloadEvent, queueIfBusy bool) (tea.Model, tea.Cmd) {
+	hasDownloadID := func(id string) bool {
+		for _, d := range m.downloads {
+			if d != nil && strings.EqualFold(strings.TrimSpace(d.ID), id) {
+				return true
+			}
+		}
+		return false
+	}
+	if msg.ApprovalResult != nil {
+		if msg.ApprovalContext != nil && msg.ApprovalContext.Err() != nil {
+			return m, nil
+		}
+		id := strings.TrimSpace(msg.DownloadID)
+		duplicate := id != "" && hasDownloadID(id)
+		if id != "" && (m.state == ExtensionConfirmationState || m.state == DuplicateWarningState) && strings.EqualFold(m.pendingDownloadID, id) {
+			duplicate = true
+		}
+		for _, pending := range m.pendingRequestQueue {
+			if id != "" && strings.EqualFold(strings.TrimSpace(pending.DownloadID), id) {
+				duplicate = true
+			}
+		}
+		for _, pending := range m.pendingBatchRequests {
+			if id != "" && strings.EqualFold(strings.TrimSpace(pending.DownloadID), id) && m.state == BatchConfirmState {
+				duplicate = true
+			}
+		}
+		for _, batch := range m.pendingBatchRequestQueue {
+			for _, pending := range batch.BatchEvents {
+				if id != "" && strings.EqualFold(strings.TrimSpace(pending.DownloadID), id) {
+					duplicate = true
+				}
+			}
+		}
+		if duplicate {
+			if msg.ApprovalContext == nil {
+				msg.ApprovalResult <- errors.New("download ID already exists")
+			} else {
+				select {
+				case msg.ApprovalResult <- errors.New("download ID already exists"):
+				case <-msg.ApprovalContext.Done():
+				}
+			}
+			return m, nil
+		}
+		if msg.ApprovalContext == nil {
+			msg.ApprovalResult <- nil
+		} else {
+			select {
+			case msg.ApprovalResult <- nil:
+			case <-msg.ApprovalContext.Done():
+				return m, nil
+			}
+		}
+		msg.ApprovalResult = nil
+	}
 	msg.DownloadID = strings.TrimSpace(msg.DownloadID)
 	if msg.DownloadID != "" {
-		duplicateID := m.FindDownloadByID(msg.DownloadID) != nil ||
-			(m.isRequestConfirmationBusy() && m.pendingDownloadID == msg.DownloadID)
+		duplicateID := hasDownloadID(msg.DownloadID) ||
+			(m.isRequestConfirmationBusy() && strings.EqualFold(m.pendingDownloadID, msg.DownloadID))
 		for _, queued := range m.pendingRequestQueue {
-			duplicateID = duplicateID || strings.TrimSpace(queued.DownloadID) == msg.DownloadID
+			duplicateID = duplicateID || strings.EqualFold(strings.TrimSpace(queued.DownloadID), msg.DownloadID)
 		}
 		if duplicateID {
 			m.addStyledLogEntry(logError, "\u2717 Download ID already exists")

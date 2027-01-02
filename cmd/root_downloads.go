@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/orchestrator"
 	"github.com/SurgeDM/Surge/internal/service"
+	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 	"github.com/google/uuid"
@@ -27,6 +29,7 @@ const browserHandoffTimeout = 20 * time.Second
 
 // DownloadRequest represents a download request from the browser extension
 type DownloadRequest struct {
+	ID                   string               `json:"id,omitempty"`
 	Artifact             types.ArtifactPolicy `json:"artifact,omitzero"`
 	URL                  string               `json:"url"`
 	Filename             string               `json:"filename,omitempty"`
@@ -114,12 +117,16 @@ func handleDownload(w http.ResponseWriter, r *http.Request, defaultOutputDir str
 		return
 	}
 
-	if maybeRequireDownloadApproval(w, service, resolved) {
+	if maybeRequireDownloadApproval(r.Context(), w, service, resolved) {
 		return
 	}
 
 	newID, filename, err := enqueueDownloadRequest(r, service, resolved)
 	if err != nil {
+		if errors.Is(err, types.ErrIDExists) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		recordPreflightDownloadError(resolved.urlForAdd, resolved.outPath, err)
 		publishSystemLog(fmt.Sprintf("Error adding download from %s: %v", utils.URLHostForLog(resolved.urlForAdd), err))
 		status := http.StatusInternalServerError
@@ -199,6 +206,12 @@ func decodeAndValidateDownloadRequest(r *http.Request) (DownloadRequest, error) 
 }
 
 func validateDownloadRequest(req DownloadRequest) (DownloadRequest, error) {
+	req.ID = strings.TrimSpace(req.ID)
+	if req.ID != "" {
+		if err := store.ValidateDownloadID(req.ID); err != nil {
+			return DownloadRequest{}, err
+		}
+	}
 	if err := req.Artifact.Validate(); err != nil {
 		return DownloadRequest{}, err
 	}
@@ -229,7 +242,9 @@ func validateDownloadRequest(req DownloadRequest) (DownloadRequest, error) {
 		}
 		requestPath = cleanPath
 	}
-	return DownloadRequest{Artifact: req.Artifact,
+	return DownloadRequest{
+		ID:                   req.ID,
+		Artifact:             req.Artifact,
 		URL:                  req.URL,
 		Filename:             filename,
 		Path:                 requestPath,
@@ -400,6 +415,15 @@ func resolveDownloadRequest(r *http.Request, defaultOutputDir string) (*resolved
 		return nil, err
 	}
 
+	if req.ID == "" && r != nil && r.URL != nil {
+		req.ID = strings.TrimSpace(r.URL.Query().Get("id"))
+	}
+	if req.ID != "" {
+		if err := store.ValidateDownloadID(req.ID); err != nil {
+			return nil, err
+		}
+	}
+
 	utils.Debug("Received download request: host=%s, Filename=%s, Path=%s, HeaderCount=%d", utils.URLHostForLog(req.URL), req.Filename, req.Path, len(req.Headers))
 
 	outPath := utils.EnsureAbsPath(resolveOutputDir(req.Path, req.RelativeToDefaultDir, defaultOutputDir, settings))
@@ -445,7 +469,7 @@ func resolveDuplicateState(urlForAdd string) (bool, bool) {
 	return dupResult.Exists, dupResult.IsActive
 }
 
-func maybeRequireDownloadApproval(w http.ResponseWriter, service service.DownloadService, resolved *resolvedDownloadRequest) bool {
+func maybeRequireDownloadApproval(ctx context.Context, w http.ResponseWriter, service service.DownloadService, resolved *resolvedDownloadRequest) bool {
 	req := resolved.request
 
 	// EXTENSION VETTING SHORTCUT:
@@ -468,8 +492,19 @@ func maybeRequireDownloadApproval(w http.ResponseWriter, service service.Downloa
 		}
 		utils.Debug("Requesting TUI confirmation for host %s (Duplicate: %v)", utils.URLHostForLog(req.URL), resolved.isDuplicate)
 
-		downloadID := uuid.New().String()
-		if err := service.Publish(types.DownloadEvent{
+		downloadID := req.ID
+		if downloadID == "" {
+			downloadID = uuid.New().String()
+		}
+		var approvalResult chan error
+		var approvalContext context.Context
+		if req.ID != "" {
+			approvalResult = make(chan error)
+			var cancel context.CancelFunc
+			approvalContext, cancel = context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+		}
+		event := types.DownloadEvent{
 			Type:                 types.EventRequest,
 			DownloadID:           downloadID,
 			URL:                  resolved.urlForAdd,
@@ -481,7 +516,32 @@ func maybeRequireDownloadApproval(w http.ResponseWriter, service service.Downloa
 			SkipDuplicateWarning: req.SkipDuplicateWarning,
 			Workers:              req.Workers,
 			MinChunkSize:         req.MinChunkSize,
-		}); err != nil {
+			ApprovalResult:       approvalResult,
+			ApprovalContext:      approvalContext,
+		}
+		if approvalResult != nil {
+			go serverProgram.Send(event)
+			select {
+			case err := <-approvalResult:
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusConflict)
+					return true
+				}
+			case <-approvalContext.Done():
+				http.Error(w, "TUI did not respond to download request", http.StatusServiceUnavailable)
+				return true
+			}
+			notification := types.DownloadEvent{
+				Type:       types.EventSystem,
+				DownloadID: downloadID,
+				Message:    "Download request sent to TUI for confirmation",
+			}
+			// The TUI has already accepted the request; a failed system
+			// notification must not tell the client to retry.
+			if err := service.Publish(notification); err != nil {
+				utils.Debug("Failed to publish confirmation notification for %s: %v", downloadID, err)
+			}
+		} else if err := service.Publish(event); err != nil {
 			recordPreflightDownloadError(resolved.urlForAdd, resolved.outPath, err)
 			publishSystemLog(fmt.Sprintf("Error adding download from %s: %v", utils.URLHostForLog(resolved.urlForAdd), err))
 			http.Error(w, "Failed to notify TUI: "+err.Error(), http.StatusInternalServerError)
@@ -524,7 +584,10 @@ func enqueueDownloadRequest(r *http.Request, service service.DownloadService, re
 	}
 
 	req := resolved.request
-	reqID := r.URL.Query().Get("id")
+	reqID := req.ID
+	if reqID == "" && r != nil && r.URL != nil {
+		reqID = strings.TrimSpace(r.URL.Query().Get("id"))
+	}
 
 	if lifecycle != nil {
 		dlReq := &orchestrator.DownloadRequest{Artifact: req.Artifact,
