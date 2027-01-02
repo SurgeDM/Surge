@@ -51,6 +51,30 @@ func TestParseCurl(t *testing.T) {
 			url:     "https://example.org/a;b?x=1&y=2",
 			headers: map[string]string{"X-Note": "one;two"},
 		},
+		{
+			name:    "ANSI-C header before another header",
+			cmd:     `curl 'https://example.org/file' -H $'X-Name: it\'s' -H 'Cookie: s=1'`,
+			url:     "https://example.org/file",
+			headers: map[string]string{"X-Name": "it's", "Cookie": "s=1"},
+		},
+		{
+			name:    "ANSI-C header before URL",
+			cmd:     `curl --header $'X-Name: it\'s \\ \t\u03bb' 'https://example.org/file'`,
+			url:     "https://example.org/file",
+			headers: map[string]string{"X-Name": "it's \\ \t\u03bb"},
+		},
+		{
+			name:    "ANSI-C escapes and literal single quotes",
+			cmd:     `curl $'https://example.org/it\'s.zip' -H $'X-Text: a\r\nb' -H 'X-Literal: a\nb'`,
+			url:     "https://example.org/it's.zip",
+			headers: map[string]string{"X-Text": "a\r\nb", "X-Literal": `a\nb`},
+		},
+		{
+			name:    "ANSI-C segment with escaped double quotes and an unknown escape",
+			cmd:     `curl https://example.org/$'file\x2ezip' -H $'X-Text: \"a\q\"'; echo done`,
+			url:     "https://example.org/file.zip",
+			headers: map[string]string{"X-Text": `"a\q"`},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

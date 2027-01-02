@@ -1,6 +1,7 @@
 package clipboard
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/atotto/clipboard"
@@ -52,9 +53,16 @@ func nextCurlArg(args string) (string, string) {
 	}
 	var word strings.Builder
 	var quote byte
+	var ansiC bool
 	for i := 0; i < len(args); i++ {
 		c := args[i]
 		switch {
+		case quote == 0 && c == '$' && i+1 < len(args) && args[i+1] == '\'':
+			quote = '\''
+			ansiC = true
+			i++
+		case ansiC && c == '\\':
+			i += writeANSIEscape(&word, args[i:]) - 1
 		case c == '\\' && quote != '\'' && i+1 < len(args):
 			i++
 			if args[i] == '\n' {
@@ -66,6 +74,7 @@ func nextCurlArg(args string) (string, string) {
 			word.WriteByte(args[i])
 		case quote != 0 && c == quote:
 			quote = 0
+			ansiC = false
 			if i+1 < len(args) && strings.ContainsRune(";|&", rune(args[i+1])) {
 				return word.String(), ""
 			}
@@ -80,4 +89,25 @@ func nextCurlArg(args string) (string, string) {
 		}
 	}
 	return word.String(), ""
+}
+
+// writeANSIEscape decodes one backslash escape in a Bash $'...' argument
+// and returns the number of input bytes consumed.
+func writeANSIEscape(word *strings.Builder, s string) int {
+	if strings.HasPrefix(s, `\"`) {
+		word.WriteByte('"')
+		return 2
+	}
+	value, multibyte, rest, err := strconv.UnquoteChar(s, '\'')
+	switch {
+	case err != nil:
+		// Leave unrecognized escapes intact and keep scanning for the closing quote.
+		word.WriteByte('\\')
+		return 1
+	case multibyte:
+		word.WriteRune(value)
+	default:
+		word.WriteByte(byte(value))
+	}
+	return len(s) - len(rest)
 }
