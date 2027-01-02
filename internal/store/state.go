@@ -853,16 +853,27 @@ func LoadCompletedDownloads() ([]types.DownloadRecord, error) {
 }
 
 func CheckDownloadExists(url string) (bool, error) {
+	url = ComparableURL(url)
 	list, err := LoadMasterList()
 	if err != nil {
 		return false, err
 	}
 	for _, e := range list.Downloads {
-		if e.URL == url {
+		if ComparableURL(e.URL) == url {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// ComparableURL ignores trailing slashes and the case of the scheme. The rest
+// of a URL can be case-sensitive.
+func ComparableURL(url string) string {
+	url = strings.TrimRight(url, "/")
+	if scheme, rest, ok := strings.Cut(url, "://"); ok {
+		return strings.ToLower(scheme) + "://" + rest
+	}
+	return url
 }
 
 func UpdateURL(id string, newURL string) error {
