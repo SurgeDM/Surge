@@ -360,8 +360,18 @@ func TestProbeServer_ContentRangeFormats(t *testing.T) {
 			expectedSize: 10 << 30,
 		},
 		{
-			name:         "Unknown size",
-			contentRange: "bytes 0-0/*",
+			name:         "Missing Content-Range",
+			contentRange: "",
+			expectedSize: 0,
+		},
+		{
+			name:         "Zero size",
+			contentRange: "bytes 0-0/0",
+			expectedSize: 0,
+		},
+		{
+			name:         "Unknown size with invalid range",
+			contentRange: "bytes 5-5/*",
 			expectedSize: 0,
 		},
 		{

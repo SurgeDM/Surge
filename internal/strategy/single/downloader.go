@@ -236,6 +236,12 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		}
 	}()
 
+	// Single-stream downloads always restart from byte 0; clear any stale bytes
+	// left behind by an earlier failed attempt.
+	if err := outFile.Truncate(0); err != nil {
+		return fmt.Errorf("failed to reset working file: %w", err)
+	}
+
 	preallocated := false
 	if fileSize > 0 {
 		if err := preallocate(outFile, fileSize); err != nil {

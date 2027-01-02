@@ -49,11 +49,11 @@ func TestEnospcPolicy(t *testing.T) {
 
 	t.Run("NoTruncateOnENOSPC", func(t *testing.T) {
 		for _, err := range []error{errWrappedDisk, types.ErrPaused, cancelErr, deadlineErr} {
-			if shouldFallbackToSingle(err) || shouldFallbackToSingle(errors.Join(types.ErrRangeUnsupported, err)) {
+			if shouldFallbackToSingle(err, 0) || shouldFallbackToSingle(errors.Join(types.ErrRangeUnsupported, err), 0) {
 				t.Errorf("unsafe range fallback for %v", err)
 			}
 		}
-		if shouldFallbackToSingle(nil) || shouldFallbackToSingle(errors.New("network error")) {
+		if shouldFallbackToSingle(nil, 0) || shouldFallbackToSingle(errors.New("network error"), 0) {
 			t.Error("fallback requires confirmed range rejection")
 		}
 	})

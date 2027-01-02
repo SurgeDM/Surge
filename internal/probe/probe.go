@@ -234,11 +234,17 @@ func readProbeResponse(resp *http.Response, rawurl, filenameHint string) (*Probe
 	utils.Debug("Probe response status: %d", resp.StatusCode)
 	result := &ProbeResult{}
 
-	// Only a 206 response proves resume-safe range support; a 200 means the
-	// downloader must fall back to a single sequential stream.
+	// Only a 206 response with a known positive total size proves resume-safe
+	// range support suitable for concurrent chunked downloads; a 200 or an
+	// unknown-size 206 (e.g. Content-Range: bytes 0-0/*) must fall back to a
+	// single sequential stream.
 	switch resp.StatusCode {
 	case http.StatusPartialContent: // 206
 		size, _, err := transport.ValidateContentRange(resp, 0, 0, 0)
+		if errors.Is(err, types.ErrUnknownSize) {
+			utils.Debug("Range response has no total size, using a single stream")
+			break
+		}
 		if err != nil {
 			return nil, err
 		}

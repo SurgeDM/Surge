@@ -933,6 +933,12 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 		_ = resp.Body.Close()
 	}()
 
+	// Respect an in-flight pause/cancel before classifying status or Content-Range
+	// errors so RunDownload does not fall back and reset pause state.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+
 	if err := transport.CheckIfRange(resp, pin); err != nil {
 		return 0, err
 	}
