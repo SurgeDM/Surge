@@ -155,11 +155,18 @@ func (m RootModel) View() tea.View {
 	if m.state == FilePickerState {
 		// Create a local copy to avoid modifying model during view (though View takes value receiver m)
 		fp := m.filepicker
+		keys := m.keys.FilePicker
+		if !fp.FileAllowed {
+			keys.SelectFile.SetEnabled(false)
+		}
+		if !fp.DirAllowed {
+			keys.UseDir.SetEnabled(false)
+		}
 		picker := components.NewFilePickerModal(
 			" Select Directory ",
 			&fp,
 			m.help,
-			m.keys.FilePicker,
+			keys,
 			colors.Pink(),
 		)
 		// Resolve dynamic dimensions
@@ -244,11 +251,18 @@ func (m RootModel) View() tea.View {
 
 	if m.state == BatchFilePickerState {
 		fp := m.filepicker
+		keys := m.keys.FilePicker
+		if !fp.FileAllowed {
+			keys.SelectFile.SetEnabled(false)
+		}
+		if !fp.DirAllowed {
+			keys.UseDir.SetEnabled(false)
+		}
 		picker := components.NewFilePickerModal(
 			" Select URL File (.txt) ",
 			&fp,
 			m.help,
-			m.keys.FilePicker,
+			keys,
 			colors.Cyan(),
 		)
 		// Resolve dynamic dimensions

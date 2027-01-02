@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/config"
 )
@@ -120,4 +121,62 @@ func TestFilepickerJump(t *testing.T) {
 	}
 	// Cursor should remain at dog.txt
 	checkCurrent("dog.txt")
+}
+
+func TestFilePickerJumpRespectsConfiguredCase(t *testing.T) {
+	binding := key.NewBinding(key.WithKeys("a-z", "!", "3"))
+	for _, tc := range []struct {
+		char rune
+		mod  tea.KeyMod
+		want bool
+	}{
+		{'l', 0, true},
+		{'L', tea.ModShift, false},
+		{'!', tea.ModShift, true},
+		{'3', 0, true},
+		{'1', 0, false},
+		{'3', tea.ModCapsLock | tea.ModNumLock, true},
+		{'3', tea.ModAlt, false},
+	} {
+		msg := tea.KeyPressMsg{Code: tc.char, Text: string(tc.char), Mod: tc.mod}
+		if got := matchesFilePickerJump(msg, binding); got != tc.want {
+			t.Errorf("jump match for %q = %v, want %v", tc.char, got, tc.want)
+		}
+	}
+}
+
+func TestFilePickerConfiguredActionsBeatBuiltInNavigation(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "dir")
+	child := filepath.Join(dir, "child")
+	if err := os.MkdirAll(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		action, char, want string
+	}{
+		{"back", "K", root},
+		{"back", "j", root},
+		{"forward", "J", child},
+		{"forward", "g", child},
+	} {
+		t.Run(tc.action+" "+tc.char, func(t *testing.T) {
+			m := RootModel{keys: config.DefaultKeyMap(), filepicker: newFilepicker(dir)}
+			m.filepicker.SetHeight(10)
+			m.filepicker, _ = m.filepicker.Update(m.filepicker.Init()())
+			if tc.action == "back" {
+				m.keys.FilePicker.Back.SetKeys(tc.char)
+			} else {
+				m.keys.FilePicker.Forward.SetKeys(tc.char)
+			}
+			m, _ = m.updateFilePickerKeys(tea.KeyPressMsg{Code: rune(tc.char[0]), Text: tc.char})
+			if m.filepicker.CurrentDirectory != tc.want {
+				t.Fatalf("directory = %q, want %q", m.filepicker.CurrentDirectory, tc.want)
+			}
+			if !m.filepicker.KeyMap.Down.Enabled() {
+				t.Fatal("built-in navigation should be restored")
+			}
+		})
+	}
 }

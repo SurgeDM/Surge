@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -17,19 +16,19 @@ import (
 
 // KeyMap defines the keybindings for the entire application
 type KeyMap struct {
-	Dashboard      DashboardKeyMap       `json:"dashboard"`
-	Input          InputKeyMap           `json:"input"`
-	FilePicker     FilePickerKeyMap      `json:"file_picker"`
-	Duplicate      DuplicateKeyMap       `json:"duplicate"`
-	Extension      ExtensionKeyMap       `json:"extension"`
-	Settings       SettingsKeyMap        `json:"settings"`
-	SettingsEditor SettingsEditorKeyMap  `json:"settings_editor"`
-	BatchConfirm   BatchConfirmKeyMap    `json:"batch_confirm"`
-	Update         UpdateKeyMap          `json:"update"`
-	BugReport      BugReportKeyMap       `json:"bug_report"`
-	CategoryMgr    CategoryManagerKeyMap `json:"category_mgr"`
-	SpeedLimits    SpeedLimitsKeyMap     `json:"speed_limits"`
-	QuitConfirm    QuitConfirmKeyMap     `json:"quit_confirm"`
+	Search         SearchKeyMap         `json:"search"`
+	Dashboard      DashboardKeyMap      `json:"dashboard"`
+	Input          InputKeyMap          `json:"input"`
+	FilePicker     FilePickerKeyMap     `json:"file_picker"`
+	Duplicate      DuplicateKeyMap      `json:"duplicate"`
+	Extension      ExtensionKeyMap      `json:"extension"`
+	Settings       SettingsKeyMap       `json:"settings"`
+	SettingsEditor SettingsEditorKeyMap `json:"settings_editor"`
+	BatchConfirm   BatchConfirmKeyMap   `json:"batch_confirm"`
+	Update         UpdateKeyMap         `json:"update"`
+	BugReport      BugReportKeyMap      `json:"bug_report"`
+	SpeedLimits    SpeedLimitsKeyMap    `json:"speed_limits"`
+	QuitConfirm    QuitConfirmKeyMap    `json:"quit_confirm"`
 
 	// StartupWarnings holds validation messages from the most recent LoadKeyMap call.
 	// It is ignored during JSON serialization.
@@ -56,6 +55,7 @@ type DashboardKeyMap struct {
 	SpeedLimits      key.Binding
 	Log              key.Binding
 	ToggleHelp       key.Binding
+	HelpClose        key.Binding
 	ReportBug        key.Binding
 	CopyURL          key.Binding
 	CopyID           key.Binding
@@ -70,11 +70,18 @@ type DashboardKeyMap struct {
 	Up   key.Binding
 	Down key.Binding
 	// Log Navigation
-	LogUp     key.Binding
-	LogDown   key.Binding
-	LogTop    key.Binding
-	LogBottom key.Binding
-	LogClose  key.Binding
+	LogUp           key.Binding
+	LogDown         key.Binding
+	LogTop          key.Binding
+	LogBottom       key.Binding
+	LogClose        key.Binding
+	LogOpen         key.Binding
+	LogMessageClose key.Binding
+}
+
+type SearchKeyMap struct {
+	Apply  key.Binding
+	Cancel key.Binding
 }
 
 // InputKeyMap defines keybindings for the add download input
@@ -89,13 +96,14 @@ type InputKeyMap struct {
 
 // FilePickerKeyMap defines keybindings for the file picker
 type FilePickerKeyMap struct {
-	UseDir   key.Binding
-	GotoHome key.Binding
-	Back     key.Binding
-	Forward  key.Binding
-	Open     key.Binding
-	Jump     key.Binding
-	Cancel   key.Binding
+	UseDir     key.Binding
+	SelectFile key.Binding
+	GotoHome   key.Binding
+	Back       key.Binding
+	Forward    key.Binding
+	Open       key.Binding
+	Jump       key.Binding
+	Cancel     key.Binding
 }
 
 // DuplicateKeyMap defines keybindings for duplicate warning
@@ -116,32 +124,36 @@ type ExtensionKeyMap struct {
 
 // SettingsKeyMap defines keybindings for the settings view
 type SettingsKeyMap struct {
-	MoveCategoryUp   key.Binding
-	MoveCategoryDown key.Binding
-	Tab1             key.Binding
-	Tab2             key.Binding
-	Tab3             key.Binding
-	Tab4             key.Binding
-	Tab5             key.Binding
-	Tab6             key.Binding
-	Tab7             key.Binding
-	NextTab          key.Binding
-	PrevTab          key.Binding
-	Browse           key.Binding
-	Edit             key.Binding
-	Up               key.Binding
-	Down             key.Binding
-	Reset            key.Binding
-	ResetAll         key.Binding
-	DeleteCategory   key.Binding
-	Close            key.Binding
-	ReportBug        key.Binding
+	MoveCategoryUp    key.Binding
+	MoveCategoryDown  key.Binding
+	ScrollDetailsUp   key.Binding
+	ScrollDetailsDown key.Binding
+	Tab1              key.Binding
+	Tab2              key.Binding
+	Tab3              key.Binding
+	Tab4              key.Binding
+	Tab5              key.Binding
+	Tab6              key.Binding
+	Tab7              key.Binding
+	NextTab           key.Binding
+	PrevTab           key.Binding
+	Browse            key.Binding
+	Edit              key.Binding
+	Up                key.Binding
+	Down              key.Binding
+	Reset             key.Binding
+	ResetAll          key.Binding
+	DeleteCategory    key.Binding
+	Close             key.Binding
+	ReportBug         key.Binding
 }
 
 // SettingsEditorKeyMap defines keybindings for editing a setting
 type SettingsEditorKeyMap struct {
-	Confirm key.Binding
-	Cancel  key.Binding
+	NextField key.Binding
+	PrevField key.Binding
+	Confirm   key.Binding
+	Cancel    key.Binding
 }
 
 // BatchConfirmKeyMap defines keybindings for batch import confirmation
@@ -174,18 +186,6 @@ type QuitConfirmKeyMap struct {
 	Cancel key.Binding
 }
 
-// CategoryManagerKeyMap defines keybindings for the category manager
-type CategoryManagerKeyMap struct {
-	Up     key.Binding
-	Down   key.Binding
-	Edit   key.Binding
-	Add    key.Binding
-	Delete key.Binding
-	Toggle key.Binding // toggle enable/disable
-	Tab    key.Binding
-	Close  key.Binding
-}
-
 // SpeedLimitsKeyMap defines keybindings for speed limits
 type SpeedLimitsKeyMap struct {
 	Up    key.Binding
@@ -203,6 +203,7 @@ type KeyBindingConfig struct {
 
 // KeyMapConfig mirrors the structure of KeyMap for configuration.
 type KeyMapConfig struct {
+	Search         map[string]KeyBindingConfig `json:"search"`
 	Dashboard      map[string]KeyBindingConfig `json:"dashboard"`
 	Input          map[string]KeyBindingConfig `json:"input"`
 	FilePicker     map[string]KeyBindingConfig `json:"file_picker"`
@@ -213,7 +214,6 @@ type KeyMapConfig struct {
 	BatchConfirm   map[string]KeyBindingConfig `json:"batch_confirm"`
 	Update         map[string]KeyBindingConfig `json:"update"`
 	BugReport      map[string]KeyBindingConfig `json:"bug_report"`
-	CategoryMgr    map[string]KeyBindingConfig `json:"category_mgr"`
 	SpeedLimits    map[string]KeyBindingConfig `json:"speed_limits"`
 	QuitConfirm    map[string]KeyBindingConfig `json:"quit_confirm"`
 }
@@ -232,9 +232,6 @@ func LoadKeyMap() (*KeyMap, error) {
 	if err != nil {
 		utils.Debug("Failed to read keymap file: %v", err)
 		if os.IsNotExist(err) {
-			utils.Debug("Warning: Created New %s file \u2014 using defaults", path)
-			defaults.StartupWarnings = append(defaults.StartupWarnings, "Config: created new keymap file "+path)
-			_ = SaveKeyMap(defaults)
 			return defaults, nil
 		}
 		return nil, err
@@ -244,9 +241,8 @@ func LoadKeyMap() (*KeyMap, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		utils.Debug("Warning: corrupt keymap file %s: %v \u2014 using defaults", path, err)
 		defaults.StartupWarnings = append(defaults.StartupWarnings,
-			fmt.Sprintf("Config: keymap file is corrupt (%v) \u2014 all keybindings reset to defaults & rewrite the file", err))
-		err = SaveKeyMap(defaults)
-		return defaults, err
+			fmt.Sprintf("Config: keymap file is corrupt (%v) \u2014 using default keybindings", err))
+		return defaults, nil
 	}
 
 	// Update saved descriptions from the former default settings groups.
@@ -264,15 +260,6 @@ func LoadKeyMap() (*KeyMap, error) {
 	}
 
 	defaults.ApplyConfig(&cfg)
-	defaults.Validate()
-
-	// Self-healing: save the fully-merged and validated keymap back to disk
-	// ONLY if it differs from what was on disk to avoid constant disk thrashing.
-	mergedData, _ := json.MarshalIndent(defaults.ToConfig(), "", "  ")
-	if string(data) != string(mergedData) {
-		defaults.StartupWarnings = append(defaults.StartupWarnings, "Config: keymap file was updated to include missing keys or fix formatting")
-		_ = SaveKeyMap(defaults)
-	}
 
 	return defaults, nil
 }
@@ -329,7 +316,7 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 			if field.Type() == reflect.TypeFor[key.Binding]() {
 				fieldName := strings.ToLower(t.Field(i).Name)
 				if bCfg, ok := ciMap[fieldName]; ok {
-					if len(bCfg.Keys) > 0 {
+					if bCfg.Keys != nil {
 						helpDesc := bCfg.Help
 						if helpDesc == "" {
 							helpDesc = field.Interface().(key.Binding).Help().Desc
@@ -339,6 +326,7 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 							key.WithKeys(bCfg.Keys...),
 							key.WithHelp(helpKey, helpDesc),
 						)
+						newBinding.SetEnabled(len(bCfg.Keys) > 0)
 						field.Set(reflect.ValueOf(newBinding))
 					}
 				}
@@ -353,6 +341,21 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 			hasAssignCategory = true
 		}
 	}
+	for name, binding := range dashboardConfig {
+		if strings.EqualFold(name, "Quit") && slices.Equal(binding.Keys, []string{"ctrl+c", "ctrl+q"}) {
+			binding.Keys = []string{"ctrl+q"}
+			dashboardConfig[name] = binding
+		}
+	}
+	// Files written before the search section existed saved every default, and
+	// "/" and backspace were hard-coded alongside these two.
+	legacy := cfg.Search == nil
+	for name, binding := range dashboardConfig {
+		if legacy && strings.EqualFold(name, "Search") && slices.Equal(binding.Keys, []string{"f"}) {
+			binding.Keys = []string{"f", "/"}
+			dashboardConfig[name] = binding
+		}
+	}
 	// Migrate the former default `c` filter binding now used by AssignCategory.
 	if !hasAssignCategory {
 		for name, binding := range dashboardConfig {
@@ -362,6 +365,7 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 		}
 	}
 	applyToStruct(&k.Dashboard, dashboardConfig)
+	applyToStruct(&k.Search, cfg.Search)
 	settingsConfig := maps.Clone(cfg.Settings)
 	// The former default used both r and R for the same selected-setting reset.
 	// Leave Shift+R available for the new, separately configurable reset-all action.
@@ -379,6 +383,10 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 			binding.Keys = []string{"H", "shift+h"}
 			filePickerConfig[name] = binding
 		}
+		if legacy && strings.EqualFold(name, "Back") && slices.Equal(binding.Keys, []string{"left"}) {
+			binding.Keys = []string{"left", "backspace"}
+			filePickerConfig[name] = binding
+		}
 	}
 	applyToStruct(&k.FilePicker, filePickerConfig)
 	applyToStruct(&k.Duplicate, cfg.Duplicate)
@@ -388,7 +396,6 @@ func (k *KeyMap) ApplyConfig(cfg *KeyMapConfig) {
 	applyToStruct(&k.BatchConfirm, cfg.BatchConfirm)
 	applyToStruct(&k.Update, cfg.Update)
 	applyToStruct(&k.BugReport, cfg.BugReport)
-	applyToStruct(&k.CategoryMgr, cfg.CategoryMgr)
 	applyToStruct(&k.SpeedLimits, cfg.SpeedLimits)
 	applyToStruct(&k.QuitConfirm, cfg.QuitConfirm)
 }
@@ -404,7 +411,7 @@ func (k *KeyMap) ToConfig() *KeyMapConfig {
 			if field.Type() == reflect.TypeFor[key.Binding]() {
 				binding := field.Interface().(key.Binding)
 				m[t.Field(i).Name] = KeyBindingConfig{
-					Keys: binding.Keys(),
+					Keys: append([]string{}, binding.Keys()...),
 					Help: binding.Help().Desc,
 				}
 			}
@@ -414,6 +421,7 @@ func (k *KeyMap) ToConfig() *KeyMapConfig {
 
 	return &KeyMapConfig{
 		Dashboard:      structToMap(k.Dashboard),
+		Search:         structToMap(k.Search),
 		Input:          structToMap(k.Input),
 		FilePicker:     structToMap(k.FilePicker),
 		Duplicate:      structToMap(k.Duplicate),
@@ -423,7 +431,6 @@ func (k *KeyMap) ToConfig() *KeyMapConfig {
 		BatchConfirm:   structToMap(k.BatchConfirm),
 		Update:         structToMap(k.Update),
 		BugReport:      structToMap(k.BugReport),
-		CategoryMgr:    structToMap(k.CategoryMgr),
 		SpeedLimits:    structToMap(k.SpeedLimits),
 		QuitConfirm:    structToMap(k.QuitConfirm),
 	}
@@ -465,8 +472,8 @@ func (k *KeyMap) Validate() {
 					subField := subV.Field(j)
 					if subField.Type() == reflect.TypeFor[key.Binding]() {
 						b := subField.Interface().(key.Binding)
-						// If the binding is uninitialized or has no keys configured, restore the default binding
-						if len(b.Keys()) == 0 {
+						// If the binding is uninitialized, restore the default binding
+						if b.Keys() == nil {
 							subField.Set(subDV.Field(j))
 						}
 					}
@@ -478,6 +485,10 @@ func (k *KeyMap) Validate() {
 
 func DefaultKeyMap() *KeyMap {
 	return &KeyMap{
+		Search: SearchKeyMap{
+			Apply:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "apply search")),
+			Cancel: key.NewBinding(key.WithKeys("esc", "ctrl+c"), key.WithHelp("esc/ctrl+c", "cancel search")),
+		},
 		Dashboard: DashboardKeyMap{
 			TabAll: key.NewBinding(key.WithKeys("0"), key.WithHelp("0", "all downloads")),
 			TabQueued: key.NewBinding(
@@ -548,6 +559,7 @@ func DefaultKeyMap() *KeyMap {
 				key.WithKeys("h"),
 				key.WithHelp("h", "toggle help"),
 			),
+			HelpClose: key.NewBinding(key.WithKeys("esc")),
 			ReportBug: key.NewBinding(
 				key.WithKeys("?"),
 				key.WithHelp("?", "bug report"),
@@ -563,7 +575,7 @@ func DefaultKeyMap() *KeyMap {
 				key.WithHelp("shift+o", "open folder"),
 			),
 			Quit: key.NewBinding(
-				key.WithKeys("ctrl+c", "ctrl+q"),
+				key.WithKeys("ctrl+q"),
 				key.WithHelp("ctrl+q", "quit"),
 			),
 			ForceQuit: key.NewBinding(
@@ -606,6 +618,8 @@ func DefaultKeyMap() *KeyMap {
 				key.WithKeys("G"),
 				key.WithHelp("shift+g", "bottom"),
 			),
+			LogOpen:         key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "open log message")),
+			LogMessageClose: key.NewBinding(key.WithKeys("enter", "esc"), key.WithHelp("enter/esc", "close message")),
 			LogClose: key.NewBinding(
 				key.WithKeys("esc"),
 				key.WithHelp("esc", "close log"),
@@ -642,13 +656,14 @@ func DefaultKeyMap() *KeyMap {
 				key.WithKeys("enter"),
 				key.WithHelp("enter", "use current"),
 			),
+			SelectFile: key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select file")),
 			GotoHome: key.NewBinding(
 				key.WithKeys("H", "shift+h"),
 				key.WithHelp("shift+h", "home"),
 			),
 			Back: key.NewBinding(
-				key.WithKeys("left"),
-				key.WithHelp("\u2190", "back"),
+				key.WithKeys("left", "backspace"),
+				key.WithHelp("\u2190/backspace", "back"),
 			),
 			Forward: key.NewBinding(
 				key.WithKeys("right"),
@@ -704,8 +719,10 @@ func DefaultKeyMap() *KeyMap {
 			),
 		},
 		Settings: SettingsKeyMap{
-			MoveCategoryUp:   key.NewBinding(key.WithKeys("shift+up", "K"), key.WithHelp("shift+\u2191/K", "move up")),
-			MoveCategoryDown: key.NewBinding(key.WithKeys("shift+down", "J"), key.WithHelp("shift+\u2193/J", "move down")),
+			ScrollDetailsUp:   key.NewBinding(key.WithKeys("pgup"), key.WithHelp("PgUp", "scroll up")),
+			ScrollDetailsDown: key.NewBinding(key.WithKeys("pgdown"), key.WithHelp("PgDn", "scroll down")),
+			MoveCategoryUp:    key.NewBinding(key.WithKeys("shift+up", "K"), key.WithHelp("shift+\u2191/K", "move up")),
+			MoveCategoryDown:  key.NewBinding(key.WithKeys("shift+down", "J"), key.WithHelp("shift+\u2193/J", "move down")),
 			Tab1: key.NewBinding(
 				key.WithKeys("1"),
 				key.WithHelp("1", "general"),
@@ -768,6 +785,8 @@ func DefaultKeyMap() *KeyMap {
 			),
 		},
 		SettingsEditor: SettingsEditorKeyMap{
+			NextField: key.NewBinding(key.WithKeys("tab", "down"), key.WithHelp("tab/\u2193", "next field")),
+			PrevField: key.NewBinding(key.WithKeys("shift+tab", "up"), key.WithHelp("shift+tab/\u2191", "previous field")),
 			Confirm: key.NewBinding(
 				key.WithKeys("enter"),
 				key.WithHelp("enter", "confirm"),
@@ -815,16 +834,6 @@ func DefaultKeyMap() *KeyMap {
 				key.WithHelp("esc/q", "cancel"),
 			),
 		},
-		CategoryMgr: CategoryManagerKeyMap{
-			Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("\u2191/k", "up")),
-			Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("\u2193/j", "down")),
-			Edit:   key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "edit")),
-			Add:    key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "add")),
-			Delete: key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete")),
-			Toggle: key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "toggle")),
-			Tab:    key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next field")),
-			Close:  key.NewBinding(key.WithKeys("esc", "q"), key.WithHelp("esc/q", "save & close")),
-		},
 		SpeedLimits: SpeedLimitsKeyMap{
 			Up:    key.NewBinding(key.WithKeys("up"), key.WithHelp("\u2191", "up")),
 			Down:  key.NewBinding(key.WithKeys("down"), key.WithHelp("\u2193", "down")),
@@ -868,7 +877,7 @@ func (k DashboardKeyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.TabAll, k.TabQueued, k.TabActive, k.TabDone, k.NextTab, k.PrevTab},
 		{k.Add, k.AddFromClipboard, k.BatchImport, k.Search, k.CategoryFilter, k.AssignCategory, k.Pause, k.Refresh, k.Delete, k.PurgeFile, k.Settings, k.SpeedLimits, k.PinTab},
-		{k.Log, k.CopyURL, k.CopyID, k.OpenFile, k.OpenFolder, k.ToggleHelp, k.ReportBug, k.Quit},
+		{k.Log, k.CopyURL, k.CopyID, k.OpenFile, k.OpenFolder, k.ToggleHelp, k.ReportBug, k.Quit, k.ForceQuit},
 	}
 }
 
@@ -881,11 +890,11 @@ func (k InputKeyMap) FullHelp() [][]key.Binding {
 }
 
 func (k FilePickerKeyMap) ShortHelp() []key.Binding {
-	return []key.Binding{k.Back, k.Forward, k.UseDir, k.GotoHome, k.Open, k.Jump, k.Cancel}
+	return []key.Binding{k.Back, k.Forward, k.UseDir, k.SelectFile, k.GotoHome, k.Open, k.Jump, k.Cancel}
 }
 
 func (k FilePickerKeyMap) FullHelp() [][]key.Binding {
-	return [][]key.Binding{{k.Back, k.Forward, k.UseDir, k.GotoHome, k.Open, k.Jump, k.Cancel}}
+	return [][]key.Binding{{k.Back, k.Forward, k.UseDir, k.SelectFile, k.GotoHome, k.Open, k.Jump, k.Cancel}}
 }
 
 func (k DuplicateKeyMap) ShortHelp() []key.Binding {
@@ -912,7 +921,7 @@ func (k SettingsKeyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Tab1, k.Tab2, k.Tab3, k.Tab4, k.Tab5, k.Tab6, k.Tab7},
 		{k.PrevTab, k.NextTab, k.Up, k.Down, k.Edit, k.Reset, k.Browse, k.ReportBug, k.Close},
-		{k.MoveCategoryUp, k.MoveCategoryDown, k.DeleteCategory, k.ResetAll},
+		{k.MoveCategoryUp, k.MoveCategoryDown, k.DeleteCategory, k.ResetAll, k.ScrollDetailsUp, k.ScrollDetailsDown},
 	}
 }
 
@@ -921,7 +930,7 @@ func (k SettingsEditorKeyMap) ShortHelp() []key.Binding {
 }
 
 func (k SettingsEditorKeyMap) FullHelp() [][]key.Binding {
-	return [][]key.Binding{{k.Confirm, k.Cancel}}
+	return [][]key.Binding{{k.Confirm, k.Cancel, k.NextField, k.PrevField}}
 }
 
 func (k BatchConfirmKeyMap) ShortHelp() []key.Binding {
@@ -946,17 +955,6 @@ func (k BugReportKeyMap) ShortHelp() []key.Binding {
 
 func (k BugReportKeyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{{k.Core, k.Extension, k.Cancel}}
-}
-
-func (k CategoryManagerKeyMap) ShortHelp() []key.Binding {
-	return []key.Binding{k.Up, k.Down, k.Edit, k.Add, k.Delete, k.Tab, k.Toggle, k.Close}
-}
-
-func (k CategoryManagerKeyMap) FullHelp() [][]key.Binding {
-	return [][]key.Binding{
-		{k.Up, k.Down, k.Edit, k.Tab, k.Toggle},
-		{k.Add, k.Delete, k.Close},
-	}
 }
 
 func (k SpeedLimitsKeyMap) ShortHelp() []key.Binding {

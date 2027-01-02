@@ -190,33 +190,38 @@ func (m RootModel) updateDuplicateWarning(msg tea.KeyPressMsg) (tea.Model, tea.C
 	return m, nil
 }
 
-func (m RootModel) updateQuitConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	confirmQuit := func() (tea.Model, tea.Cmd) {
-		if m.cancelEnqueue != nil {
-			m.cancelEnqueue()
-		}
-		m.releasePowerInhibitor()
-		m.shuttingDown = true
-		return m, shutdownCmd(m.Service)
+func (m RootModel) beginShutdown() (tea.Model, tea.Cmd) {
+	if m.cancelEnqueue != nil {
+		m.cancelEnqueue()
 	}
+	m.releasePowerInhibitor()
+	m.shuttingDown = true
+	return m, shutdownCmd(m.Service)
+}
+
+func (m RootModel) updateQuitConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	cancelQuit := func() (tea.Model, tea.Cmd) {
 		m.state = DashboardState
 		m.quitConfirmFocused = 0
 		return m, nil
+	}
+	// Check first: the default Cancel binding also contains ctrl+c.
+	if key.Matches(msg, m.keys.Dashboard.ForceQuit) {
+		return m.beginShutdown()
 	}
 	if key.Matches(msg, m.keys.QuitConfirm.Left) || key.Matches(msg, m.keys.QuitConfirm.Right) {
 		m.quitConfirmFocused = 1 - m.quitConfirmFocused
 		return m, nil
 	}
 	if key.Matches(msg, m.keys.QuitConfirm.Yes) {
-		return confirmQuit()
+		return m.beginShutdown()
 	}
 	if key.Matches(msg, m.keys.QuitConfirm.No) {
 		return cancelQuit()
 	}
 	if key.Matches(msg, m.keys.QuitConfirm.Select) {
 		if m.quitConfirmFocused == 0 {
-			return confirmQuit()
+			return m.beginShutdown()
 		}
 		return cancelQuit()
 	}

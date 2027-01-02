@@ -14,8 +14,8 @@ import (
 func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Handle search input FIRST when active (intercepts ALL keys)
 	if m.searchActive {
-		switch msg.String() {
-		case "esc", "Q", "ctrl+c":
+		switch {
+		case key.Matches(msg, m.keys.Search.Cancel):
 			// Cancel search and clear query
 			m.searchActive = false
 			m.searchInput.Blur()
@@ -23,7 +23,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.searchInput.SetValue("")
 			m.UpdateListItems()
 			return m, nil
-		case "enter":
+		case key.Matches(msg, m.keys.Search.Apply):
 			// Commit search (keep filter applied)
 			m.searchActive = false
 			m.searchInput.Blur()
@@ -38,14 +38,14 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if m.logFocused && (msg.String() == "enter" || key.Matches(msg,
+	if m.logFocused && key.Matches(msg, m.keys.Dashboard.LogOpen,
 		m.keys.Dashboard.LogClose, m.keys.Dashboard.LogUp, m.keys.Dashboard.LogDown,
-		m.keys.Dashboard.LogTop, m.keys.Dashboard.LogBottom)) {
+		m.keys.Dashboard.LogTop, m.keys.Dashboard.LogBottom) {
 		return m.updateActivityLog(msg)
 	}
 
 	// Focus search.
-	if msg.String() == "/" || key.Matches(msg, m.keys.Dashboard.Search) {
+	if key.Matches(msg, m.keys.Dashboard.Search) {
 		m.searchActive = true
 		m.searchInput.Focus()
 		return m, nil
@@ -98,7 +98,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return switchTab(TabDone)
 	}
-	// Quit
+	// Both keys ask first. Pressing ForceQuit again confirms.
 	if key.Matches(msg, m.keys.Dashboard.Quit, m.keys.Dashboard.ForceQuit) {
 		m.state = QuitConfirmState
 		m.quitConfirmFocused = 0
@@ -406,12 +406,10 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Block bare ESC from propagating (only quit via ctrl+q/ctrl+c)
-	if msg.String() == "esc" {
-		return m, nil
-	}
-
-	// Pass messages to the list for navigation/filtering
+	// Use the configured cursor keys and keep quit handling in the dashboard.
+	m.list.KeyMap.CursorUp = m.keys.Dashboard.Up
+	m.list.KeyMap.CursorDown = m.keys.Dashboard.Down
+	m.list.DisableQuitKeybindings()
 	var cmd tea.Cmd
 	m.list, cmd = m.list.Update(msg)
 	return m, cmd

@@ -177,7 +177,11 @@ func (m *RootModel) handleFilePickerGotoHome() tea.Cmd {
 			targetDir = filepath.Join(homeDir, "Downloads")
 		}
 	}
-	m.filepicker = newFilepicker(targetDir)
+	fp := newFilepicker(targetDir)
+	fp.FileAllowed = m.filepicker.FileAllowed
+	fp.DirAllowed = m.filepicker.DirAllowed
+	fp.AllowedTypes = m.filepicker.AllowedTypes
+	m.filepicker = fp
 	return m.filepicker.Init()
 }
 
@@ -190,13 +194,6 @@ func (m *RootModel) applyFilePickerMode(fileAllowed, dirAllowed bool) {
 	m.filepicker.FileAllowed = fileAllowed
 	m.filepicker.DirAllowed = dirAllowed
 
-	if fileAllowed {
-		m.filepicker.KeyMap.Select = key.NewBinding(key.WithKeys(".", "enter"))
-		m.filepicker.KeyMap.Open = key.NewBinding(key.WithKeys(".", "enter", "right"))
-	} else {
-		m.filepicker.KeyMap.Select = key.NewBinding(key.WithKeys("."))
-		m.filepicker.KeyMap.Open = key.NewBinding(key.WithKeys(".", "right"))
-	}
 }
 
 func (m *RootModel) openDirectoryPicker(origin FilePickerOrigin, originalPath, browseDir string, fileAllowed, dirAllowed bool) tea.Cmd {
@@ -313,4 +310,21 @@ func (m *RootModel) checkRestartRequirement() bool {
 		}
 	}
 	return false
+}
+
+// shortcutHint renders "[key] label", or nothing when the binding is disabled.
+func shortcutHint(binding key.Binding, label string) string {
+	if !binding.Enabled() {
+		return ""
+	}
+	return "[" + binding.Help().Key + "] " + label
+}
+
+// shortcutLabel renders label with its shortcut, keeping the label when the
+// binding is disabled.
+func shortcutLabel(binding key.Binding, label string) string {
+	if !binding.Enabled() {
+		return label
+	}
+	return shortcutHint(binding, label)
 }

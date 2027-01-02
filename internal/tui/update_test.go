@@ -925,8 +925,8 @@ func TestUpdate_QuitCancelsEnqueueContext(t *testing.T) {
 		cancelEnqueue: cancel,
 	}
 
-	// ctrl+c should open the quit confirmation modal, not shut down immediately
-	updated, _ := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	// Ctrl+Q opens the quit confirmation modal.
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl})
 	m2 := updated.(RootModel)
 
 	if m2.state != QuitConfirmState {
@@ -947,6 +947,50 @@ func TestUpdate_QuitCancelsEnqueueContext(t *testing.T) {
 	case <-ctx.Done():
 	default:
 		t.Fatal("expected quit to cancel enqueue context")
+	}
+}
+
+func TestForceQuitAsksThenQuitsOnSecondPress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		keys []string
+		code rune
+	}{
+		{"default", nil, 'c'},
+		{"remapped", []string{"ctrl+s"}, 's'},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := RootModel{
+				state:         DashboardState,
+				keys:          config.DefaultKeyMap(),
+				list:          NewDownloadList(80, 20),
+				cancelEnqueue: cancel,
+				// Keep Update from reloading the keymap from disk.
+				lastConfigCheckTime: time.Now(),
+			}
+			if tc.keys != nil {
+				m.keys.Dashboard.ForceQuit.SetKeys(tc.keys...)
+				updated, _ := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+				m = updated.(RootModel)
+				if m.state != DashboardState || m.shuttingDown {
+					t.Fatal("the old force-quit key should have no effect")
+				}
+			}
+
+			press := tea.KeyPressMsg{Code: tc.code, Mod: tea.ModCtrl}
+			updated, _ := m.Update(press)
+			m = updated.(RootModel)
+			if m.state != QuitConfirmState || m.shuttingDown || ctx.Err() != nil {
+				t.Fatal("the first press should only ask for confirmation")
+			}
+			updated, cmd := m.Update(press)
+			m = updated.(RootModel)
+			if !m.shuttingDown || cmd == nil || ctx.Err() == nil {
+				t.Fatal("the second press should begin shutdown")
+			}
+		})
 	}
 }
 
@@ -1090,15 +1134,14 @@ func TestQuitConfirm_LMovesToNo(t *testing.T) {
 	}
 }
 
-func TestQuitConfirm_CtrlCCancels(t *testing.T) {
+func TestQuitConfirm_CtrlCCancelsWhenNotForceQuit(t *testing.T) {
 	m := newQuitConfirmModel()
+	m.keys.Dashboard.ForceQuit.SetEnabled(false)
+	m.lastConfigCheckTime = time.Now() // keep Update from reloading the keymap
 	updated, _ := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 	m2 := updated.(RootModel)
-	if m2.state != DashboardState {
-		t.Fatal("expected ctrl+c to return to dashboard from quit confirm modal")
-	}
-	if m2.shuttingDown {
-		t.Fatal("expected no shutdown on ctrl+c cancel")
+	if m2.state != DashboardState || m2.shuttingDown {
+		t.Fatal("expected ctrl+c to cancel when ForceQuit is disabled")
 	}
 }
 
@@ -1385,7 +1428,7 @@ func TestUpdate_DashboardSlashSearchesInsteadOfFilteringList(t *testing.T) {
 func TestUpdate_DashboardSearchEscapeKeysClearAndExit(t *testing.T) {
 	for _, keyPress := range []tea.KeyPressMsg{
 		{Code: tea.KeyEscape},
-		{Code: 'q', Text: "Q", Mod: tea.ModShift},
+		{Code: 'c', Mod: tea.ModCtrl},
 	} {
 		t.Run(keyPress.String(), func(t *testing.T) {
 			m := InitialRootModel(1701, "test", nil, nil, config.DefaultSettings(), false)

@@ -51,7 +51,7 @@ Surge allows you to customize your keyboard shortcuts by editing the `keymap.jso
 - **macOS:** `~/Library/Application Support/surge/keymap.json`
 - **Linux:** `~/.config/surge/keymap.json`
 
-Surge will automatically generate this file with all default keybindings (including Vim-style keys) on the first startup.
+Run `surge config keymap` to print missing bindings as JSON. Run `surge config keymap --write` (or `-w`) to add them to the file. If the file is absent, the command lists or writes all defaults. Starting Surge leaves the file as written.
 
 ### Structure
 
@@ -62,7 +62,6 @@ The `keymap.json` file is structured into nested sections matching each TUI stat
   "dashboard": {
     "Quit": {
       "keys": [
-        "ctrl+c",
         "ctrl+q"
       ],
       "help": "quit"
@@ -78,15 +77,11 @@ The `keymap.json` file is structured into nested sections matching each TUI stat
 }
 ```
 
-*Note: You do not need to specify all keys. Surge will automatically validate and fall back to internal defaults for any missing or invalid keybindings on startup.*
+Omit a binding to use its built-in default. To replace its shortcuts, list only the keys you want. To disable it, set `"keys": []`.
 
-### Ambiguous Bindings & ForceQuit
+The dashboard's `Quit` (Ctrl+Q) and `ForceQuit` (Ctrl+C) both ask for confirmation. Pressing `ForceQuit` again in the confirmation quits. Surge saves download progress in either case.
 
-By default, both `Quit` and `ForceQuit` in the dashboard bind `ctrl+c`. 
-- **Quit** (`ctrl+c` or `ctrl+q`) initiates a graceful shutdown of all active download tasks, ensuring that progress and state are fully persisted before exiting the application.
-- **ForceQuit** (`ctrl+c`) performs an immediate exit of the application without waiting for the graceful shutdown of the background download engine.
-
-If you choose to customize these bindings, you can separate them (e.g. binding `Quit` exclusively to `ctrl+q` and `ForceQuit` exclusively to `ctrl+c`) to avoid any ambiguity during normal exit.
+The `search` section controls `Apply` and `Cancel` in the dashboard, help, and settings. The `file_picker.Jump` binding accepts case-sensitive ranges (`a-z`, `A-Z`, and `0-9`) and individual characters. A matching key jumps to names beginning with that character regardless of filename case. For example, `"Jump": {"keys": ["a-z", "0-9"]}` lets lowercase `l` jump while `"Open": {"keys": ["L"]}` assigns uppercase `L` to select the highlighted entry.
 
 ## Directory Structure
 
@@ -182,7 +177,7 @@ it, and you can still assign it from the dashboard category picker. In
 
 These dialogs initially select **Cancel**. Changes remain staged in Settings until you save and close it.
 
-Category rows show their own shortcut help. Left/right tab switching is inactive while the category list is focused; use `1`–`7` to switch settings tabs. In a category editor, Tab/Down and Shift+Tab/Up move between fields. The `Reset`, `ResetAll`, and `DeleteCategory` bindings can be customized in the `settings` section of the keymap.
+Category rows show their own shortcut help. Left/right tab switching is inactive while the category list is focused; use `1`–`7` to switch settings tabs. In a category editor, `settings_editor.NextField` (Tab/Down) and `settings_editor.PrevField` (Shift+Tab/Up) move between fields. The `Reset`, `ResetAll`, and `DeleteCategory` bindings can be customized in the `settings` section of the keymap.
 
 ### Assigning a download category
 

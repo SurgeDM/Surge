@@ -766,12 +766,10 @@ func newFilepicker(currentDir string) filepicker.Model {
 	fp.ShowPermissions = true
 	fp.SetHeight(FilePickerHeight)
 
-	// Re-bind Select and Open to '.' per user preference.
-	// We also keep 'right' for Open to allow directory navigation.
-	fp.KeyMap.Select = key.NewBinding(key.WithKeys("."))
-	fp.KeyMap.Open = key.NewBinding(key.WithKeys(".", "right"))
-	// Keep ESC reserved for dismissing the modal; use left/backspace/h to go up.
-	fp.KeyMap.Back = key.NewBinding(key.WithKeys("h", "backspace", "left"))
+	// Modal actions are supplied from the active keymap on each keypress.
+	fp.KeyMap.Back = key.Binding{}
+	fp.KeyMap.Open = key.Binding{}
+	fp.KeyMap.Select = key.Binding{}
 
 	applyFilepickerTheme(&fp)
 

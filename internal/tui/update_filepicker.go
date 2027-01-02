@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"charm.land/bubbles/v2/filepicker"
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/utils"
@@ -64,10 +65,6 @@ func (m RootModel) updateFilePicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// H key to jump to default download directory
 	if key.Matches(msg, m.keys.FilePicker.GotoHome) {
 		cmd := m.handleFilePickerGotoHome()
-		if m.filepickerOrigin == FilePickerOriginTheme {
-			m.applyFilePickerMode(true, false)
-			m.filepicker.AllowedTypes = []string{".toml"}
-		}
 		return m, cmd
 	}
 
@@ -77,67 +74,81 @@ func (m RootModel) updateFilePicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleFilePickerSelection(m.filepicker.CurrentDirectory)
 	}
 
-	// Jump to file/folder by typing its first letter
-	if len(msg.Text) == 1 {
-		char := strings.ToLower(msg.Text)
-		if (char >= "a" && char <= "z") || (char >= "0" && char <= "9") {
-			var handled bool
-			m, handled = m.handleFilepickerJump(char)
-			if handled {
-				return m, nil
-			}
-		}
-	}
-
-	// Pass key to filepicker
-	var cmd tea.Cmd
-	m.filepicker, cmd = m.filepicker.Update(msg)
-
-	// Check if a directory was selected
+	m, cmd := m.updateFilePickerKeys(msg)
 	if didSelect, path := m.filepicker.DidSelectFile(msg); didSelect {
 		return m.handleFilePickerSelection(path)
 	}
-
 	return m, cmd
 }
 
 func (m RootModel) updateBatchFilePicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, m.keys.FilePicker.Cancel) {
-		// Reset filepicker to directory mode and return
 		m.resetFilepickerToDirMode()
 		m.state = DashboardState
 		return m, nil
 	}
-
-	// H key to jump to default download directory
 	if key.Matches(msg, m.keys.FilePicker.GotoHome) {
 		cmd := m.handleFilePickerGotoHome()
-		m.applyFilePickerMode(true, false)
 		return m, cmd
 	}
 
-	// Jump to file/folder by typing its first letter
-	if len(msg.Text) == 1 {
-		char := strings.ToLower(msg.Text)
-		if (char >= "a" && char <= "z") || (char >= "0" && char <= "9") {
-			var handled bool
-			m, handled = m.handleFilepickerJump(char)
-			if handled {
-				return m, nil
-			}
-		}
-	}
-
-	// Pass key to filepicker
-	var cmd tea.Cmd
-	m.filepicker, cmd = m.filepicker.Update(msg)
-
-	// Check if a file was selected
+	m, cmd := m.updateFilePickerKeys(msg)
 	if didSelect, path := m.filepicker.DidSelectFile(msg); didSelect {
 		return m.handleBatchFileSelection(path)
 	}
-
 	return m, cmd
+}
+
+func (m RootModel) updateFilePickerKeys(msg tea.KeyPressMsg) (RootModel, tea.Cmd) {
+	keys := m.keys.FilePicker
+	m.filepicker.KeyMap.Back = keys.Back
+	selectKeys := append([]string(nil), keys.Open.Keys()...)
+	if m.filepicker.FileAllowed {
+		selectKeys = append(selectKeys, keys.SelectFile.Keys()...)
+	}
+	m.filepicker.KeyMap.Select = key.NewBinding(key.WithKeys(selectKeys...))
+	m.filepicker.KeyMap.Open = key.NewBinding(key.WithKeys(append(selectKeys, keys.Forward.Keys()...)...))
+
+	// Explicit actions take priority over the configurable jump ranges and the
+	// picker's built-in navigation, which it would otherwise check first.
+	if key.Matches(msg, m.filepicker.KeyMap.Back, m.filepicker.KeyMap.Open) {
+		keyMap := m.filepicker.KeyMap
+		m.filepicker.KeyMap = filepicker.KeyMap{Back: keyMap.Back, Open: keyMap.Open, Select: keyMap.Select}
+		var cmd tea.Cmd
+		m.filepicker, cmd = m.filepicker.Update(msg)
+		m.filepicker.KeyMap = keyMap
+		return m, cmd
+	}
+	if matchesFilePickerJump(msg, keys.Jump) {
+		if jumped, ok := m.handleFilepickerJump(strings.ToLower(msg.Text)); ok {
+			return jumped, nil
+		}
+	}
+	var cmd tea.Cmd
+	m.filepicker, cmd = m.filepicker.Update(msg)
+	return m, cmd
+}
+
+func matchesFilePickerJump(msg tea.KeyPressMsg, binding key.Binding) bool {
+	// Lock keys are reported as modifiers by some terminals.
+	const ignored = tea.ModShift | tea.ModCapsLock | tea.ModNumLock | tea.ModScrollLock
+	if !binding.Enabled() || len([]rune(msg.Text)) != 1 || msg.Mod&^ignored != 0 {
+		return false
+	}
+	for _, candidate := range binding.Keys() {
+		// The designated ranges match the typed character, including its case.
+		switch candidate {
+		case "a-z", "A-Z", "0-9":
+			if len(msg.Text) == 1 && msg.Text[0] >= candidate[0] && msg.Text[0] <= candidate[2] {
+				return true
+			}
+		default:
+			if msg.String() == candidate {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m RootModel) handleFilepickerJump(char string) (RootModel, bool) {

@@ -10,14 +10,14 @@ import (
 
 func (m RootModel) updateSettingsSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.settingsSearchActive {
-		switch msg.String() {
-		case "esc", "Q", "ctrl+c":
+		switch {
+		case key.Matches(msg, m.keys.Search.Cancel):
 			m.settingsSearchActive = false
 			m.settingsSearchInput.Blur()
 			m.settingsSearchQuery = ""
 			m.settingsSearchInput.SetValue("")
 			return m, nil
-		case "enter":
+		case key.Matches(msg, m.keys.Search.Apply):
 			m.settingsSearchActive = false
 			m.settingsSearchInput.Blur()
 			return m, nil
@@ -28,7 +28,7 @@ func (m RootModel) updateSettingsSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 			return m, cmd
 		}
 	}
-	if msg.String() == "/" || key.Matches(msg, m.keys.Dashboard.Search) {
+	if key.Matches(msg, m.keys.Dashboard.Search) {
 		m.settingsSearchActive = true
 		m.settingsSearchInput.Prompt = ""
 		m.settingsSearchInput.Placeholder = "Type to search..."
@@ -40,12 +40,12 @@ func (m RootModel) updateSettingsSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 
 func (m RootModel) settingsSearchTitle() string {
 	if m.settingsSearchActive {
-		return " " + lipgloss.NewStyle().Foreground(colors.Cyan()).Render("> ") + m.settingsSearchInput.View() + " [esc] Exit "
+		return " " + lipgloss.NewStyle().Foreground(colors.Cyan()).Render("> ") + m.settingsSearchInput.View() + " " + shortcutHint(m.keys.Search.Cancel, "Exit") + " "
 	}
 	if m.settingsSearchQuery != "" {
-		return " " + lipgloss.NewStyle().Foreground(colors.Cyan()).Render("> ") + m.settingsSearchQuery + " [" + m.keys.Dashboard.Search.Help().Key + "] Edit "
+		return " " + lipgloss.NewStyle().Foreground(colors.Cyan()).Render("> ") + m.settingsSearchQuery + " " + shortcutHint(m.keys.Dashboard.Search, "Edit") + " "
 	}
-	return " [" + m.keys.Dashboard.Search.Help().Key + "] Search "
+	return " " + shortcutHint(m.keys.Dashboard.Search, "Search") + " "
 }
 
 // Resolve filtered rows back to their original category before reading or editing.

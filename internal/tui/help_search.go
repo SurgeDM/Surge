@@ -7,14 +7,14 @@ import (
 
 func (m RootModel) updateHelpModal(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.helpSearchActive {
-		switch msg.String() {
-		case "esc", "Q", "ctrl+c":
+		switch {
+		case key.Matches(msg, m.keys.Search.Cancel):
 			m.helpSearchActive = false
 			m.helpSearchInput.Blur()
 			m.helpSearchQuery = ""
 			m.helpSearchInput.SetValue("")
 			return m, nil
-		case "enter":
+		case key.Matches(msg, m.keys.Search.Apply):
 			m.helpSearchActive = false
 			m.helpSearchInput.Blur()
 			return m, nil
@@ -32,7 +32,7 @@ func (m RootModel) updateHelpModal(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.helpSearchInput.SetWidth(30)
 		return m, m.helpSearchInput.Focus()
 	}
-	if msg.String() == "esc" || key.Matches(msg, m.keys.Dashboard.ToggleHelp) {
+	if key.Matches(msg, m.keys.Dashboard.HelpClose, m.keys.Dashboard.ToggleHelp) {
 		m.state = DashboardState
 	}
 	return m, nil
@@ -40,10 +40,10 @@ func (m RootModel) updateHelpModal(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m RootModel) helpSearchTitle() string {
 	if m.helpSearchActive {
-		return " > " + m.helpSearchInput.View() + " [esc] Exit "
+		return " > " + m.helpSearchInput.View() + " " + shortcutHint(m.keys.Search.Cancel, "Exit") + " "
 	}
 	if m.helpSearchQuery != "" {
-		return " > " + m.helpSearchQuery + " [" + m.keys.Dashboard.Search.Help().Key + "] Edit "
+		return " > " + m.helpSearchQuery + " " + shortcutHint(m.keys.Dashboard.Search, "Edit") + " "
 	}
-	return " [" + m.keys.Dashboard.Search.Help().Key + "] Search "
+	return " " + shortcutHint(m.keys.Dashboard.Search, "Search") + " "
 }

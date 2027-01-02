@@ -326,22 +326,8 @@ func TestLoadKeyMapMigratesFormerSettingsTabHelp(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var persisted KeyMapConfig
-				if err := json.Unmarshal(saved, &persisted); err != nil {
-					t.Fatal(err)
-				}
-				if got := persisted.Settings[tc.tab]; got.Help != wantHelp || !reflect.DeepEqual(got.Keys, binding.Keys) {
-					t.Fatalf("persisted binding = %+v, want help %q and keys %v", got, wantHelp, binding.Keys)
-				}
-				if _, err := LoadKeyMap(); err != nil {
-					t.Fatal(err)
-				}
-				again, err := os.ReadFile(GetKeyMapConfigPath())
-				if err != nil {
-					t.Fatal(err)
-				}
-				if string(saved) != string(again) {
-					t.Fatal("keymap changed on second load")
+				if string(saved) != string(data) {
+					t.Fatal("loading the keymap changed the file")
 				}
 			})
 		}

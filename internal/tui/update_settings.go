@@ -16,7 +16,7 @@ import (
 type extensionTokenFlashFadeMsg struct{}
 
 func (m RootModel) updateSettings(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if !m.SettingsIsEditing && (m.settingsSearchActive || msg.String() == "/" || key.Matches(msg, m.keys.Dashboard.Search)) {
+	if !m.SettingsIsEditing && (m.settingsSearchActive || key.Matches(msg, m.keys.Dashboard.Search)) {
 		model, cmd := m.updateSettingsSearch(msg)
 		next := model.(RootModel)
 		next.SettingsSelectedRow = 0
@@ -83,7 +83,6 @@ func (m RootModel) updateSettings(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 
 			// Navigation between fields
-			s := msg.String()
 
 			if m.catMgrEditField == 3 && key.Matches(msg, m.keys.Settings.Browse) {
 				if m.IsRemote {
@@ -98,13 +97,13 @@ func (m RootModel) updateSettings(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, m.openDirectoryPicker(FilePickerOriginCategory, originalPath, browseDir, false, true)
 			}
 
-			if s == "tab" || s == "down" {
+			if key.Matches(msg, m.keys.SettingsEditor.NextField) {
 				m.catMgrInputs[m.catMgrEditField].Blur()
 				m.catMgrEditField = (m.catMgrEditField + 1) % len(m.catMgrInputs)
 				m.catMgrInputs[m.catMgrEditField].Focus()
 				return m, nil
 			}
-			if s == "shift+tab" || s == "up" {
+			if key.Matches(msg, m.keys.SettingsEditor.PrevField) {
 				m.catMgrInputs[m.catMgrEditField].Blur()
 				m.catMgrEditField = (m.catMgrEditField - 1 + len(m.catMgrInputs)) % len(m.catMgrInputs)
 				m.catMgrInputs[m.catMgrEditField].Focus()
@@ -155,11 +154,11 @@ func (m RootModel) updateSettings(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// Not editing - handle navigation
 	if m.getCurrentSettingKey() == "category_enabled" && m.SettingsFocusedPane == 1 {
-		switch msg.Code {
-		case tea.KeyPgDown:
+		switch {
+		case key.Matches(msg, m.keys.Settings.ScrollDetailsDown):
 			m.settingsDetailScroll++
 			return m, nil
-		case tea.KeyPgUp:
+		case key.Matches(msg, m.keys.Settings.ScrollDetailsUp):
 			m.settingsDetailScroll--
 			return m, nil
 		}
