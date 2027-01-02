@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 
 	"github.com/SurgeDM/Surge/internal/service"
 	"github.com/SurgeDM/Surge/internal/types"
@@ -35,10 +34,8 @@ func StartHeadlessConsumer(ctx context.Context, service service.DownloadService)
 				case types.EventStarted:
 					fmt.Printf("Started: %s [%s]\n", msg.Filename, truncateID(msg.DownloadID))
 				case types.EventComplete:
-					atomic.AddInt32(&activeDownloads, -1)
 					fmt.Printf("Completed: %s [%s] (in %s)\n", msg.Filename, truncateID(msg.DownloadID), msg.Elapsed)
 				case types.EventError:
-					atomic.AddInt32(&activeDownloads, -1)
 					fmt.Printf("Error: %s [%s]: %v\n", msg.Filename, truncateID(msg.DownloadID), msg.Err)
 				case types.EventQueued:
 					fmt.Printf("Queued: %s [%s]\n", msg.Filename, truncateID(msg.DownloadID))
@@ -48,7 +45,11 @@ func StartHeadlessConsumer(ctx context.Context, service service.DownloadService)
 					fmt.Printf("Resumed: %s [%s]\n", msg.Filename, truncateID(msg.DownloadID))
 				case types.EventRemoved:
 					fmt.Printf("Removed: %s [%s]\n", msg.Filename, truncateID(msg.DownloadID))
-				case types.EventProgress, types.EventRequest, types.EventBatchRequest, types.EventBatchProgress, types.EventSystem:
+				case types.EventSystem:
+					if msg.Err != nil {
+						fmt.Printf("Error: [%s]: %v\n", truncateID(msg.DownloadID), msg.Err)
+					}
+				case types.EventProgress, types.EventRequest, types.EventBatchRequest, types.EventBatchProgress:
 					// Streaming/internal events are intentionally not logged to stdout.
 				}
 			}

@@ -24,11 +24,17 @@ const (
 )
 
 type DownloadEvent struct {
-	Type       EventType `json:"type"`
-	DownloadID string    `json:"download_id,omitempty"`
-	URL        string    `json:"url,omitempty"`
-	Filename   string    `json:"filename,omitempty"`
-	DestPath   string    `json:"dest_path,omitempty"`
+	Phase            string         `json:"phase,omitempty"`
+	Artifact         ArtifactPolicy `json:"artifact,omitzero"`
+	Processing       *bool          `json:"processing,omitempty"`
+	HookError        string         `json:"hook_error,omitempty"`
+	Moving           *bool          `json:"moving,omitempty"`
+	CategoryOverride *string        `json:"category_override,omitempty"`
+	Type             EventType      `json:"type"`
+	DownloadID       string         `json:"download_id,omitempty"`
+	URL              string         `json:"url,omitempty"`
+	Filename         string         `json:"filename,omitempty"`
+	DestPath         string         `json:"dest_path,omitempty"`
 
 	// Progress
 	Downloaded    int64   `json:"downloaded,omitempty"`
@@ -41,10 +47,16 @@ type DownloadEvent struct {
 	ChunkSize     int64   `json:"chunk_size,omitempty"`
 	ChunkProgress []int64 `json:"chunk_progress,omitempty"`
 
+	// CompletedRanges preserves file positions within partially downloaded chunks.
+	CompletedRanges []Task `json:"completed_ranges"`
+
 	// Completion
 	Elapsed   time.Duration `json:"elapsed,omitempty"`
 	AvgSpeed  float64       `json:"avg_speed,omitempty"`
 	Completed bool          `json:"completed,omitempty"`
+
+	// Only local, ownership-checked purge requests can delete a completed file.
+	PurgeArtifact bool `json:"-"`
 
 	// Error
 	Err error `json:"-"`
@@ -60,14 +72,17 @@ type DownloadEvent struct {
 	Mirrors      []string `json:"mirrors,omitempty"`
 
 	// Request
-	Headers map[string]string `json:"headers,omitempty"`
-	Path    string            `json:"path,omitempty"`
+	Headers              map[string]string `json:"headers,omitempty"`
+	Path                 string            `json:"path,omitempty"`
+	IsExplicitCategory   bool              `json:"is_explicit_category,omitempty"`
+	SkipDuplicateWarning bool              `json:"skip_duplicate_warning,omitempty"`
 
 	// Batch
 	BatchEvents []DownloadEvent `json:"batch_events,omitempty"`
 
 	// System
-	Message string `json:"message,omitempty"`
+	Message        string `json:"message,omitempty"`
+	ResyncRequired bool   `json:"resync_required,omitempty"`
 }
 
 func (m DownloadEvent) MarshalJSON() ([]byte, error) {

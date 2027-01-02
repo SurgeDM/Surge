@@ -2,7 +2,9 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"io"
+	"strings"
 
 	"github.com/SurgeDM/Surge/internal/tui/colors"
 	"github.com/SurgeDM/Surge/internal/tui/components"
@@ -12,12 +14,14 @@ import (
 	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // DownloadItem implements list.Item interface for downloads
 type DownloadItem struct {
 	download    *DownloadModel
 	spinnerView string
+	category    string
 }
 
 func (i DownloadItem) Title() string {
@@ -30,16 +34,7 @@ func (i DownloadItem) Title() string {
 func (i DownloadItem) Description() string {
 	d := i.download
 
-	// Get styled status using the shared component
-	var styledStatus string
-	if d.pausing {
-		styledStatus = lipgloss.NewStyle().Foreground(colors.StatePaused()).Render(i.spinnerView + " Pausing...")
-	} else if d.resuming {
-		styledStatus = lipgloss.NewStyle().Foreground(colors.StateDownloading()).Render(i.spinnerView + " Resuming...")
-	} else {
-		status := components.DetermineStatus(d.done, d.paused, d.err != nil, d.started, d.resuming)
-		styledStatus = status.RenderWithSpinner(i.spinnerView)
-	}
+	styledStatus := getDownloadStatus(d, i.spinnerView)
 
 	// Build progress info
 	pct := 0.0
@@ -47,22 +42,28 @@ func (i DownloadItem) Description() string {
 		pct = float64(d.Downloaded) / float64(d.Total) * 100
 	}
 
-	// Format: "⬇ Downloading • 45% • 2.5 MB/s • 50 MB / 100 MB"
+	// Format: "↓ Downloading • 45% • 2.5 MB/s • 50 MB / 100 MB"
 	sizeInfo := fmt.Sprintf("%s / %s",
 		utils.FormatBytes(d.Downloaded),
 		utils.FormatBytes(d.Total))
 
+	if d.done && d.err == nil {
+		sizeInfo = utils.FormatBytes(d.Downloaded)
+	}
+
 	speedInfo := ""
 	if d.Speed > 0 {
 		speedInfo = fmt.Sprintf(" \u2022 %s", utils.FormatSpeed(d.Speed))
-		if d.RateLimitSet && d.RateLimit > 0 {
-			speedInfo += fmt.Sprintf(" (Limit: %s)", utils.FormatRateLimit(d.RateLimit))
-		} else if d.RateLimitSet {
-			speedInfo += " (Limit: \u221E)"
+		if !d.done && d.RateLimitSet && d.RateLimit > 0 {
+			speedInfo += fmt.Sprintf(" (Limit: %s)", utils.FormatRateLimitDisplay(d.RateLimit))
 		}
 	}
 
-	return fmt.Sprintf("%s \u2022 %.0f%%%s \u2022 %s", styledStatus, pct, speedInfo, sizeInfo)
+	details := fmt.Sprintf("%s \u2022 %s", speedInfo, sizeInfo)
+	if !d.done || d.err != nil {
+		details = fmt.Sprintf(" \u2022 %.0f%%%s \u2022 %s", pct, speedInfo, sizeInfo)
+	}
+	return styledStatus + lipgloss.NewStyle().Foreground(colors.LightGray()).Render(details)
 }
 
 func (i DownloadItem) FilterValue() string {
@@ -102,11 +103,11 @@ func newDelegateKeyMap() *delegateKeyMap {
 }
 
 func newDownloadDelegate() downloadDelegate {
-	baseTitle := lipgloss.NewStyle().Foreground(colors.White()).Bold(true)
+	baseTitle := lipgloss.NewStyle().Foreground(colors.White())
 	baseDesc := lipgloss.NewStyle().Foreground(colors.LightGray())
 
-	selTitle := lipgloss.NewStyle().Foreground(colors.Pink()).Bold(true)
-	selDesc := lipgloss.NewStyle().Foreground(colors.Cyan())
+	selTitle := lipgloss.NewStyle().Foreground(colors.White())
+	selDesc := lipgloss.NewStyle().Foreground(colors.LightGray())
 
 	return downloadDelegate{
 		keys:           newDelegateKeyMap(),
@@ -157,14 +158,43 @@ func (d downloadDelegate) Render(w io.Writer, m list.Model, index int, listItem 
 		availableWidth = 1
 	}
 
-	title := utils.TruncateMiddle(i.Title(), availableWidth)
+	title := i.Title()
+	if i.category != "" {
+		category := lipgloss.NewStyle().Foreground(colors.LightGray()).Render("[" + i.category + "]")
+		titleWidth := availableWidth - lipgloss.Width(category) - 1
+		if titleWidth < 1 {
+			titleWidth = 1
+		}
+		title = utils.TruncateMiddle(title, titleWidth)
+		space := availableWidth - lipgloss.Width(title) - lipgloss.Width(category)
+		if space > 0 {
+			title += strings.Repeat(" ", space) + category
+		}
+	} else {
+		title = utils.TruncateMiddle(title, availableWidth)
+	}
 	description := utils.Truncate(i.Description(), availableWidth)
 
 	// Render lines
 	line1 := prefix + titleStyle.Render(title)
 	line2 := prefix + descStyle.Render(description)
+	if isSelected {
+		line1 = shadeSelectedRow(line1, availableWidth+prefixWidth, colors.SelectionBackground())
+		line2 = shadeSelectedRow(line2, availableWidth+prefixWidth, colors.SelectionBackground())
+	}
 
 	_, _ = fmt.Fprintf(w, "%s\n%s", line1, line2)
+}
+
+// shadeSelectedRow fills the row while preserving the background across nested styles.
+func shadeSelectedRow(line string, width int, shade color.Color) string {
+	selection := lipgloss.NewStyle().Background(shade).Width(width)
+	background := ansi.NewStyle().BackgroundColor(shade).String()
+	line = selection.Render(line)
+	line = strings.ReplaceAll(line, "\x1b[0m", "\x1b[0m"+background)
+	line = strings.ReplaceAll(line, ansi.ResetStyle, ansi.ResetStyle+background)
+	line = strings.ReplaceAll(line, "\x1b[49m", "\x1b[49m"+background)
+	return line + ansi.ResetStyle
 }
 
 // ShortHelp returns keybindings to show in the mini help view
@@ -186,7 +216,7 @@ func NewDownloadList(width, height int) list.Model {
 	l := list.New([]list.Item{}, delegate, width, height)
 	l.SetShowTitle(false) // Tab bar already shows the category
 	l.SetShowStatusBar(false)
-	l.SetFilteringEnabled(true)
+	l.SetFilteringEnabled(false) // Dashboard search owns filtering and focus.
 	l.SetShowHelp(false)
 	l.SetShowPagination(true)
 
@@ -211,6 +241,11 @@ func applyListTheme(l *list.Model) {
 	l.Styles.Filter.Focused.Prompt = lipgloss.NewStyle().Foreground(colors.Cyan())
 	l.Styles.Filter.Blurred.Prompt = lipgloss.NewStyle().Foreground(colors.Cyan())
 	l.Styles.Filter.Cursor.Color = colors.Pink()
+	l.Styles.ActivePaginationDot = lipgloss.NewStyle().Foreground(colors.Pink()).SetString("\u2022")
+	l.Styles.InactivePaginationDot = lipgloss.NewStyle().Foreground(colors.Gray()).SetString("\u2022")
+	l.Paginator.ActiveDot = l.Styles.ActivePaginationDot.String()
+	l.Paginator.InactiveDot = l.Styles.InactivePaginationDot.String()
+	l.Styles.ArabicPagination = l.Styles.ArabicPagination.Foreground(colors.LightGray())
 
 	l.Styles.NoItems = lipgloss.NewStyle().
 		Foreground(colors.Cyan()).
@@ -230,12 +265,11 @@ func (m *RootModel) UpdateListItems() {
 		items := make([]list.Item, len(filtered))
 		sv := m.spinner.View()
 		for i, d := range filtered {
-			items[i] = DownloadItem{download: d, spinnerView: sv}
+			items[i] = DownloadItem{download: d, spinnerView: sv, category: m.categoryLabel(d)}
 		}
 		m.list.SetItems(items)
 		// Reset cursor to top when manually switching tabs (standard behavior)
 		m.list.Select(0)
-		m.listRenderVersion++
 		return
 	}
 
@@ -251,7 +285,7 @@ func (m *RootModel) UpdateListItems() {
 	items := make([]list.Item, len(filtered))
 	sv := m.spinner.View()
 	for i, d := range filtered {
-		items[i] = DownloadItem{download: d, spinnerView: sv}
+		items[i] = DownloadItem{download: d, spinnerView: sv, category: m.categoryLabel(d)}
 	}
 	m.list.SetItems(items)
 
@@ -276,14 +310,14 @@ func (m *RootModel) UpdateListItems() {
 					var newTab int
 					if d.done {
 						newTab = TabDone
-					} else if !d.paused && !d.pausing && (d.Speed > 0 || d.Connections > 0 || d.resuming || d.started) {
+					} else if !d.paused && !d.pausing && (d.Speed > 0 || d.Connections > 0 || d.started) {
 						newTab = TabActive
 					} else {
 						newTab = TabQueued
 					}
 
 					// If it belongs to a different tab, switch to it (unless current tab is pinned)
-					if m.pinnedTab == -1 && newTab != -1 && newTab != m.activeTab {
+					if m.pinnedTab == -1 && m.activeTab != TabAll && newTab != -1 && newTab != m.activeTab {
 						m.activeTab = newTab
 
 						// Force selection for the recursive call
@@ -311,7 +345,6 @@ func (m *RootModel) UpdateListItems() {
 
 	// Reset forced selection
 	m.SelectedDownloadID = ""
-	m.listRenderVersion++
 }
 
 // GetSelectedDownload returns the currently selected download from the list

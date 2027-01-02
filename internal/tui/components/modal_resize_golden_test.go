@@ -56,11 +56,11 @@ func TestModalResizeGoldens(t *testing.T) {
 			render: func() string { return confirmationModalPlain(48, 12) },
 			want: `╭─ Quit ───────────────────────────────────────╮
 │                                              │
-│                Quit Surge?                   │
+│                 Quit Surge?                  │
 │                                              │
 │      1 active download will be paused        │
 │                                              │
-│              Yes           No                │
+│         >    Yes             No              │
 │                                              │
 │                                              │
 │                                              │
@@ -72,9 +72,9 @@ func TestModalResizeGoldens(t *testing.T) {
 			render: func() string { return addDownloadModalPlain(48, 12) },
 			want: `╭─ Add ────────────────────────────────────────╮
 │                                              │
-│  URL:      > https://example.com/file.zip    │
+│  > URL:      > https://example.com/file.zip  │
 │                                              │
-│  Path:     > .                               │
+│    Path:     > .                             │
 │                                              │
 │                                              │
 │                                              │

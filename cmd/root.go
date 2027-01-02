@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -37,6 +38,8 @@ var (
 )
 
 func init() {
+	// Surge can open its TUI directly when launched from Explorer.
+	cobra.MousetrapHelpText = ""
 	if info, ok := debug.ReadBuildInfo(); ok {
 		// Override with build info if ldflags didn't inject a version.
 		if (Version == "dev" || Version == "") && info.Main.Version != "" && info.Main.Version != "(devel)" {
@@ -60,10 +63,7 @@ func buildInfoSetting(settings []debug.BuildSetting, key string) string {
 	return ""
 }
 
-// activeDownloads tracks in-flight downloads for headless/server exit logic.
-var activeDownloads int32
-
-// pendingEnqueue tracks the number of pending batch enqueues to avoid premature exit
+// pendingEnqueue tracks startup and HTTP enqueues to avoid premature exit.
 var pendingEnqueue int32
 
 var (
@@ -79,7 +79,8 @@ var (
 	GlobalLifecycleCleanup  func()
 	serverProgram           *tea.Program
 	startupIntegrityMessage string
-	globalSettings          *config.Settings
+	globalSettings          *config.Settings // Startup snapshot; live settings belong to GlobalService.
+	globalSettingsMu        sync.RWMutex
 	GlobalLifecycle         *orchestrator.LifecycleManager
 	globalLifecycleMu       sync.Mutex
 	globalEnqueueCtx        context.Context
@@ -142,12 +143,24 @@ func startLifecycleEventWorker(service service.DownloadService, mgr *orchestrato
 		return nil, nil
 	}
 
-	managerStream, managerCleanup, err := service.StreamEvents(context.Background())
+	streamEvents := service.StreamEvents
+	if source, ok := service.(interface {
+		StreamLifecycleEvents(context.Context) (<-chan types.DownloadEvent, func(), error)
+	}); ok {
+		streamEvents = source.StreamLifecycleEvents
+	}
+	managerStream, managerCleanup, err := streamEvents(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	go mgr.StartEventWorker(managerStream)
-	return managerCleanup, nil
+	done := make(chan struct{})
+	go func() { defer close(done); mgr.StartEventWorker(managerStream) }()
+	return func() { managerCleanup(); <-done }, nil
+}
+
+func downloadsSettled() bool {
+	lifecycle := currentLifecycle()
+	return lifecycle != nil && !lifecycle.HasPendingDownloads()
 }
 
 func currentLifecycle() *orchestrator.LifecycleManager {
@@ -226,7 +239,7 @@ func lifecycleForLocalService(service service.DownloadService) (*orchestrator.Li
 func ensureGlobalLocalServiceAndLifecycle() error {
 	if GlobalService == nil {
 		eventBus := orchestrator.NewEventBus()
-		lifecycle := newLocalLifecycleManager(GlobalPool, eventBus, globalSettings, currentPoolConfigs)
+		lifecycle := newLocalLifecycleManager(GlobalPool, eventBus, getGlobalSettings(), currentPoolConfigs)
 		localService := service.NewLocalDownloadService(lifecycle)
 
 		globalLifecycleMu.Lock()
@@ -277,7 +290,7 @@ func recordPreflightDownloadError(url, outPath string, err error) {
 		Status:   "error",
 	}
 	if addErr := store.AddToMasterList(entry); addErr != nil {
-		utils.Debug("Failed to persist preflight download error for %s: %v", url, addErr)
+		utils.Debug("Failed to persist preflight download error for host %s: %v", utils.URLHostForLog(url), addErr)
 	}
 	if GlobalService != nil {
 		_ = GlobalService.Publish(types.DownloadEvent{
@@ -296,7 +309,7 @@ func ensureLocalLifecycle(service service.DownloadService, getAll func() []types
 
 	if GlobalLifecycle == nil {
 		eventBus := orchestrator.NewEventBus()
-		GlobalLifecycle = newLocalLifecycleManager(GlobalPool, eventBus, globalSettings, getAll)
+		GlobalLifecycle = newLocalLifecycleManager(GlobalPool, eventBus, getGlobalSettings(), getAll)
 	}
 	if GlobalLifecycleCleanup == nil {
 		cleanup, err := startLifecycleEventWorker(service, GlobalLifecycle)
@@ -358,7 +371,7 @@ func maybeRunRemoteTUI(cmd *cobra.Command, args []string) (bool, error) {
 }
 
 func acquireRootInstanceLock() (func(), error) {
-	isMaster, err := AcquireLock()
+	lock, isMaster, err := TryAcquireInstanceLock(resolveRuntimeDir())
 	if err != nil {
 		return nil, fmt.Errorf("error acquiring lock: %w", err)
 	}
@@ -368,14 +381,14 @@ func acquireRootInstanceLock() (func(), error) {
 	}
 
 	return func() {
-		if err := ReleaseLock(); err != nil {
+		if err := lock.Release(); err != nil {
 			utils.Debug("Error releasing lock: %v", err)
 		}
 	}, nil
 }
 
 func initializeRootLocalRuntime() error {
-	if err := initializeGlobalState(); err != nil {
+	if err := initializeLocalEngine(); err != nil {
 		return err
 	}
 	resetGlobalEnqueueContext()
@@ -445,7 +458,7 @@ var rootCmd = &cobra.Command{
 	Args:          cobra.ArbitraryArgs,
 	SilenceErrors: true, //errors are printed in main.go this prevents double printing
 	SilenceUsage:  true, // prevent usage text from being printed on every error
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		if reset, _ := cmd.Flags().GetBool("reset-settings"); reset {
 			err1 := utils.RemoveFile(config.GetSettingsPath())
 			err2 := utils.RemoveFile(config.GetKeyMapConfigPath())
@@ -456,41 +469,14 @@ var rootCmd = &cobra.Command{
 			}
 		}
 
-		if GlobalService != nil {
-			_ = GlobalService.Shutdown()
-			globalLifecycleMu.Lock()
-			GlobalService = nil
-			GlobalLifecycle = nil
-			globalLifecycleMu.Unlock()
-		}
-		if GlobalPool != nil {
-			GlobalPool.GracefulShutdown()
-		}
-
-		if cleanup := takeLifecycleCleanup(); cleanup != nil {
-			cleanup()
-		}
-		globalHTTPServerMu.Lock()
-		srv := globalHTTPServer
-		globalHTTPServer = nil
-		globalHTTPServerMu.Unlock()
-		if srv != nil {
-			_ = srv.Close()
-		}
-
-		GlobalProgressCh = make(chan types.DownloadEvent, 100)
-		globalSettings = getSettings()
-		GlobalPool = scheduler.New(GlobalProgressCh, config.Resolve[int](globalSettings.Network.MaxConcurrentDownloads))
-	},
-	RunE: func(cmd *cobra.Command, args []string) error {
 		if ranRemote, err := maybeRunRemoteTUI(cmd, args); err != nil {
 			return err
 		} else if ranRemote {
 			return nil
 		}
 
-		if checkSystemServiceRunning() {
-			return fmt.Errorf("system service is already running. Use 'surge connect' to interact with it, or stop the service first")
+		if checkUserServiceRunning() {
+			return fmt.Errorf("the Surge user service is already running; use 'surge connect' or stop the service first")
 		}
 
 		if len(args) > 0 {
@@ -532,22 +518,22 @@ var rootCmd = &cobra.Command{
 		defer cleanup()
 
 		queueInitialRootDownloads(args, opts)
-		return startTUI(port, opts.exitWhenDone, opts.noResume)
+		return startTUI(port, opts.exitWhenDone, opts.noResume, releaseLock)
 	},
 }
 
 // startTUI initializes and runs the TUI program
-func startTUI(port int, exitWhenDone bool, noResume bool) error {
+func startTUI(port int, exitWhenDone bool, noResume bool, releaseLock func()) error {
 	tui.InitializeTUI()
 	// Initialize TUI
-	// GlobalService and GlobalProgressCh are already initialized in PersistentPreRun or Run
+	// The local runtime was initialized by the owning command before starting the TUI.
 
-	m := tui.InitialRootModel(port, Version, GlobalService, currentLifecycle(), globalSettings, noResume, Commit)
+	m := tui.InitialRootModel(port, Version, GlobalService, currentLifecycle(), getSettings(), noResume, Commit)
 	m = m.WithEnqueueContext(currentEnqueueContext(), currentEnqueueCancel())
 
 	configureServiceUI(&m)
 
-	m.ServerHost = serverBindHost
+	m.ServerHost = activeBindHost
 	if m.ServerHost == "" {
 		m.ServerHost = "127.0.0.1"
 	}
@@ -587,7 +573,7 @@ func startTUI(port int, exitWhenDone bool, noResume bool) error {
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for range ticker.C {
-				if atomic.LoadInt32(&pendingEnqueue) == 0 && GlobalPool != nil && GlobalPool.ActiveCount() == 0 {
+				if atomic.LoadInt32(&pendingEnqueue) == 0 && downloadsSettled() {
 					// Send quit message to TUI
 					p.Send(tea.Quit())
 					return
@@ -608,6 +594,8 @@ func startTUI(port int, exitWhenDone bool, noResume bool) error {
 		case sig := <-sigChan:
 			_ = executeGlobalShutdown(fmt.Sprintf("tui signal: %s", sig))
 			p.Send(tea.Quit())
+		case <-shutDownRequested:
+			p.Send(tea.Quit())
 		case <-stopSignalListener:
 			return
 		}
@@ -619,24 +607,38 @@ func startTUI(port int, exitWhenDone bool, noResume bool) error {
 		_ = executeGlobalShutdown("tui: p.Run failed")
 		return fmt.Errorf("error running program: %w", err)
 	}
-	_ = executeGlobalShutdown("tui: program exited")
+	shutdownErr := executeGlobalShutdown("tui: program exited")
 
-	// Check if restart was requested (e.g. from settings changed)
-	if m, ok := finalModel.(tui.RootModel); ok && m.RestartRequested {
-		return performRestart()
+	if m, ok := finalModel.(tui.RootModel); ok {
+		if m.WindowsSetupPath != "" {
+			if shutdownErr != nil {
+				return shutdownErr
+			}
+			// Setup waits for this process to exit before it shows the wizard.
+			setup := exec.Command(m.WindowsSetupPath, fmt.Sprintf("/SURGEUPDATEPID=%d", os.Getpid()))
+			setup.Dir = filepath.Dir(m.WindowsSetupPath)
+			if err := setup.Start(); err != nil {
+				return fmt.Errorf("could not start Windows Setup: %w", err)
+			}
+			_ = setup.Process.Release()
+		} else if m.RestartRequested {
+			return performRestart(releaseLock)
+		}
 	}
 
 	return nil
 }
 
-func performRestart() error {
+func performRestart(releaseLock func()) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("could not get executable path: %w", err)
 	}
 
 	if runtime.GOOS == "windows" {
-		_ = ReleaseLock()
+		if releaseLock != nil {
+			releaseLock()
+		}
 	}
 
 	return utils.Run(executable, os.Args, os.Environ())

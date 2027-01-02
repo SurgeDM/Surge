@@ -3,18 +3,34 @@ package service
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/SurgeDM/Surge/internal/utils"
 )
 
 type HTTPClientOptions struct {
-	Timeout            time.Duration
-	InsecureSkipVerify bool
-	CAFile             string
+	Timeout               time.Duration
+	ResponseHeaderTimeout time.Duration
+	InsecureSkipVerify    bool
+	CAFile                string
+}
+
+// SameOriginRedirectPolicy permits redirects only when they retain the scheme,
+// hostname, and effective port of the original request.
+func SameOriginRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 || utils.SameOrigin(via[0].URL, req.URL) {
+		return nil
+	}
+	return errors.New("refusing redirect to a different origin")
 }
 
 func NewHTTPClient(opts HTTPClientOptions) (*http.Client, error) {
@@ -54,6 +70,7 @@ func NewHTTPTransport(opts HTTPClientOptions) (*http.Transport, error) {
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: opts.ResponseHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig:       tlsConfig,
 	}, nil

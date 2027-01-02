@@ -1,0 +1,102 @@
+name: Nix
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &nix-paths
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'package.nix'
+      - 'nix/**'
+      - 'packaging/nix/**'
+      - '.github/workflows/nix-check.yml'
+  push:
+    branches: [main]
+    paths: *nix-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tooling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: bash packaging/nix/check-token-test.sh
+
+  package:
+    name: Package (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            system: x86_64-linux
+          - runner: ubuntu-24.04-arm
+            system: aarch64-linux
+          - runner: macos-15-intel
+            system: x86_64-darwin
+          - runner: macos-15
+            system: aarch64-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      # Hosted runners use a multi-user install; never fall back to the local DB.
+      NIX_REMOTE: daemon
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - name: Wait for the Nix daemon
+        shell: bash
+        run: |
+          for attempt in {1..30}; do
+            if nix --extra-experimental-features nix-command store info; then
+              exit 0
+            fi
+            echo "Waiting for the Nix daemon (attempt $attempt/30)"
+            sleep 1
+          done
+          echo "Nix daemon did not become ready within 30 attempts" >&2
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            sudo launchctl print system/org.nixos.nix-daemon || true
+          fi
+          exit 1
+      - name: Check package and version
+        env:
+          NIX_CONFIG: extra-experimental-features = nix-command flakes
+          EXPECTED_SYSTEM: ${{ matrix.system }}
+        run: |
+          test "$(nix eval --impure --raw --expr builtins.currentSystem)" = "$EXPECTED_SYSTEM"
+          nix flake check --no-write-lock-file --print-build-logs
+          nix run --no-write-lock-file .#surge -- --version
+      - name: Check Home Manager configurations
+        env:
+          NIX_CONFIG: extra-experimental-features = nix-command flakes
+        run: nix eval --impure --json --file packaging/nix/tests.nix
+      - name: Verify profile installation and PATH
+        env:
+          NIX_CONFIG: extra-experimental-features = nix-command flakes
+        run: |
+          nix profile install --no-write-lock-file --profile "$RUNNER_TEMP/surge-profile" .#surge
+          expected="Surge v$(node -p "require('./nix/release.json').version")"
+          actual=$(PATH="$RUNNER_TEMP/surge-profile/bin:$PATH" surge --version)
+          test "$actual" = "$expected"
+
+  nixos:
+    name: NixOS integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - name: Evaluate NixOS package integration
+        env:
+          NIX_CONFIG: extra-experimental-features = nix-command flakes
+        run: nix eval --impure --json --file nix/check-nixos.nix

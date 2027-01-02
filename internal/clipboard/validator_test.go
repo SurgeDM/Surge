@@ -6,26 +6,7 @@ import (
 	"testing"
 )
 
-func TestNewValidator(t *testing.T) {
-	v := NewValidator()
-	if v == nil {
-		t.Fatal("NewValidator() returned nil")
-		return
-	}
-	if v.allowedSchemes == nil {
-		t.Fatal("NewValidator() did not initialize allowedSchemes")
-	}
-	if !v.allowedSchemes["http"] {
-		t.Error("NewValidator() did not allow http")
-	}
-	if !v.allowedSchemes["https"] {
-		t.Error("NewValidator() did not allow https")
-	}
-}
-
-func TestValidator_ExtractURL(t *testing.T) {
-	v := NewValidator()
-
+func TestExtractURL(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    string
@@ -149,25 +130,11 @@ func TestValidator_ExtractURL(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := v.ExtractURL(tt.input)
+			got := ExtractURL(tt.input)
 			if got != tt.expected {
 				t.Errorf("ExtractURL(%q) = %q, want %q", tt.input, got, tt.expected)
 			}
 		})
-	}
-}
-
-func TestValidator_ExtractURL_DisallowedSchemeByConfig(t *testing.T) {
-	v := &Validator{
-		allowedSchemes: map[string]bool{
-			"http":  false,
-			"https": false,
-		},
-	}
-
-	got := v.ExtractURL("https://example.com")
-	if got != "" {
-		t.Fatalf("ExtractURL() = %q, want empty string", got)
 	}
 }
 

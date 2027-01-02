@@ -111,11 +111,11 @@ func TestModalGoldens(t *testing.T) {
 				return plainModal(modal.RenderWithBtopBox(RenderBtopBox, lipgloss.NewStyle()))
 			},
 			want: `╭─ Quit ───────────────────────────╮
-│          Quit Surge?             │
+│           Quit Surge?            │
 │                                  │
 │1 active download will be paused  │
 │                                  │
-│        Yes           No          │
+│   >    Yes             No        │
 │                                  │
 │                                  │
 │                                  │
@@ -145,9 +145,9 @@ func TestModalGoldens(t *testing.T) {
 			},
 			want: `╭─ Add ────────────────────────────╮
 │                                  │
-│  URL:      > https://example.com/│
+│  > URL:      > https://example.co│
 │                                  │
-│  Path:     > .                   │
+│    Path:     > .                 │
 │                                  │
 │                                  │
 │                                  │
@@ -201,7 +201,7 @@ func TestModalGoldens(t *testing.T) {
 │    Global                            │
 │    10 MB/s                           │
 │                                      │
-│  ▸ Workers                           │
+│  > Workers                           │
 │    > 42                              │
 │                                      │
 │                                      │

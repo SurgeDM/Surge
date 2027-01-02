@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
 
 	"strings"
 	"sync"
@@ -20,6 +24,72 @@ import (
 )
 
 var ErrCategoryExists = errors.New("category already exists")
+
+const (
+	// DefaultBindHost exposes the HTTP API on all interfaces.
+	DefaultBindHost = "0.0.0.0"
+	// LoopbackBindHost restricts the HTTP API to this machine.
+	LoopbackBindHost = "127.0.0.1"
+)
+
+func validateBindHost(val any) error {
+	sVal, ok := val.(string)
+	if !ok {
+		return fmt.Errorf("must be a string")
+	}
+	// Local CLI commands and the browser extension always connect
+	// through 127.0.0.1, so other addresses would lock them out.
+	switch strings.TrimSpace(sVal) {
+	case DefaultBindHost, LoopbackBindHost:
+		return nil
+	}
+	return fmt.Errorf("must be %s (all interfaces) or %s (this machine only)", DefaultBindHost, LoopbackBindHost)
+}
+
+// LoadBindHost reads network.bind_host for the server's bind decision. Unlike
+// LoadSettings it does not fall back to defaults on errors, so an unreadable
+// settings file or an invalid value cannot silently expose the API on all
+// interfaces. A missing file or key still means DefaultBindHost.
+func LoadBindHost() (string, error) {
+	path := GetSettingsPath()
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return DefaultBindHost, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", path, err)
+	}
+
+	var raw map[string]any
+	if err := toml.Unmarshal(data, &raw); err != nil {
+		return "", fmt.Errorf("parse %s: %w", path, err)
+	}
+	// Match sections case-insensitively and the key exactly, as LoadSettings
+	// does, so both loaders agree on the value in effect.
+	var host any
+	found := false
+	for section, sectionRaw := range raw {
+		values, ok := sectionRaw.(map[string]any)
+		if !ok || !strings.EqualFold(section, "network") {
+			continue
+		}
+		val, ok := values["bind_host"]
+		if !ok {
+			continue
+		}
+		if found {
+			return "", fmt.Errorf("%s: network.bind_host is set in more than one network section", path)
+		}
+		host, found = val, true
+	}
+	if !found {
+		return DefaultBindHost, nil
+	}
+	if err := validateBindHost(host); err != nil {
+		return "", fmt.Errorf("%s: network.bind_host %v: %w", path, host, err)
+	}
+	return strings.TrimSpace(host.(string)), nil
+}
 
 type Settings struct {
 	General     GeneralSettings     `json:"general"`
@@ -46,6 +116,7 @@ type GeneralSettings struct {
 	ClipboardMonitor             *Setting `json:"clipboard_monitor"`
 	Theme                        *Setting `json:"theme"`
 	ThemePath                    *Setting `json:"theme_path"`
+	TransparentBackground        *Setting `json:"transparent_background"`
 	LogRetentionCount            *Setting `json:"log_retention_count"`
 	LiveSpeedGraph               *Setting `json:"live_speed_graph"`
 	ShowSpeedGraph               *Setting `json:"show_speed_graph"`
@@ -61,9 +132,11 @@ type NetworkSettings struct {
 	SequentialDownload        *Setting `json:"sequential_download"`
 	MinChunkSize              *Setting `json:"min_chunk_size"`
 	WorkerBufferSize          *Setting `json:"worker_buffer_size"`
-	DialHedgeCount            *Setting `json:"dial_hedge_count"`
-	GlobalRateLimit           *Setting `json:"global_rate_limit"`
-	DefaultDownloadRateLimit  *Setting `json:"default_download_rate_limit"`
+	// Deprecated: retained so existing configuration files continue to load.
+	DialHedgeCount           *Setting `json:"dial_hedge_count"`
+	GlobalRateLimit          *Setting `json:"global_rate_limit"`
+	DefaultDownloadRateLimit *Setting `json:"default_download_rate_limit"`
+	BindHost                 *Setting `json:"bind_host"`
 }
 
 type PerformanceSettings struct {
@@ -251,83 +324,90 @@ func (s *Setting) Resolve() any {
 
 func (s *Settings) initializeCategoriesList() {
 	s.CategoriesList = []*SettingsCategory{
-		{
-			Name: "General",
-			Settings: []*Setting{
-				s.General.DefaultDownloadDir,
-				s.General.WarnOnDuplicate,
-				s.General.DownloadCompleteNotification,
-				s.General.AutoShutdownAfterDownloads,
-				s.General.AllowRemoteOpenActions,
-				s.General.AutoResume,
-				s.General.AutoStart,
-				s.General.SkipUpdateCheck,
-				s.General.ClipboardMonitor,
-				s.General.Theme,
-				s.General.ThemePath,
-				s.General.LogRetentionCount,
-				s.General.LiveSpeedGraph,
-				s.General.ShowSpeedGraph,
-			},
-		},
-		{
-			Name: "Network",
-			Settings: []*Setting{
-				s.Network.MaxConnectionsPerDownload,
-				s.Network.MaxConcurrentDownloads,
-				s.Network.MaxConcurrentProbes,
-				s.Network.UserAgent,
-				s.Network.ProxyURL,
-				s.Network.CustomDNS,
-				s.Network.SequentialDownload,
-				s.Network.MinChunkSize,
-				s.Network.WorkerBufferSize,
-				s.Network.DialHedgeCount,
-				s.Network.GlobalRateLimit,
-				s.Network.DefaultDownloadRateLimit,
-			},
-		},
-
-		{
-			Name: "Performance",
-			Settings: []*Setting{
-				s.Performance.MaxTaskRetries,
-				s.Performance.SlowWorkerThreshold,
-				s.Performance.SlowWorkerGracePeriod,
-				s.Performance.StallTimeout,
-				s.Performance.SpeedEmaAlpha,
-				s.Performance.AdaptiveConcurrencyInterval,
-			},
-		},
-		{
-			Name: "Categories",
-			Settings: []*Setting{
-				s.Categories.CategoryEnabled,
-			},
-		},
-		{
-			Name: "Extension",
-			Settings: []*Setting{
-				s.Extension.ExtensionPrompt,
-				s.Extension.ChromeExtensionURL,
-				s.Extension.FirefoxExtensionURL,
-				s.Extension.AuthToken,
-				s.Extension.InstructionsURL,
-			},
-		},
+		{Name: "General", Settings: []*Setting{
+			s.General.DefaultDownloadDir,
+			s.General.WarnOnDuplicate,
+			s.General.DownloadCompleteNotification,
+			s.General.AutoShutdownAfterDownloads,
+			s.General.AllowRemoteOpenActions,
+			s.General.AutoResume,
+			s.General.AutoStart,
+			s.General.SkipUpdateCheck,
+			s.General.ClipboardMonitor,
+			s.General.Theme,
+			s.General.ThemePath,
+			s.General.TransparentBackground,
+			s.General.LogRetentionCount,
+			s.General.LiveSpeedGraph,
+			s.General.ShowSpeedGraph,
+		}},
+		{Name: "Network", Settings: []*Setting{
+			s.Network.MaxConnectionsPerDownload,
+			s.Network.MaxConcurrentDownloads,
+			s.Network.MaxConcurrentProbes,
+			s.Network.UserAgent,
+			s.Network.ProxyURL,
+			s.Network.CustomDNS,
+			s.Network.SequentialDownload,
+			s.Network.MinChunkSize,
+			s.Network.WorkerBufferSize,
+			s.Network.DialHedgeCount,
+			s.Network.GlobalRateLimit,
+			s.Network.DefaultDownloadRateLimit,
+			s.Network.BindHost,
+		}},
+		{Name: "Performance", Settings: []*Setting{
+			s.Performance.MaxTaskRetries,
+			s.Performance.SlowWorkerThreshold,
+			s.Performance.SlowWorkerGracePeriod,
+			s.Performance.StallTimeout,
+			s.Performance.SpeedEmaAlpha,
+			s.Performance.AdaptiveConcurrencyInterval,
+		}},
+		{Name: "Categories", Settings: []*Setting{
+			s.Categories.CategoryEnabled,
+		}},
+		{Name: "Extension", Settings: []*Setting{
+			s.Extension.ExtensionPrompt,
+			s.Extension.ChromeExtensionURL,
+			s.Extension.FirefoxExtensionURL,
+			s.Extension.AuthToken,
+			s.Extension.InstructionsURL,
+		}},
 	}
+}
+
+// settingsDisplayGroups is independent of the stable config and API sections.
+var settingsDisplayGroups = map[string][]string{
+	"General":    {"auto_start", "auto_resume", "auto_shutdown_after_downloads", "clipboard_monitor", "download_complete_notification", "skip_update_check"},
+	"Downloads":  {"default_download_dir", "warn_on_duplicate", "max_concurrent_downloads", "max_connections_per_host", "global_rate_limit", "default_download_rate_limit", "sequential_download"},
+	"Appearance": {"theme", "theme_path", "transparent_background", "show_speed_graph", "live_speed_graph"},
+	"Network":    {"proxy_url", "custom_dns", "user_agent", "allow_remote_open_actions", "bind_host"},
+	"Categories": {"category_enabled"},
+	"Extension":  {"extension_prompt", "auth_token", "chrome_extension_url", "firefox_extension_url", "instructions_url"},
+	"Advanced":   {"max_concurrent_probes", "min_chunk_size", "worker_buffer_size", "max_task_retries", "slow_worker_threshold", "slow_worker_grace_period", "stall_timeout", "speed_ema_alpha", "adaptive_concurrency_interval", "log_retention_count"},
 }
 
 // FindSetting returns a setting by its category and JSON key without using reflection.
 func (s *Settings) FindSetting(categoryName, key string) *Setting {
-	for _, cat := range s.CategoriesList {
-		if cat.Name == categoryName {
+	// A display category can contain settings from several storage sections.
+	if keys, ok := settingsDisplayGroups[categoryName]; ok && slices.Contains(keys, key) {
+		for _, cat := range s.CategoriesList {
 			for _, set := range cat.Settings {
-				if set.Key == key {
+				if set != nil && set.Key == key {
 					return set
 				}
 			}
-			return nil
+		}
+	}
+	// Preserve direct lookups using existing config and API section names.
+	for _, cat := range s.CategoriesList {
+		if cat.Name == categoryName {
+			for _, set := range cat.Settings {
+				if set != nil && set.Key == key {
+					return set
+				}
+			}
 		}
 	}
 	return nil
@@ -404,6 +484,9 @@ func LoadSettings() (*Settings, error) {
 								if p, ok := cMap["path"].(string); ok {
 									parsed.Path = p
 								}
+								if command, ok := cMap["post_download_command"].(string); ok {
+									parsed.PostDownloadCommand = command
+								}
 								parsedCats = append(parsedCats, parsed)
 							}
 						}
@@ -448,6 +531,7 @@ type SettingMeta struct {
 	Label           string      // Human-readable label
 	Description     string      // Help text displayed in right pane
 	Type            SettingType // "string", "int", "int64", "bool", "duration", "float64", "auth_token", "link"
+	Unit            SettingUnit // Display and input unit used by the UI
 	RequiresRestart bool        // Whether changing this setting requires an application restart
 }
 
@@ -462,18 +546,14 @@ func GetSettingsMetadata() map[string][]SettingMeta {
 	settingsMetadataOnce.Do(func() {
 		s := DefaultSettings()
 		cachedSettingsMetadata = make(map[string][]SettingMeta)
-		for _, cat := range s.CategoriesList {
-			list := make([]SettingMeta, 0, len(cat.Settings))
-			for _, set := range cat.Settings {
-				list = append(list, SettingMeta{
-					Key:             set.Key,
-					Label:           set.Label,
-					Description:     set.Description,
-					Type:            set.Type,
-					RequiresRestart: set.NeedsRestart,
+		for _, category := range CategoryOrder() {
+			for _, key := range settingsDisplayGroups[category] {
+				set := s.FindSetting(category, key)
+				cachedSettingsMetadata[category] = append(cachedSettingsMetadata[category], SettingMeta{
+					Key: set.Key, Label: set.Label, Description: set.Description,
+					Type: set.Type, Unit: set.Unit, RequiresRestart: set.NeedsRestart,
 				})
 			}
-			cachedSettingsMetadata[cat.Name] = list
 		}
 	})
 	return cachedSettingsMetadata
@@ -481,13 +561,7 @@ func GetSettingsMetadata() map[string][]SettingMeta {
 
 // CategoryOrder returns the display order of settings categories.
 func CategoryOrder() []string {
-	return []string{
-		"General",
-		"Network",
-		"Performance",
-		"Categories",
-		"Extension",
-	}
+	return []string{"General", "Downloads", "Appearance", "Network", "Categories", "Extension", "Advanced"}
 }
 
 const (
@@ -517,7 +591,7 @@ func DefaultSettings() *Settings {
 		General: GeneralSettings{
 			DefaultDownloadDir: &Setting{
 				Key:          "default_download_dir",
-				Label:        "Default Download Dir",
+				Label:        "Default download dir",
 				Description:  "Default directory for new downloads. Leave empty to use current directory.",
 				Type:         TypeString,
 				DefaultValue: defaultDir,
@@ -540,7 +614,7 @@ func DefaultSettings() *Settings {
 			},
 			WarnOnDuplicate: &Setting{
 				Key:          "warn_on_duplicate",
-				Label:        "Warn on Duplicate",
+				Label:        "Warn on duplicate",
 				Description:  "Show warning when adding a download that already exists.",
 				Type:         TypeBool,
 				DefaultValue: true,
@@ -548,7 +622,7 @@ func DefaultSettings() *Settings {
 			},
 			DownloadCompleteNotification: &Setting{
 				Key:          "download_complete_notification",
-				Label:        "Download Complete Notification",
+				Label:        "Download notifications",
 				Description:  "Show system notification when a download finishes.",
 				Type:         TypeBool,
 				DefaultValue: true,
@@ -556,7 +630,7 @@ func DefaultSettings() *Settings {
 			},
 			AutoShutdownAfterDownloads: &Setting{
 				Key:          "auto_shutdown_after_downloads",
-				Label:        "Auto Shutdown",
+				Label:        "Auto shutdown",
 				Description:  "Shut down the computer after all downloads finish. Active, queued, and paused downloads block shutdown.",
 				Type:         TypeBool,
 				DefaultValue: false,
@@ -564,7 +638,7 @@ func DefaultSettings() *Settings {
 			},
 			AllowRemoteOpenActions: &Setting{
 				Key:          "allow_remote_open_actions",
-				Label:        "Allow Remote Open Actions",
+				Label:        "Remote open actions",
 				Description:  "Allow /open-file and /open-folder API calls from non-loopback clients. Disabled by default for security.",
 				Type:         TypeBool,
 				NeedsRestart: true,
@@ -573,7 +647,7 @@ func DefaultSettings() *Settings {
 			},
 			AutoResume: &Setting{
 				Key:          "auto_resume",
-				Label:        "Auto Resume",
+				Label:        "Auto resume",
 				Description:  "Automatically resume paused downloads on startup.",
 				Type:         TypeBool,
 				NeedsRestart: true,
@@ -582,15 +656,15 @@ func DefaultSettings() *Settings {
 			},
 			AutoStart: &Setting{
 				Key:          "auto_start",
-				Label:        "Automatic Startup",
-				Description:  "Start Surge automatically when the system boots (requires service installation).",
+				Label:        "Start at login",
+				Description:  "Install the Surge user service and start it automatically when you log in.",
 				Type:         TypeBool,
 				DefaultValue: false,
 				Value:        false,
 			},
 			SkipUpdateCheck: &Setting{
 				Key:          "skip_update_check",
-				Label:        "Skip Update Check",
+				Label:        "Skip update check",
 				Description:  "Disable automatic check for new versions on startup.",
 				Type:         TypeBool,
 				NeedsRestart: true,
@@ -599,7 +673,7 @@ func DefaultSettings() *Settings {
 			},
 			ClipboardMonitor: &Setting{
 				Key:          "clipboard_monitor",
-				Label:        "Clipboard Monitor",
+				Label:        "Clipboard monitor",
 				Description:  "Watch clipboard for URLs and prompt to download them.",
 				Type:         TypeBool,
 				NeedsRestart: true,
@@ -608,7 +682,7 @@ func DefaultSettings() *Settings {
 			},
 			Theme: &Setting{
 				Key:          "theme",
-				Label:        "App Theme",
+				Label:        "App theme",
 				Description:  "UI Theme (System, Light, Dark).",
 				Type:         TypeInt,
 				DefaultValue: ThemeAdaptive,
@@ -626,15 +700,23 @@ func DefaultSettings() *Settings {
 			},
 			ThemePath: &Setting{
 				Key:          "theme_path",
-				Label:        "Theme File",
+				Label:        "Theme file",
 				Description:  "Path to a custom .toml color scheme.",
 				Type:         TypeString,
 				DefaultValue: "",
 				Value:        "",
 			},
+			TransparentBackground: &Setting{
+				Key:          "transparent_background",
+				Label:        "Transparent background",
+				Description:  "Use the terminal background throughout the UI.",
+				Type:         TypeBool,
+				DefaultValue: false,
+				Value:        false,
+			},
 			LogRetentionCount: &Setting{
 				Key:          "log_retention_count",
-				Label:        "Log Retention Count",
+				Label:        "Log retention count",
 				Description:  "Number of recent log files to keep.",
 				Type:         TypeInt,
 				NeedsRestart: true,
@@ -653,7 +735,7 @@ func DefaultSettings() *Settings {
 			},
 			LiveSpeedGraph: &Setting{
 				Key:          "live_speed_graph",
-				Label:        "Live Speed Graph",
+				Label:        "Live speed graph",
 				Description:  "Use live speed for graph instead of EMA smoothed speed.",
 				Type:         TypeBool,
 				DefaultValue: false,
@@ -661,7 +743,7 @@ func DefaultSettings() *Settings {
 			},
 			ShowSpeedGraph: &Setting{
 				Key:          "show_speed_graph",
-				Label:        "Show Speed Graph",
+				Label:        "Show speed graph",
 				Description:  "Display the network activity graph on the dashboard. Disable to reduce CPU usage.",
 				Type:         TypeBool,
 				DefaultValue: true,
@@ -671,7 +753,7 @@ func DefaultSettings() *Settings {
 		Network: NetworkSettings{
 			MaxConnectionsPerDownload: &Setting{
 				Key:          "max_connections_per_host",
-				Label:        "Max Connections/Download",
+				Label:        "Max connections/download",
 				Description:  "Maximum concurrent connections per download (1-64).",
 				Type:         TypeInt,
 				DefaultValue: types.PerDownloadMax,
@@ -689,7 +771,7 @@ func DefaultSettings() *Settings {
 			},
 			MaxConcurrentDownloads: &Setting{
 				Key:          "max_concurrent_downloads",
-				Label:        "Max Concurrent Downloads",
+				Label:        "Max concurrent downloads",
 				Description:  "Maximum number of downloads running at once (1-10).",
 				Type:         TypeInt,
 				NeedsRestart: true,
@@ -708,7 +790,7 @@ func DefaultSettings() *Settings {
 			},
 			MaxConcurrentProbes: &Setting{
 				Key:          "max_concurrent_probes",
-				Label:        "Max Concurrent Probes",
+				Label:        "Max concurrent probes",
 				Description:  "Maximum number of simultaneous server probes when adding many downloads at once (1-10).",
 				Type:         TypeInt,
 				NeedsRestart: true,
@@ -727,7 +809,7 @@ func DefaultSettings() *Settings {
 			},
 			UserAgent: &Setting{
 				Key:          "user_agent",
-				Label:        "User Agent",
+				Label:        "User agent",
 				Description:  "Custom User-Agent string for HTTP requests. Leave empty for default.",
 				Type:         TypeString,
 				DefaultValue: "",
@@ -756,7 +838,7 @@ func DefaultSettings() *Settings {
 			},
 			CustomDNS: &Setting{
 				Key:          "custom_dns",
-				Label:        "Custom DNS Server",
+				Label:        "Custom DNS server",
 				Description:  "Set custom DNS (e.g., 1.1.1.1:53, 94.140.14.14:53). Leave empty for system.",
 				Type:         TypeString,
 				DefaultValue: "",
@@ -771,7 +853,7 @@ func DefaultSettings() *Settings {
 			},
 			SequentialDownload: &Setting{
 				Key:          "sequential_download",
-				Label:        "Sequential Download",
+				Label:        "Sequential download",
 				Description:  "Download pieces in order (Streaming Mode). May be slower.",
 				Type:         TypeBool,
 				DefaultValue: false,
@@ -779,9 +861,10 @@ func DefaultSettings() *Settings {
 			},
 			MinChunkSize: &Setting{
 				Key:          "min_chunk_size",
-				Label:        "Min Chunk Size",
+				Label:        "Min chunk size",
 				Description:  "Minimum download chunk size in MiB (e.g., 2).",
 				Type:         TypeInt64,
+				Unit:         UnitMegabytes,
 				DefaultValue: int64(2 * utils.MiB),
 				Value:        int64(2 * utils.MiB),
 				ValidateFunc: func(val any) error {
@@ -798,9 +881,10 @@ func DefaultSettings() *Settings {
 			},
 			WorkerBufferSize: &Setting{
 				Key:          "worker_buffer_size",
-				Label:        "Worker Buffer Size",
+				Label:        "Worker buffer size",
 				Description:  "I/O buffer size per worker in KiB (e.g., 512).",
 				Type:         TypeInt,
+				Unit:         UnitKilobytes,
 				DefaultValue: int(512 * utils.KiB),
 				Value:        int(512 * utils.KiB),
 				ValidateFunc: func(val any) error {
@@ -816,9 +900,10 @@ func DefaultSettings() *Settings {
 			},
 			DialHedgeCount: &Setting{
 				Key:          "dial_hedge_count",
-				Label:        "Dial Hedge Count",
-				Description:  "Number of extra connections to dial pre-emptively; 0 disables connection prewarming (0-16).",
+				Label:        "Dial hedge count",
+				Description:  "Deprecated and ignored; connection prewarming is no longer performed.",
 				Type:         TypeInt,
+				Unit:         UnitConnections,
 				DefaultValue: 4,
 				Value:        4,
 				ValidateFunc: func(val any) error {
@@ -834,9 +919,10 @@ func DefaultSettings() *Settings {
 			},
 			GlobalRateLimit: &Setting{
 				Key:          "global_rate_limit",
-				Label:        "Global Rate Limit",
-				Description:  "Cap total download bandwidth (e.g., 10MB/s, 80Mbps). Use 0 to disable.",
+				Label:        "Global rate limit",
+				Description:  "Cap total download bandwidth (e.g., 10MiB/s, 80Mbps). Use 0 to disable.",
 				Type:         TypeString,
+				Unit:         UnitMegabytesPerSecond,
 				DefaultValue: "0",
 				Value:        "0",
 				ValidateFunc: func(val any) error {
@@ -846,9 +932,10 @@ func DefaultSettings() *Settings {
 			},
 			DefaultDownloadRateLimit: &Setting{
 				Key:          "default_download_rate_limit",
-				Label:        "Default Download Rate Limit",
-				Description:  "Default cap per download (e.g., 2MB/s). Use 0 to disable.",
+				Label:        "Default download rate limit",
+				Description:  "Default cap per download (e.g., 2MiB/s). Use 0 to disable.",
 				Type:         TypeString,
+				Unit:         UnitMegabytesPerSecond,
 				DefaultValue: "0",
 				Value:        "0",
 				ValidateFunc: func(val any) error {
@@ -856,13 +943,24 @@ func DefaultSettings() *Settings {
 					return err
 				},
 			},
+			BindHost: &Setting{
+				Key:          "bind_host",
+				Label:        "API bind address",
+				Description:  "Address the HTTP API listens on. Use 127.0.0.1 to accept connections from this machine only.",
+				Type:         TypeString,
+				NeedsRestart: true,
+				DefaultValue: DefaultBindHost,
+				Value:        DefaultBindHost,
+				ValidateFunc: validateBindHost,
+			},
 		},
 		Performance: PerformanceSettings{
 			MaxTaskRetries: &Setting{
 				Key:          "max_task_retries",
-				Label:        "Max Task Retries",
+				Label:        "Max task retries",
 				Description:  "Number of times to retry a failed chunk before giving up.",
 				Type:         TypeInt,
+				Unit:         UnitRetries,
 				DefaultValue: 3,
 				Value:        3,
 				ValidateFunc: func(val any) error {
@@ -878,9 +976,10 @@ func DefaultSettings() *Settings {
 			},
 			SlowWorkerThreshold: &Setting{
 				Key:          "slow_worker_threshold",
-				Label:        "Slow Worker Threshold",
+				Label:        "Slow worker threshold",
 				Description:  "Restart workers slower than this fraction of mean speed (0.0-1.0, 0 disables relative slow-worker checks).",
 				Type:         TypeFloat64,
+				Unit:         UnitRatio,
 				DefaultValue: 0.3,
 				Value:        0.3,
 				ValidateFunc: func(val any) error {
@@ -903,9 +1002,10 @@ func DefaultSettings() *Settings {
 			},
 			SlowWorkerGracePeriod: &Setting{
 				Key:          "slow_worker_grace_period",
-				Label:        "Slow Worker Grace",
+				Label:        "Slow worker grace",
 				Description:  "Grace period before checking worker speed (e.g., 5s, 0 checks immediately).",
 				Type:         TypeDuration,
+				Unit:         UnitSeconds,
 				DefaultValue: 5 * time.Second,
 				Value:        5 * time.Second,
 				ValidateFunc: func(val any) error {
@@ -928,9 +1028,10 @@ func DefaultSettings() *Settings {
 			},
 			StallTimeout: &Setting{
 				Key:          "stall_timeout",
-				Label:        "Stall Timeout",
+				Label:        "Stall timeout",
 				Description:  "Restart workers with no data for this duration (e.g., 5s, 0 disables stall detection).",
 				Type:         TypeDuration,
+				Unit:         UnitSeconds,
 				DefaultValue: 3 * time.Second,
 				Value:        3 * time.Second,
 				ValidateFunc: func(val any) error {
@@ -953,9 +1054,10 @@ func DefaultSettings() *Settings {
 			},
 			SpeedEmaAlpha: &Setting{
 				Key:          "speed_ema_alpha",
-				Label:        "Speed EMA Alpha",
+				Label:        "Speed EMA alpha",
 				Description:  "Exponential moving average smoothing factor (0.0-1.0, 0 disables smoothing).",
 				Type:         TypeFloat64,
+				Unit:         UnitRatio,
 				DefaultValue: 0.3,
 				Value:        0.3,
 				ValidateFunc: func(val any) error {
@@ -978,9 +1080,10 @@ func DefaultSettings() *Settings {
 			},
 			AdaptiveConcurrencyInterval: &Setting{
 				Key:          "adaptive_concurrency_interval",
-				Label:        "Adaptive Concurrency Interval",
+				Label:        "Adaptive concurrency interval",
 				Description:  "Halve connections when throttled, add one connection per interval, and split small tail ranges among idle workers on healthy hosts; 0 disables adaptation (0s or 1s-60s).",
 				Type:         TypeDuration,
+				Unit:         UnitSeconds,
 				DefaultValue: types.DefaultAdaptiveConcurrencyInterval,
 				Value:        types.DefaultAdaptiveConcurrencyInterval,
 				ValidateFunc: func(val any) error {
@@ -1005,8 +1108,8 @@ func DefaultSettings() *Settings {
 		Categories: CategorySettings{
 			CategoryEnabled: &Setting{
 				Key:          "category_enabled",
-				Label:        "Manage Categories",
-				Description:  "Sort downloads into subfolders by file type. Press Enter to open Category Manager.",
+				Label:        "Manage categories",
+				Description:  "Sort downloads into subfolders using category rules.",
 				Type:         TypeBool,
 				DefaultValue: false,
 				Value:        false,
@@ -1016,7 +1119,7 @@ func DefaultSettings() *Settings {
 		Extension: ExtensionSettings{
 			ExtensionPrompt: &Setting{
 				Key:          "extension_prompt",
-				Label:        "Extension Prompt",
+				Label:        "Extension prompt",
 				Description:  "Prompt for confirmation when adding downloads via browser extension.",
 				Type:         TypeBool,
 				DefaultValue: true,
@@ -1024,7 +1127,7 @@ func DefaultSettings() *Settings {
 			},
 			ChromeExtensionURL: &Setting{
 				Key:          "chrome_extension_url",
-				Label:        "Get Chrome Extension",
+				Label:        "Get Chrome extension",
 				Description:  "Open the Surge Chrome extension page.",
 				Type:         TypeLink,
 				DefaultValue: "https://chromewebstore.google.com/detail/surge-download-manager/cakjmkhlofkhjmfkjlclgbfdklhdnkgl",
@@ -1032,7 +1135,7 @@ func DefaultSettings() *Settings {
 			},
 			FirefoxExtensionURL: &Setting{
 				Key:          "firefox_extension_url",
-				Label:        "Get Firefox Extension",
+				Label:        "Get Firefox extension",
 				Description:  "Open the Surge Firefox extension page.",
 				Type:         TypeLink,
 				DefaultValue: "https://addons.mozilla.org/en-US/firefox/addon/surge/",
@@ -1040,7 +1143,7 @@ func DefaultSettings() *Settings {
 			},
 			AuthToken: &Setting{
 				Key:          "auth_token",
-				Label:        "Auth Token",
+				Label:        "Auth token",
 				Description:  "Your authentication token. Use this to connect the Browser Extension to Surge.",
 				Type:         TypeAuthToken,
 				DefaultValue: "",
@@ -1048,7 +1151,7 @@ func DefaultSettings() *Settings {
 			},
 			InstructionsURL: &Setting{
 				Key:          "instructions_url",
-				Label:        "Setup Instructions",
+				Label:        "Setup instructions",
 				Description:  "View detailed instructions on how to set up the Surge browser extension.",
 				Type:         TypeLink,
 				DefaultValue: "https://github.com/SurgeDM/Surge#browser-extension",
@@ -1079,15 +1182,6 @@ func (s *Settings) Validate() []string {
 	validCats := make([]Category, 0, len(s.Categories.Categories))
 	for _, cat := range s.Categories.Categories {
 		if err := cat.Validate(); err == nil {
-			// Extra path check for each category
-			catPath := strings.TrimSpace(cat.Path)
-			if catPath != "" {
-				if info, err := os.Stat(catPath); err != nil || !info.IsDir() {
-					// Fallback to default download dir
-					cat.Path = Resolve[string](s.General.DefaultDownloadDir)
-					s.StartupWarnings = append(s.StartupWarnings, fmt.Sprintf("Category %q path is broken; reset to default", cat.Name))
-				}
-			}
 			validCats = append(validCats, cat)
 		} else {
 			s.StartupWarnings = append(s.StartupWarnings, fmt.Sprintf("Removed invalid category %q: %v", cat.Name, err))
@@ -1097,6 +1191,155 @@ func (s *Settings) Validate() []string {
 	s.Categories.Categories = validCats
 
 	return s.StartupWarnings
+}
+
+// NormalizedClone validates the schema and normalizes a caller-owned copy.
+// Validating before cloning prevents null settings from becoming defaults.
+func (s *Settings) NormalizedClone() (*Settings, error) {
+	if err := s.validateRequiredSettings(); err != nil {
+		return nil, err
+	}
+	cloned := s.Clone()
+	if err := cloned.NormalizeValues(); err != nil {
+		return nil, err
+	}
+	return cloned, nil
+}
+
+// NormalizeValues converts decoded JSON/TOML primitives back to the types
+// declared by the settings schema.
+func (s *Settings) NormalizeValues() error {
+	if err := s.validateRequiredSettings(); err != nil {
+		return err
+	}
+	for _, cat := range s.CategoriesList {
+		for _, set := range cat.Settings {
+			value, err := set.normalizedValue()
+			if err != nil {
+				return fmt.Errorf("invalid setting %s.%s: %w", cat.Name, set.Key, err)
+			}
+			set.Value = value
+		}
+	}
+	return nil
+}
+
+func (s *Settings) validateRequiredSettings() error {
+	if s == nil {
+		return errors.New("settings cannot be nil")
+	}
+	s.initializeCategoriesList()
+	for _, cat := range s.CategoriesList {
+		for index, set := range cat.Settings {
+			if set == nil {
+				return fmt.Errorf("settings category %s contains null setting at index %d", cat.Name, index)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Setting) normalizedValue() (any, error) {
+	if s.Value == nil {
+		return nil, errors.New("value cannot be null")
+	}
+	switch s.Type {
+	case TypeBool:
+		switch s.Value.(type) {
+		case bool, int, int64, float64:
+			return Resolve[bool](s), nil
+		}
+	case TypeInt, TypeInt64:
+		bits := strconv.IntSize
+		if s.Type == TypeInt64 {
+			bits = 64
+		}
+		switch value := s.Value.(type) {
+		case int:
+		case int64:
+			if bits == 32 && (value < math.MinInt32 || value > math.MaxInt32) {
+				return nil, errors.New("integer out of range")
+			}
+		case float64:
+			limit := math.Ldexp(1, bits-1)
+			if math.Trunc(value) != value || !(value >= -limit && value < limit) {
+				return nil, errors.New("expected an integer within range")
+			}
+		default:
+			return nil, fmt.Errorf("expected %s value, got %T", s.Type, s.Value)
+		}
+		if s.Type == TypeInt {
+			return Resolve[int](s), nil
+		}
+		return Resolve[int64](s), nil
+	case TypeFloat64:
+		switch s.Value.(type) {
+		case int, int64, float32, float64:
+			return Resolve[float64](s), nil
+		}
+	case TypeString, TypeAuthToken, TypeLink:
+		if _, ok := s.Value.(string); ok {
+			return Resolve[string](s), nil
+		}
+	case TypeDuration:
+		switch value := s.Value.(type) {
+		case time.Duration, int, int64, float64:
+			return Resolve[time.Duration](s), nil
+		case string:
+			if _, err := time.ParseDuration(value); err == nil {
+				return Resolve[time.Duration](s), nil
+			}
+		}
+	default:
+		return s.Value, nil
+	}
+	return nil, fmt.Errorf("expected %s value, got %T", s.Type, s.Value)
+}
+
+// ValidateStrict validates an externally supplied settings snapshot without
+// silently replacing invalid values. It is used by the authenticated settings
+// API so malformed updates are rejected instead of partially applied.
+func (s *Settings) ValidateStrict(localPaths bool) error {
+	if err := s.validateRequiredSettings(); err != nil {
+		return err
+	}
+	for _, cat := range s.CategoriesList {
+		for _, set := range cat.Settings {
+			if !localPaths && set == s.General.DefaultDownloadDir {
+				continue // Directory accessibility belongs to the daemon filesystem.
+			}
+			if err := set.Validate(set.Value); err != nil {
+				return fmt.Errorf("invalid setting %s.%s: %w", cat.Name, set.Key, err)
+			}
+		}
+	}
+	for i := range s.Categories.Categories {
+		cat := &s.Categories.Categories[i]
+		if err := cat.Validate(); err != nil {
+			return fmt.Errorf("invalid category %q: %w", cat.Name, err)
+		}
+	}
+	return nil
+}
+
+// RequiresRestartComparedTo reports whether a setting marked as restart-only
+// changed between snapshots.
+func (s *Settings) RequiresRestartComparedTo(previous *Settings) bool {
+	if s == nil || previous == nil {
+		return false
+	}
+	for _, cat := range s.CategoriesList {
+		for _, set := range cat.Settings {
+			if !set.NeedsRestart {
+				continue
+			}
+			old := previous.FindSetting(cat.Name, set.Key)
+			if old != nil && !reflect.DeepEqual(old.Value, set.Value) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ValidateDNSList checks if a comma-separated list of DNS servers (IP or IP:port) is valid.
@@ -1214,10 +1457,11 @@ func SaveSettings(s *Settings) error {
 			catsRaw := make([]map[string]any, 0, len(s.Categories.Categories))
 			for _, c := range s.Categories.Categories {
 				cMap := map[string]any{
-					"name":        c.Name,
-					"description": c.Description,
-					"pattern":     c.Pattern,
-					"path":        c.Path,
+					"name":                  c.Name,
+					"description":           c.Description,
+					"pattern":               c.Pattern,
+					"path":                  c.Path,
+					"post_download_command": c.PostDownloadCommand,
 				}
 				catsRaw = append(catsRaw, cMap)
 			}
@@ -1226,7 +1470,10 @@ func SaveSettings(s *Settings) error {
 			continue
 		}
 
-		catMap := make(map[string]any)
+		catMap, ok := raw[catKey].(map[string]any)
+		if !ok {
+			catMap = make(map[string]any)
+		}
 		for _, set := range cat.Settings {
 			if set.Type == TypeDuration {
 				if d, ok := set.Value.(time.Duration); ok {
@@ -1344,11 +1591,7 @@ func (s *Settings) Clone() *Settings {
 		}
 	}
 
-	// Deep copy custom categories
-	if len(s.Categories.Categories) > 0 {
-		cloned.Categories.Categories = make([]Category, len(s.Categories.Categories))
-		copy(cloned.Categories.Categories, s.Categories.Categories)
-	}
+	cloned.Categories.Categories = slices.Clone(s.Categories.Categories)
 
 	// Deep copy startup warnings
 	if len(s.StartupWarnings) > 0 {

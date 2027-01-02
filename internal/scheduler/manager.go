@@ -4,130 +4,93 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/probe"
 	"github.com/SurgeDM/Surge/internal/progress"
+	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/strategy/concurrent"
 	"github.com/SurgeDM/Surge/internal/strategy/single"
 	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 )
 
+const terminalSendTimeout = 3 * time.Second
+
+var errCompletionUndelivered = errors.New("could not deliver download completion")
+
 // safeSendProgress sends msg on ch, recovering from panics caused by sending
 // on a closed channel (which can happen during shutdown).
-func safeSendProgress(ch chan<- types.DownloadEvent, msg types.DownloadEvent, doneCh <-chan struct{}) {
-	defer func() { _ = recover() }()
-	if doneCh != nil {
-		select {
-		case ch <- msg:
-			return
-		default:
-		}
-		select {
-		case ch <- msg:
-		case <-doneCh:
-		}
-	} else {
-		ch <- msg
-	}
+func safeSendProgress(ch chan<- types.DownloadEvent, msg types.DownloadEvent, doneCh <-chan struct{}) (sent bool) {
+	return sendProgressUntil(ch, msg, doneCh, nil)
 }
 
-// uniqueFilePath returns a unique file path by appending (1), (2), etc. if the file exists
-func uniqueFilePath(path string) string {
-	// Check if file exists (both final and incomplete)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		if _, err := os.Stat(path + types.IncompleteSuffix); os.IsNotExist(err) {
-			return path // Neither exists, use original
-		}
+func sendProgressUntil(ch chan<- types.DownloadEvent, msg types.DownloadEvent, doneCh, stop <-chan struct{}) (sent bool) {
+	defer func() { _ = recover() }()
+	select {
+	case <-stop:
+		return false
+	default:
 	}
-
-	// File exists, generate unique name
-	dir := filepath.Dir(path)
-	ext := filepath.Ext(path)
-	name := strings.TrimSuffix(filepath.Base(path), ext)
-
-	// Check if name already has a counter like "file(1)"
-	base := name
-	counter := 1
-
-	// Clean name to ensure parsing works even with trailing spaces
-	cleanName := strings.TrimSpace(name)
-	if len(cleanName) > 3 && cleanName[len(cleanName)-1] == ')' {
-		if openParen := strings.LastIndexByte(cleanName, '('); openParen != -1 {
-			// Try to parse number between parens
-			numStr := cleanName[openParen+1 : len(cleanName)-1]
-			if num, err := strconv.Atoi(numStr); err == nil && num > 0 {
-				base = cleanName[:openParen]
-				// Parsing "file (1)" -> "file " preserves original whitespace.
-				counter = num + 1
-			}
-		}
+	select {
+	case ch <- msg:
+		return true
+	default:
 	}
-
-	for i := 0; i < 100; i++ { // Try next 100 numbers
-		candidate := filepath.Join(dir, fmt.Sprintf("%s(%d)%s", base, counter+i, ext))
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			if _, err := os.Stat(candidate + types.IncompleteSuffix); os.IsNotExist(err) {
-				return candidate
-			}
-		}
+	timer := time.NewTimer(terminalSendTimeout)
+	defer timer.Stop()
+	select {
+	case ch <- msg:
+		return true
+	case <-doneCh:
+	case <-stop:
+	case <-timer.C:
+		utils.Debug("safeSendProgress: timed out delivering event %v", msg.Type)
 	}
+	return false
+}
 
-	// Fallback: if all 100 numbered candidates are taken, return an empty string so
-	// callers can detect the failure rather than silently receiving a conflicting path.
-	return ""
+// The lifecycle bus drains ingress until its scheduler has stopped, so a
+// managed completion can wait through backpressure without timing out.
+func sendCompletion(ch chan<- types.DownloadEvent, msg types.DownloadEvent, managed bool) (sent bool) {
+	if !managed {
+		return safeSendProgress(ch, msg, nil)
+	}
+	defer func() { _ = recover() }()
+	ch <- msg
+	return true
 }
 
 // RunDownload is the main entry point for downloads executed by the Engine pool
 func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
+	return runDownload(ctx, cfg, nil)
+}
+
+func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete func(string) (bool, error)) error {
 	start := time.Now()
 	if cfg.Runtime == nil {
 		cfg.Runtime = types.DefaultRuntimeConfig()
 	}
 	// Engine expects cfg.OutputPath and cfg.Filename to be fully resolved by the processing layer
-	destPath := cfg.OutputPath
 	finalFilename := cfg.Filename
-	finalDestPath := filepath.Join(destPath, finalFilename)
-
-	// Local mirrors slice to avoid modifying config (race condition)
-	mirrors := append([]string(nil), cfg.Mirrors...)
-
-	// Check if this is a resume (explicitly marked by TUI)
-	var savedState *types.DownloadRecord
-
+	finalDestPath := filepath.Join(cfg.OutputPath, finalFilename)
 	if cfg.IsResume && cfg.DestPath != "" {
-		savedState = cfg
-
-		// Restore mirrors from state if found
-		if savedState != nil && len(savedState.Mirrors) > 0 {
-			// Create map of existing mirrors to avoid duplicates
-			existing := make(map[string]bool)
-			for _, m := range mirrors {
-				existing[m] = true
-			}
-
-			// Add restored mirrors
-			for _, m := range savedState.Mirrors {
-				if !existing[m] {
-					mirrors = append(mirrors, m)
-					existing[m] = true
-				}
-			}
-			utils.Debug("Restored %d mirrors from state", len(savedState.Mirrors))
-		}
-	}
-	isResume := cfg.IsResume && savedState != nil && savedState.DestPath != ""
-
-	if isResume {
-		// Resume: use saved destination path directly (don't generate new unique name)
-		finalDestPath = savedState.DestPath
+		finalDestPath = cfg.DestPath
 		finalFilename = filepath.Base(finalDestPath)
 		utils.Debug("Resuming download, using saved destPath: %s", finalDestPath)
+	}
+	// A cleanup failure or a crash can leave both published and working names
+	// pointing to one inode. Never open that working name for another transfer.
+	published, err := utils.SameFilePaths(finalDestPath, finalDestPath+types.IncompleteSuffix)
+	if err != nil {
+		return err
+	}
+	if published {
+		return types.ErrCompleted
 	}
 	utils.Debug("Destination path: %s", finalDestPath)
 
@@ -145,11 +108,29 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 		return cfg.RateLimit, cfg.RateLimitSet
 	}
 
+	cfg.Validators = maps.Clone(cfg.Validators)
+	// A crash before the first checkpoint leaves no tasks, even on a
+	// range-capable origin. Probe in the scheduled job so Resume stays quick.
+	recovering := cfg.ErrorCode == types.Interrupted || (cfg.IsResume && cfg.IsRecoveryCheckpoint())
+	verifyOnly := recovering && cfg.Status == "verifying"
+	if recovering && !verifyOnly {
+		result, err := probe.ProbePinned(ctx, cfg.URL, finalFilename, cfg.Headers, cfg.Runtime, cfg.Validators[cfg.URL].IfRange)
+		if err != nil {
+			return fmt.Errorf("probe interrupted download: %w", err)
+		}
+		if len(cfg.Tasks) > 0 && (!result.SupportsRange || result.FileSize != cfg.TotalSize) {
+			return errors.New("source size or range support changed, restart the download")
+		}
+		cfg.Validators.Pin(cfg.URL, result.Validator)
+		cfg.SupportsRange = result.SupportsRange
+		cfg.TotalSize = result.FileSize
+	}
+
 	// Send download started message
 	if cfg.ProgressCh != nil {
 		rateLimit, rateLimitSet := currentRateLimit()
 		safeSendProgress(cfg.ProgressCh, types.DownloadEvent{
-			Type:         types.EventStarted,
+			Type: types.EventStarted, Artifact: cfg.Artifact,
 			DownloadID:   cfg.ID,
 			URL:          cfg.URL,
 			Filename:     finalFilename,
@@ -176,79 +157,63 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 		}
 	}
 
-	// Choose downloader based on probe results
+	// Choose downloader based on probe results. Range-capable transfers stay in
+	// the range pipeline even with one worker so fresh downloads remain resumable.
 	var downloadErr error
 	useConcurrent := cfg.SupportsRange
 
-	if useConcurrent {
+	if !verifyOnly && useConcurrent {
 		utils.Debug("Using concurrent downloader")
 
-		// We probe all candidate mirrors (mirrors) to filter out invalid ones
+		// The primary has its own authenticated probe. Never refresh its
+		// validator from an anonymous mirror probe.
+		mirrors := slices.DeleteFunc(slices.Clone(cfg.Mirrors), func(url string) bool { return url == cfg.URL })
 		var activeMirrors []string
 		if len(mirrors) > 0 {
-			utils.Debug("Probing %d mirrors", len(mirrors))
-			// Always check primary + mirrors to ensure we are using the best set
-			allToCheck := append([]string{cfg.URL}, mirrors...)
-			runCfg := &types.RuntimeConfig{
-				ProxyURL:  cfg.Runtime.ProxyURL,
-				CustomDNS: cfg.Runtime.CustomDNS,
-			}
-			valid, errs := probe.ProbeMirrorsWithProxy(ctx, allToCheck, runCfg)
-
-			// Log errors
+			valid, validators, errs := probe.ProbeMirrorSources(ctx, mirrors, cfg.Runtime, cfg.Validators)
 			for u, e := range errs {
 				utils.Debug("Mirror probe failed for %s: %v", u, e)
 			}
-
-			// Filter valid mirrors (excluding primary as it is handled separately)
-			for _, v := range valid {
-				if v != cfg.URL {
-					activeMirrors = append(activeMirrors, v)
-				}
+			for _, url := range valid {
+				cfg.Validators.Pin(url, validators[url])
 			}
-			utils.Debug("Found %d active mirrors from %d candidates", len(activeMirrors), len(mirrors))
+			activeMirrors = valid
 		}
 
 		d := concurrent.NewConcurrentDownloader(cfg.ID, cfg.ProgressCh, progState, cfg.Runtime)
+		d.Validators = cfg.Validators
+		d.ImportThrottleState(cfg)
 		d.Headers = cfg.Headers // Forward custom headers from browser extension
 		d.Limiter = cfg.Limiter
 		d.RateLimitBps = cfg.RateLimit
 		d.RateLimitSet = cfg.RateLimitSet
 		utils.Debug("Calling Download with mirrors: %v", mirrors)
 		// Pass effectiveTotalSize to avoid unnecessary bootstrap if state already knows the size
-		downloadErr = d.Download(ctx, cfg.URL, mirrors, activeMirrors, finalDestPath, effectiveTotalSize)
+		downloadErr = d.Download(ctx, cfg.URL, cfg.Mirrors, activeMirrors, finalDestPath, effectiveTotalSize)
+		cfg.Validators = d.Validators
+		d.ExportThrottleState(cfg)
 		if d.TotalSize > 0 {
 			effectiveTotalSize = d.TotalSize
 		}
 
-		var downloaded int64
-		if progState != nil {
-			downloaded = progState.Bytes.Downloaded.Load()
-		}
-
-		// Determine if we should attempt a fallback to single-threaded mode.
-		// We fallback if concurrent failed, but it wasn't a clean pause or external cancellation,
-		// AND we haven't made any progress yet (to avoid discarding progress).
-		if shouldFallbackToSingle(downloadErr, downloaded) {
+		if shouldFallbackToSingle(downloadErr) {
+			if recovering && len(cfg.Tasks) > 0 {
+				return fmt.Errorf("server rejected recovery ranges, restart the download: %w", downloadErr)
+			}
 			utils.Debug("Concurrent download failed: %v - falling back to single-threaded", downloadErr)
 			useConcurrent = false // Trigger sequential block below
-
-			// Reset progress state cleanly for single-stream restart from byte 0
-			if progState != nil {
-				progState.SessionReset()
+			if err := resetForSingle(cfg, finalDestPath); err != nil {
+				return err
 			}
-
-			// Truncate the working file to zero to prevent stale tail bytes
-			// from the failed concurrent session.
-			surgePath := finalDestPath + types.IncompleteSuffix
-			_ = os.Truncate(surgePath, 0)
 		}
 	}
 
-	if !useConcurrent {
+	if !verifyOnly && !useConcurrent {
 		// Fallback to single-threaded downloader
 		utils.Debug("Using single-threaded downloader")
 		d := single.NewSingleDownloader(cfg.ID, cfg.ProgressCh, progState, cfg.Runtime)
+		d.ImportThrottleState(cfg)
+		defer d.ExportThrottleState(cfg)
 		d.Headers = cfg.Headers // Forward custom headers from browser extension
 		d.Limiter = cfg.Limiter
 		// Pass effectiveTotalSize here as well
@@ -263,14 +228,60 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 		}
 	}
 
-	// Only send completion if NO error AND not paused.
+	// Return typed pause error rather than normalizing to nil so callers
+	// can distinguish a clean pause from successful completion or errors.
 	if errors.Is(downloadErr, types.ErrPaused) {
 		utils.Debug("Download paused cleanly")
-		return nil // Return nil so worker can remove it from active map
+		return downloadErr
 	}
 
-	isPaused := progState != nil && progState.IsPaused()
-	if downloadErr == nil && !isPaused {
+	// Physical download success takes precedence over late-arriving pause signals.
+	if downloadErr == nil {
+		// The response length may be unknown or differ from the completed file.
+		// Completion is emitted before the lifecycle promotes the working file.
+		if verifyOnly {
+			// A queued resume may have waited since admission. The checkpoint
+			// is authoritative here, even when there is no expected digest.
+			info, err := os.Lstat(finalDestPath + types.IncompleteSuffix)
+			if err != nil {
+				return fmt.Errorf("check completed working file: %w", err)
+			}
+			if !info.Mode().IsRegular() || info.Size() != cfg.TotalSize {
+				return errors.New("working file no longer matches verification checkpoint")
+			}
+		} else if info, err := os.Stat(finalDestPath + types.IncompleteSuffix); err == nil && info.Mode().IsRegular() {
+			effectiveTotalSize = info.Size()
+		} else if info, err := os.Stat(finalDestPath); err == nil && info.Mode().IsRegular() {
+			effectiveTotalSize = info.Size()
+		}
+		cfg.TotalSize = effectiveTotalSize
+		if cfg.Artifact.ExpectedSHA256 != "" {
+			if progState != nil {
+				progState.Verifying.Store(true)
+			}
+			cfg.Artifact.Verification = "verifying"
+			if cfg.ProgressCh != nil {
+				safeSendProgress(cfg.ProgressCh, types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: "Verifying SHA-256", Artifact: cfg.Artifact}, ctx.Done())
+			}
+			digest, err := hashArtifact(ctx, finalDestPath+types.IncompleteSuffix)
+			if progState != nil {
+				progState.Verifying.Store(false)
+			}
+			if err != nil {
+				return err
+			}
+			cfg.Artifact.SHA256 = digest
+			if digest != cfg.Artifact.ExpectedSHA256 {
+				cfg.Artifact.Verification = "mismatch"
+				// A conclusive rejection invalidates even a fully synced file.
+				// An interrupted hash above leaves the checkpoint retryable.
+				if err := clearRangeCheckpoint(cfg, finalDestPath); err != nil {
+					return errors.Join(types.ErrIntegrityMismatch, err)
+				}
+				return types.ErrIntegrityMismatch
+			}
+			cfg.Artifact.Verification = "verified"
+		}
 		var elapsed time.Duration
 		if progState != nil {
 			_, elapsed = progState.FinalizeSession(effectiveTotalSize)
@@ -286,9 +297,17 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 		}
 
 		if cfg.ProgressCh != nil {
+			var managed bool
+			if beforeComplete != nil {
+				var err error
+				managed, err = beforeComplete(cfg.ID)
+				if err != nil {
+					return err
+				}
+			}
 			rateLimit, rateLimitSet := currentRateLimit()
-			safeSendProgress(cfg.ProgressCh, types.DownloadEvent{
-				Type:         types.EventComplete,
+			if !sendCompletion(cfg.ProgressCh, types.DownloadEvent{
+				Type: types.EventComplete, Artifact: cfg.Artifact,
 				DownloadID:   cfg.ID,
 				Filename:     finalFilename,
 				Elapsed:      elapsed,
@@ -296,38 +315,76 @@ func RunDownload(ctx context.Context, cfg *types.DownloadRecord) error {
 				AvgSpeed:     avgSpeed,
 				RateLimit:    rateLimit,
 				RateLimitSet: rateLimitSet,
-			}, ctx.Done())
+			}, managed) {
+				return errCompletionUndelivered
+			}
 		}
-	} else if downloadErr != nil && !isPaused {
-		// Verify it's not a cancellation error
-		if errors.Is(downloadErr, context.Canceled) || errors.Is(downloadErr, context.DeadlineExceeded) {
-			utils.Debug("Download canceled cleanly")
-			return downloadErr
-		}
-		// EventError is emitted by the scheduler's worker() after all retries are exhausted.
+		return nil
+	}
+
+	if errors.Is(downloadErr, context.Canceled) || errors.Is(downloadErr, context.DeadlineExceeded) {
+		utils.Debug("Download canceled cleanly")
+		return downloadErr
 	}
 
 	return downloadErr
 }
 
-// shouldFallbackToSingle reports whether a failed concurrent download
-// should fall back to single-threaded mode. Pause, cancel, deadline, and
-// disk-full errors are excluded — Truncate cannot create free space and
-// single-threaded would hit the same disk-full condition.
-func shouldFallbackToSingle(downloadErr error, downloaded int64) bool {
-	if downloadErr == nil {
-		return false
+func clearRangeCheckpoint(cfg *types.DownloadRecord, finalDestPath string) error {
+	checkpoint, err := store.LoadState(cfg.URL, finalDestPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("load range checkpoint: %w", err)
 	}
-	if errors.Is(downloadErr, types.ErrPaused) {
-		return false
+	if checkpoint != nil {
+		checkpoint.Status = ""
+		checkpoint.Tasks = nil
+		checkpoint.ChunkBitmap = nil
+		checkpoint.ActualChunkSize = 0
+		checkpoint.Downloaded = 0
+		checkpoint.Elapsed = 0
+		checkpoint.FileHash = ""
+		if err := store.SaveStateWithOptions(cfg.URL, finalDestPath, checkpoint, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			return fmt.Errorf("invalidate range checkpoint: %w", err)
+		}
 	}
-	if errors.Is(downloadErr, context.Canceled) || errors.Is(downloadErr, context.DeadlineExceeded) {
-		return false
+	return nil
+}
+
+// Invalidate the checkpoint before discarding any bytes it references.
+// A crash between the two operations must leave a restart from byte zero.
+func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
+	if err := clearRangeCheckpoint(cfg, finalDestPath); err != nil {
+		return err
 	}
-	if types.IsInsufficientDiskSpace(downloadErr) {
-		return false
+	surgePath := finalDestPath + types.IncompleteSuffix
+	if err := os.Truncate(surgePath, 0); err != nil {
+		return fmt.Errorf("reset working file for range fallback: %w", err)
 	}
-	return downloaded == 0
+	cfg.SupportsRange = false
+	cfg.IsResume = false
+	cfg.Tasks = nil
+	cfg.ChunkBitmap = nil
+	cfg.Downloaded = 0
+	if state := progress.CfgProgress(cfg); state != nil {
+		// We are restarting the same download. SessionReset would also
+		// clear a pause requested while the checkpoint was being saved.
+		state.ResetCoverage()
+		state.Session.SessionReset()
+		state.TakePendingResumeState()
+	}
+	return nil
+}
+
+// shouldFallbackToSingle permits a restart only for confirmed range rejection.
+// Pause, cancellation and disk-full errors take precedence in joined errors.
+func shouldFallbackToSingle(err error) bool {
+	return errors.Is(err, types.ErrRangeUnsupported) &&
+		!errors.Is(err, types.ErrInvalidContentRange) &&
+		!errors.Is(err, types.ErrFileIdentityChanged) &&
+		!errors.Is(err, types.ErrPaused) &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!types.IsInsufficientDiskSpace(err)
 }
 
 // Download is the CLI entry point (non-TUI) - convenience wrapper

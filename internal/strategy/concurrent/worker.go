@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/transport"
@@ -20,8 +21,6 @@ var writeAtFn = func(f *os.File, b []byte, off int64) (int, error) {
 }
 
 var errSoftForbidden = errors.New("unexpected status: 403")
-
-const soft403RetryDelay = 500 * time.Millisecond
 
 // worker downloads tasks from the queue
 func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []string, file *os.File, queue *TaskQueue, totalSize int64, client *http.Client) error {
@@ -51,6 +50,13 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 			return nil
 		}
 
+		if d.State != nil && d.State.Bytes.VerifiedProgress.Load() >= totalSize {
+			if d.concurrencyGate != nil {
+				d.concurrencyGate.release()
+			}
+			return nil
+		}
+
 		if d.State != nil {
 			d.State.ActiveWorkers.Add(1)
 		}
@@ -66,30 +72,61 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 		activeTask.LastActivity.Store(now.UnixNano())
 
 		d.activeMu.Lock()
+		if d.State != nil && d.State.Bytes.VerifiedProgress.Load() >= totalSize {
+			d.activeMu.Unlock()
+			d.State.ActiveWorkers.Add(-1)
+			if d.concurrencyGate != nil {
+				d.concurrencyGate.release()
+			}
+			return nil
+		}
 		d.activeTasks[id] = activeTask
 		d.activeMu.Unlock()
 
 		var lastErr error
-		var throttledRequeue *types.Task
 		maxRetries := d.Runtime.GetMaxTaskRetries()
 		genericAttempt := 0
 
 		for {
-			idx, wait := d.hostLimiter.PickMirror(mirrorHosts, currentMirrorIdx, time.Now())
-			currentMirrorIdx = idx
-			if wait > 0 {
-				activeTask.WaitingOnLimiter.Store(true)
-				if !interruptibleSleep(ctx, wait) {
-					activeTask.WaitingOnLimiter.Store(false)
-					if d.State != nil {
-						d.State.ActiveWorkers.Add(-1)
-					}
-					if d.concurrencyGate != nil {
-						d.concurrencyGate.release()
-					}
-					return ctx.Err()
+			if err := ctx.Err(); err != nil {
+				lastErr = err
+				break
+			}
+
+			rejection := types.ErrRangeUnsupported
+			eligibleHosts := make([]string, 0, len(mirrors))
+			eligibleIndexes := make([]int, 0, len(mirrors))
+			d.soft403Mu.Lock()
+			for i := range mirrors {
+				idx := (currentMirrorIdx + i) % len(mirrors)
+				if err := d.rejectedSources[mirrors[idx]]; err == nil {
+					eligibleHosts = append(eligibleHosts, mirrorHosts[idx])
+					eligibleIndexes = append(eligibleIndexes, idx)
+				} else if !errors.Is(err, types.ErrRangeUnsupported) {
+					rejection = err
 				}
+			}
+			d.soft403Mu.Unlock()
+			if len(eligibleHosts) == 0 {
+				lastErr = rejection
+				break
+			}
+			idx, wait := d.hostLimiter.PickMirror(eligibleHosts, 0, time.Now())
+			currentMirrorIdx = eligibleIndexes[idx]
+			if wait > 0 {
+				if err := d.checkThrottleBudget(time.Now(), wait); err != nil {
+					lastErr = err
+					break
+				}
+				activeTask.WaitingOnLimiter.Store(true)
+				slept := interruptibleSleep(ctx, wait)
 				activeTask.WaitingOnLimiter.Store(false)
+				if !slept {
+					lastErr = ctx.Err()
+					break
+				}
+				// Another response may have extended the shared cooldown.
+				continue
 			}
 			currentURL := mirrors[currentMirrorIdx]
 
@@ -120,66 +157,38 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 			taskCancel()
 			utils.Debug("Worker %d: Task offset=%d length=%d took %v", id, task.Offset, task.Length, time.Since(taskStart))
 
-			// Disk full: fail immediately — no in-place retry, no mirror rotation,
-			// no residual requeue. Stricter than permanent HTTP.
-			// Stash RemainingTask off-queue so error-path saveStateSnapshot can
-			// still persist the unfinished range after peers are cancelled.
+			// Preserve the disk-full error even if the download was also canceled.
 			if types.IsInsufficientDiskSpace(lastErr) {
-				var stash *types.Task
-				if remaining := d.detachRemainingTask(id, activeTask); remaining != nil {
-					originalEnd := task.Offset + task.Length
-					if remaining.Offset+remaining.Length > originalEnd {
-						remaining.Length = originalEnd - remaining.Offset
-					}
-					if remaining.Length > 0 {
-						stash = remaining
-					}
-				}
-				if stash != nil {
-					d.activeMu.Lock()
-					d.abandonedRemaining = append(d.abandonedRemaining, *stash)
-					d.activeMu.Unlock()
-				}
-				if d.State != nil {
-					d.State.ActiveWorkers.Add(-1)
-				}
-				if d.concurrencyGate != nil {
-					d.concurrencyGate.release()
-				}
-				return lastErr
+				break
 			}
 
-			if ctx.Err() != nil {
-				if d.State != nil {
-					d.State.ActiveWorkers.Add(-1)
-				}
-				if d.concurrencyGate != nil {
-					d.concurrencyGate.release()
-				}
-				return ctx.Err()
+			if err := ctx.Err(); err != nil {
+				lastErr = err
+				break
 			}
 
 			if wasExternallyCancelled && lastErr != nil {
+				if d.completing.Load() {
+					lastErr = nil
+					break
+				}
 				currentMirrorIdx = (currentMirrorIdx + 1) % len(mirrors)
 				utils.Debug("Worker %d: Health check cancelled task, rotating from mirror %s to %s", id, mirrors[(currentMirrorIdx+len(mirrors)-1)%len(mirrors)], mirrors[currentMirrorIdx])
 
-				if remaining := d.detachRemainingTask(id, activeTask); remaining != nil {
-					originalEnd := task.Offset + task.Length
-					if remaining.Offset+remaining.Length > originalEnd {
-						remaining.Length = originalEnd - remaining.Offset
-					}
-					if remaining.Length > 0 {
-						queue.Push(*remaining)
-						utils.Debug("Worker %d: health-cancelled task requeued (remaining: %d bytes from offset %d)",
-							id, remaining.Length, remaining.Offset)
-					}
-				}
 				lastErr = nil
 				break
 			}
 
 			if lastErr == nil {
-				d.hostLimiter.RecordSuccess(mirrorHosts[currentMirrorIdx])
+				d.soft403Mu.Lock()
+				delete(d.forbiddenByMirror, currentURL)
+				d.soft403Mu.Unlock()
+				host := mirrorHosts[currentMirrorIdx]
+				d.hostLimiter.RecordSuccess(host)
+				if d.State != nil && !d.hostLimiter.AnyBlocked(mirrorHosts, time.Now()) {
+					d.State.RateLimited.Store(false)
+				}
+
 				stopAt := activeTask.StopAt.Load()
 				current := activeTask.CurrentOffset.Load()
 				if current < task.Offset+task.Length && current >= stopAt {
@@ -188,15 +197,68 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				break
 			}
 
+			if errors.Is(lastErr, errSoftForbidden) {
+				now := time.Now()
+				d.soft403Mu.Lock()
+				if d.soft403Since.IsZero() {
+					d.soft403Since = now
+				}
+				d.forbiddenByMirror[currentURL]++
+				allForbidden := true
+				for _, mirror := range mirrors {
+					if d.rejectedSources[mirror] == nil && d.forbiddenByMirror[mirror] < 3 {
+						allForbidden = false
+					}
+				}
+				confirmed := allForbidden && now.Sub(d.soft403Since) >= 5*time.Second
+				d.soft403Mu.Unlock()
+				if confirmed {
+					lastErr = fmt.Errorf("all range-capable mirrors repeatedly returned 403 without progress: %w", types.ErrPermanentHTTP)
+				} else {
+					lastErr = &rateLimitError{retryAfter: 500 * time.Millisecond, explicit: true}
+				}
+			}
+
 			var rlErr *rateLimitError
 			if errors.As(lastErr, &rlErr) {
+				retryAfter := rlErr.retryAfter
+				explicit := rlErr.explicit
 				host := mirrorHosts[currentMirrorIdx]
 				now := time.Now()
-				until := d.hostLimiter.Penalize(host, rlErr.retryAfter, rlErr.explicit, now)
+				reportedCap := 0
+				if d.concurrencyGate != nil && d.Runtime.IsAdaptiveConcurrencyEnabled() {
+					reportedCap = d.concurrencyGate.currentCap()
+				}
+				// Preserve the host deadline even when this download cannot wait.
+				until, _ := d.hostLimiter.ReportThrottle(host, reportedCap, retryAfter, explicit, now)
+
+				d.soft403Mu.Lock()
+				if d.throttleEpisodeStart.IsZero() {
+					d.throttleEpisodeStart = now
+				}
+				elapsedThrottle := now.Sub(d.throttleEpisodeStart)
+				remainingBudget := 10*time.Minute - elapsedThrottle
+				if explicit && retryAfter > remainingBudget {
+					d.soft403Mu.Unlock()
+					lastErr = fmt.Errorf("throttled with Retry-After %v exceeding remaining budget %v: %w", retryAfter, remainingBudget, types.ErrRetryBudgetExceeded)
+					break
+				}
+				if elapsedThrottle > 10*time.Minute {
+					d.soft403Mu.Unlock()
+					lastErr = fmt.Errorf("no download progress for %v due to sustained rate limiting: %w", elapsedThrottle, types.ErrRetryBudgetExceeded)
+					break
+				}
+				d.soft403Mu.Unlock()
+
+				gateCap := 0
 				if d.concurrencyGate != nil {
-					oldCap, newCap, _ := d.concurrencyGate.throttle(now, until)
-					if newCap < oldCap {
-						utils.Debug("Adaptive concurrency: reduced cap from %d to %d after throttle", oldCap, newCap)
+					gateCap = d.concurrencyGate.currentCap()
+				}
+				if d.concurrencyGate != nil {
+					if !d.Runtime.IsAdaptiveConcurrencyEnabled() {
+						d.concurrencyGate.setCap(gateCap, until)
+					} else {
+						d.concurrencyGate.setCap(d.hostLimiter.ConcurrencyCapForHosts(mirrorHosts, d.Runtime.GetMaxConnectionsPerDownload()), until)
 					}
 				}
 				if d.State == nil || !d.State.RateLimited.Swap(true) {
@@ -212,10 +274,24 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 				}
 				d.ReportMirrorError(currentURL)
 				currentMirrorIdx = (currentMirrorIdx + 1) % len(mirrors)
-				if remaining := d.detachRemainingTask(id, activeTask); remaining != nil && remaining.Length > 0 {
-					throttledRequeue = remaining
-				}
 				lastErr = nil
+				break
+			}
+
+			if errors.Is(lastErr, types.ErrRangeUnsupported) || errors.Is(lastErr, types.ErrInvalidContentRange) || errors.Is(lastErr, types.ErrFileIdentityChanged) {
+				d.soft403Mu.Lock()
+				if prev := d.rejectedSources[currentURL]; prev == nil || errors.Is(prev, types.ErrRangeUnsupported) {
+					d.rejectedSources[currentURL] = lastErr
+				}
+				d.soft403Mu.Unlock()
+				d.ReportMirrorError(currentURL)
+				continue
+			}
+
+			// Permanent HTTP (404/401/410/416): stop without burning
+			// GetMaxTaskRetries or the single-mirror backoff. 403 stays
+			// errSoftForbidden so confirmation-then-escalate still runs.
+			if types.IsPermanentHTTPError(lastErr) {
 				break
 			}
 
@@ -233,51 +309,40 @@ func (d *ConcurrentDownloader) worker(ctx context.Context, id int, mirrors []str
 			resumeOnRetryOffset(&task, activeTask)
 		}
 
-		if d.State != nil {
-			d.State.ActiveWorkers.Add(-1)
+		if lastErr == nil {
+			lastErr = ctx.Err()
 		}
-
-		d.activeMu.Lock()
-		delete(d.activeTasks, id)
-		d.activeMu.Unlock()
-		if d.concurrencyGate != nil {
-			d.concurrencyGate.release()
+		complete := d.finishTask(id, activeTask, queue, totalSize, lastErr != nil)
+		if complete && !types.IsInsufficientDiskSpace(lastErr) {
+			return nil
 		}
-
-		if throttledRequeue != nil {
-			queue.Push(*throttledRequeue)
-			utils.Debug("Worker %d: throttled task requeued (remaining: %d bytes from offset %d)",
-				id, throttledRequeue.Length, throttledRequeue.Offset)
-			continue
-		}
-
 		if lastErr != nil {
-			utils.Debug("Worker %d: task at offset %d failed after %d retries: %v", id, task.Offset, maxRetries, lastErr)
-
-			remain := activeTask.RemainingTask()
-
-			if errors.Is(lastErr, errSoftForbidden) {
-				if !d.shouldEscalate403(time.Now()) {
-					if !interruptibleSleep(ctx, soft403RetryDelay) {
-						if remain != nil {
-							queue.Push(*remain)
-						}
-						return ctx.Err()
-					}
-					if remain != nil {
-						queue.Push(*remain)
-					}
-					continue
-				}
-				lastErr = fmt.Errorf("%v: %w", lastErr, types.ErrPermanentHTTP)
-			}
-			if remain != nil {
-				queue.Push(*remain)
-			}
-
+			utils.Debug("Worker %d: stopped task at offset %d: %v", id, task.Offset, lastErr)
 			return lastErr
 		}
 	}
+}
+
+// finishTask releases a registered task and returns its unfinished bytes to the queue.
+func (d *ConcurrentDownloader) finishTask(id int, active *ActiveTask, queue *TaskQueue, totalSize int64, stopDispatch bool) bool {
+	if stopDispatch {
+		queue.StopDispatch()
+	}
+
+	remaining := d.detachRemainingTask(id, active)
+	complete := d.completing.Load() ||
+		(d.State != nil && d.State.Bytes.VerifiedProgress.Load() >= totalSize)
+	if remaining != nil && !complete {
+		queue.Push(*remaining)
+	}
+
+	if d.State != nil {
+		d.State.ActiveWorkers.Add(-1)
+	}
+	if d.concurrencyGate != nil {
+		d.concurrencyGate.release()
+	}
+	return complete
 }
 
 // detachRemainingTask removes an active task from the steal set and snapshots
@@ -291,6 +356,16 @@ func (d *ConcurrentDownloader) detachRemainingTask(id int, active *ActiveTask) *
 
 // downloadTask downloads a single byte range and writes to file at offset
 func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, file *os.File, activeTask *ActiveTask, buf []byte, client *http.Client, totalSize int64) error {
+	if d.Runtime.IsAdaptiveConcurrencyEnabled() {
+		activeTask.WaitingOnLimiter.Store(true)
+		release, err := d.hostLimiter.AcquireRequest(ctx, transport.MirrorHost(rawurl), d.Runtime.GetMaxConnectionsPerDownload())
+		activeTask.WaitingOnLimiter.Store(false)
+		if err != nil {
+			return err
+		}
+		defer release()
+		activeTask.LastActivity.Store(time.Now().UnixNano())
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
 	if err != nil {
 		return err
@@ -298,11 +373,12 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 
 	task := activeTask.Task
 
-	// Apply custom headers first (from browser extension: cookies, auth, referer, etc.)
-	for key, val := range d.Headers {
-		// Skip Range header - we set it ourselves for parallel downloads
-		if key != "Range" {
-			req.Header.Set(key, val)
+	// A mirror can serve the same bytes without being trusted with the primary's headers.
+	if len(d.Headers) > 0 && utils.SameURLOrigin(d.URL, rawurl) {
+		for key, val := range d.Headers {
+			if !strings.EqualFold(key, "Range") && !strings.EqualFold(key, "Accept-Encoding") {
+				req.Header.Set(key, val)
+			}
 		}
 	}
 
@@ -312,6 +388,9 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 	}
 	// Range header is always set for partial downloads (overrides any browser Range header)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", task.Offset, task.Offset+task.Length-1))
+	req.Header.Set("Accept-Encoding", "identity")
+	pin := d.Validators[rawurl].IfRange
+	transport.SetIfRange(req, pin)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -322,20 +401,22 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 			utils.Debug("Error closing response body: %v", err)
 		}
 	}()
-
-	// Handle rate limiting explicitly
+	// Both explicit rate limits and bare 503s require shared host backoff.
 	if resp.StatusCode == http.StatusTooManyRequests ||
-		(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != "") {
+		resp.StatusCode == http.StatusServiceUnavailable {
 		ra, ok := transport.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		return &rateLimitError{retryAfter: ra, explicit: ok}
 	}
 
+	if err := transport.CheckIfRange(resp, pin); err != nil {
+		return err
+	}
 	// Validate status code
 	if resp.StatusCode == http.StatusOK {
 		// Valid only if we requested the full file
 		// If we wanted a partial range but got the whole file (200), that's an error because we can't handle the full stream at a non-zero offset
 		if task.Offset != 0 || task.Length != totalSize {
-			return fmt.Errorf("server indicated success (200) but ignored range request (expected 206)")
+			return types.ErrRangeUnsupported
 		}
 	} else if resp.StatusCode != http.StatusPartialContent {
 		if resp.StatusCode == http.StatusForbidden {
@@ -347,6 +428,14 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 		return fmt.Errorf("unexpected status: %d", resp.StatusCode)
 	}
 
+	// Keep StopAt intact so finishTask requeues any unserved suffix.
+	responseEnd := task.Offset + task.Length
+	if resp.StatusCode == http.StatusPartialContent {
+		_, responseEnd, err = transport.ValidateContentRange(resp, task.Offset, responseEnd-1, totalSize)
+		if err != nil {
+			return err
+		}
+	}
 	// Batching State
 	var pendingBytes int64
 	var pendingStart int64 = -1
@@ -356,16 +445,34 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 
 	// Helper to flush pending updates to global state
 	flushUpdates := func() {
-		if pendingBytes > 0 && d.State != nil {
-			// Update Chunk Map (Global Lock)
-			d.State.UpdateChunkStatus(pendingStart, pendingBytes, types.ChunkCompleted)
+		if pendingBytes > 0 {
+			if d.State != nil {
+				// Update Chunk Map (Global Lock)
+				d.State.UpdateChunkStatus(pendingStart, pendingBytes, types.ChunkCompleted)
 
-			// Update Downloaded Counter (Atomic)
-			d.State.Bytes.Downloaded.Add(pendingBytes)
+				// Update Downloaded Counter (Atomic)
+				d.State.Bytes.Downloaded.Add(pendingBytes)
+			}
+			now := time.Now()
+			d.soft403Mu.Lock()
+			d.throttleEpisodeStart = time.Time{}
+			d.soft403Since = time.Time{}
+			clear(d.forbiddenByMirror)
+			d.soft403Mu.Unlock()
+
+			host := transport.MirrorHost(rawurl)
+			if d.Runtime.IsAdaptiveConcurrencyEnabled() {
+				_, recovered := d.hostLimiter.ReportHealthyProgress(host, pendingBytes, d.Runtime.GetMaxConnectionsPerDownload(), d.Runtime.GetAdaptiveConcurrencyInterval(), now)
+				if recovered && d.concurrencyGate != nil {
+					d.concurrencyGate.setCap(d.hostLimiter.ConcurrencyCapForHosts(d.workerHosts, d.Runtime.GetMaxConnectionsPerDownload()), time.Time{})
+				}
+			} else {
+				d.hostLimiter.ReportProgressBytes(host, pendingBytes)
+			}
 
 			pendingBytes = 0
 			pendingStart = -1
-			lastUpdate = time.Now()
+			lastUpdate = now
 		}
 	}
 	// Ensure we flush whatever we have on exit
@@ -375,9 +482,8 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 	offset := task.Offset
 	for {
 		// Check if we should stop
-		stopAt := activeTask.StopAt.Load()
+		stopAt := min(activeTask.StopAt.Load(), responseEnd)
 		if offset >= stopAt {
-			// Stealing happened, stop here
 			return nil
 		}
 
@@ -434,6 +540,10 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 				activeTask.LastActivity.Store(time.Now().UnixNano())
 			}
 
+			// Disk writes can block for longer than the network stall timeout.
+			// Include time waiting for RangeMu, since no network read happens there either.
+			diskWriteStart := time.Now()
+			activeTask.WritingToDisk.Store(true)
 			activeTask.RangeMu.Lock()
 			// Recheck the boundary while excluding StealWork. Without this lock,
 			// stealing between the check and WriteAt could overlap the new task.
@@ -442,6 +552,8 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 				readSoFar = int(currentStopAt - offset)
 				if readSoFar <= 0 {
 					activeTask.RangeMu.Unlock()
+					activeTask.LastActivity.Store(time.Now().UnixNano())
+					activeTask.WritingToDisk.Store(false)
 					return nil // stolen completely
 				}
 			}
@@ -449,18 +561,26 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 			_, writeErr := writeAtFn(file, buf[:readSoFar], offset)
 			if writeErr != nil {
 				activeTask.RangeMu.Unlock()
+				activeTask.LastActivity.Store(time.Now().UnixNano())
+				activeTask.WritingToDisk.Store(false)
 				return fmt.Errorf("write error: %w", writeErr)
 			}
 
 			now := time.Now()
+			// The slow-worker comparison measures network throughput, so remove
+			// time spent waiting for the write lock and disk from its sample window.
+			activeTask.WindowStart = activeTask.WindowStart.Add(now.Sub(diskWriteStart))
 			offset += int64(readSoFar)
-
 			newlyWritten := int64(readSoFar)
 
+			offset, newlyWritten = clampWriteToStopAt(offset, newlyWritten, activeTask.StopAt.Load())
 			activeTask.CurrentOffset.Store(offset)
 			activeTask.RangeMu.Unlock()
+
+			offset, newlyWritten = clampWriteToStopAt(offset, newlyWritten, activeTask.StopAt.Load())
 			activeTask.WindowBytes.Add(newlyWritten)
 			activeTask.LastActivity.Store(now.UnixNano())
+			activeTask.WritingToDisk.Store(false)
 
 			// Calculate effective contribution
 			if newlyWritten > 0 {
@@ -504,12 +624,28 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 		}
 	}
 
+	// Clean io.EOF before the expected response boundary is a truncated body,
+	// not success. UnexpectedEOF stays on the read-error path above.
+	stopAt := min(activeTask.StopAt.Load(), responseEnd)
+	if offset < stopAt {
+		return fmt.Errorf("early EOF: read up to %d, expected %d", offset, stopAt)
+	}
+
 	return nil
 }
 
 // StealWork tries to split an active task from a busy worker
 // It greedily targets the worker with the MOST remaining work.
 func (d *ConcurrentDownloader) StealWork(queue *TaskQueue) bool {
+	// Don't steal while every mirror host is in cooldown: the stolen range
+	// would just be re-requested against a still-throttled host.
+	if d.hostLimiter != nil {
+		if _, wait := d.hostLimiter.PickMirror(d.workerHosts, 0, time.Now()); wait > 0 {
+			utils.Debug("Balancer: steal suppressed, all worker hosts in cooldown")
+			return false
+		}
+	}
+
 	d.activeMu.Lock()
 	defer d.activeMu.Unlock()
 
@@ -571,12 +707,32 @@ func (d *ConcurrentDownloader) StealWork(queue *TaskQueue) bool {
 	return true
 }
 
+func clampWriteToStopAt(offset, newlyWritten, stopAt int64) (int64, int64) {
+	if offset > stopAt {
+		excess := offset - stopAt
+		offset = stopAt
+		if newlyWritten > excess {
+			newlyWritten -= excess
+		} else {
+			newlyWritten = 0
+		}
+	}
+	return offset, newlyWritten
+}
+
 func resumeOnRetryOffset(task *types.Task, activeTask *ActiveTask) {
 	current := activeTask.CurrentOffset.Load()
-	if current > task.Offset {
-		oldStart := task.Offset
-		task.Offset = current
-		task.Length = oldStart + task.Length - current
-		activeTask.Task = *task
+	origEnd := task.Offset + task.Length
+	stopAt := activeTask.StopAt.Load()
+	effectiveEnd := stopAt
+	if origEnd < effectiveEnd {
+		effectiveEnd = origEnd
 	}
+	length := effectiveEnd - current
+	if length < 0 {
+		length = 0
+	}
+	task.Offset = current
+	task.Length = length
+	activeTask.Task = *task
 }

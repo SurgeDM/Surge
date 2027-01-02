@@ -9,9 +9,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
+
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/progress"
@@ -23,38 +24,36 @@ import (
 
 // ConcurrentDownloader handles multi-connection downloads
 type ConcurrentDownloader struct {
-	ProgressChan chan<- types.DownloadEvent // Channel for events (start/complete/error)
-	ID           string                     // Download ID
-	State        *progress.DownloadProgress // Shared state for TUI polling
-	activeTasks  map[int]*ActiveTask
-	activeMu     sync.Mutex
-	// abandonedRemaining holds ENOSPC in-flight residuals captured off the
-	// live queue (no Push during the storm window). saveStateSnapshot unions
-	// these with active+queue drains so Resume does not lose the failing range.
-	abandonedRemaining []types.Task
-	URL                string // For pause/resume
-	DestPath           string // For pause/resume
-	Runtime            *types.RuntimeConfig
-	Limiter            types.ByteLimiter
-	RateLimitBps       int64
-	RateLimitSet       bool
-	TotalSize          int64
-	bufPool            sync.Pool
-	Headers            map[string]string // Custom HTTP headers from browser (cookies, auth, etc.)
-	hostLimiter        *transport.HostRateLimiter
-	soft403Mu          sync.Mutex
-	soft403Exhaustions int
-	soft403Progress    int64
-	soft403Since       time.Time
-	concurrencyGate    *adaptiveConcurrencyGate
-}
+	ProgressChan      chan<- types.DownloadEvent // Channel for events (start/complete/error)
+	ID                string                     // Download ID
+	State             *progress.DownloadProgress // Shared state for TUI polling
+	recovering        bool                       // preserve crash-recovery safeguards in pause and retry snapshots
+	activeTasks       map[int]*ActiveTask
+	activeMu          sync.Mutex
+	URL               string // For pause/resume
+	DestPath          string // For pause/resume
+	Runtime           *types.RuntimeConfig
+	Limiter           types.ByteLimiter
+	RateLimitBps      int64
+	RateLimitSet      bool
+	TotalSize         int64
+	bufPool           sync.Pool
+	Validators        types.SourceValidators
+	Headers           map[string]string // Custom HTTP headers from browser (cookies, auth, etc.)
+	hostLimiter       *transport.HostRateLimiter
+	workerHosts       []string
+	soft403Mu         sync.Mutex
+	forbiddenByMirror map[string]int
+	rejectedSources   map[string]error
+	soft403Progress   int64
+	soft403Since      time.Time
+	concurrencyGate   *adaptiveConcurrencyGate
+	// completing is set when the completion monitor has decided the download
+	// is done. Worker taskCtx cancel is then a completion signal, not a stall.
+	completing atomic.Bool
 
-const (
-	// Each exhaustion already includes the normal per-task retry burn. The
-	// confirmation window gives in-flight workers one final chance to advance.
-	soft403MaxExhaustions = 16
-	soft403ConfirmWindow  = 5 * time.Second
-)
+	throttleEpisodeStart time.Time
+}
 
 // NewConcurrentDownloader creates a new concurrent downloader with all required parameters
 func NewConcurrentDownloader(id string, progressCh chan<- types.DownloadEvent, progState *progress.DownloadProgress, runtime *types.RuntimeConfig) *ConcurrentDownloader {
@@ -80,17 +79,21 @@ func NewConcurrentDownloader(id string, progressCh chan<- types.DownloadEvent, p
 	}
 }
 
-// getInitialConnections returns the starting number of connections based on file size
-func (d *ConcurrentDownloader) getInitialConnections(fileSize int64) int {
-	maxConns := d.Runtime.GetMaxConnectionsPerDownload()
-	minChunkSize := d.Runtime.GetMinChunkSize() // e.g., 1MB or 5MB
+// InitialConnectionCount returns the starting number of connections based on file size.
+func InitialConnectionCount(runtime *types.RuntimeConfig, fileSize int64) int {
+	if runtime == nil {
+		runtime = types.DefaultRuntimeConfig()
+	}
+
+	maxConns := runtime.GetMaxConnectionsPerDownload()
+	minChunkSize := runtime.GetMinChunkSize() // e.g., 1MB or 5MB
 
 	if fileSize <= 0 {
 		return 1
 	}
 
 	// If caller specified exact worker count, bypass √size heuristic.
-	if workers := d.Runtime.GetWorkers(); workers > 0 {
+	if workers := runtime.GetWorkers(); workers > 0 {
 		if workers > maxConns {
 			workers = maxConns
 		}
@@ -134,6 +137,10 @@ func (d *ConcurrentDownloader) getInitialConnections(fileSize int64) int {
 	return calculatedWorkers
 }
 
+func (d *ConcurrentDownloader) getInitialConnections(fileSize int64) int {
+	return InitialConnectionCount(d.Runtime, fileSize)
+}
+
 // ReportMirrorError marks a mirror as having an error in the state
 func (d *ConcurrentDownloader) ReportMirrorError(url string) {
 	if d.State == nil {
@@ -153,47 +160,6 @@ func (d *ConcurrentDownloader) ReportMirrorError(url string) {
 	if changed {
 		d.State.SetMirrors(mirrors)
 	}
-}
-
-func (d *ConcurrentDownloader) shouldEscalate403(now time.Time) bool {
-	d.soft403Mu.Lock()
-	defer d.soft403Mu.Unlock()
-
-	progress := d.soft403Progress
-	if d.State != nil {
-		progress = d.State.Bytes.VerifiedProgress.Load()
-	}
-	if progress != d.soft403Progress {
-		d.soft403Progress = progress
-		d.soft403Exhaustions = 0
-		d.soft403Since = time.Time{}
-	}
-
-	if d.soft403Exhaustions < soft403MaxExhaustions {
-		d.soft403Exhaustions++
-	}
-	if d.soft403Exhaustions < soft403MaxExhaustions {
-		return false
-	}
-	if d.soft403Since.IsZero() {
-		d.soft403Since = now
-		return false
-	}
-	if now.Before(d.soft403Since.Add(soft403ConfirmWindow)) {
-		return false
-	}
-
-	// Progress can race the decision above; recheck before stopping healthy peers.
-	if d.State != nil {
-		progress = d.State.Bytes.VerifiedProgress.Load()
-	}
-	if progress != d.soft403Progress {
-		d.soft403Progress = progress
-		d.soft403Exhaustions = 1
-		d.soft403Since = time.Time{}
-		return false
-	}
-	return true
 }
 
 // calculateChunkSize determines optimal chunk size
@@ -288,13 +254,15 @@ func (d *ConcurrentDownloader) applyClientSettings(client *http.Client) {
 // Download downloads a file using multiple concurrent connections
 // Uses pre-probed metadata (file size already known)
 func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, candidateMirrors []string, activeMirrors []string, destPath string, fileSize int64) error {
-	utils.Debug("ConcurrentDownloader.Download: %s -> %s (size: %d, mirrors: %d)", rawurl, destPath, fileSize, len(activeMirrors))
+	utils.Debug("ConcurrentDownloader.Download: host %s -> %s (size: %d, mirrors: %d)", utils.URLHostForLog(rawurl), destPath, fileSize, len(activeMirrors))
 
 	d.soft403Mu.Lock()
-	d.soft403Exhaustions = 0
+	d.forbiddenByMirror = make(map[string]int)
+	d.rejectedSources = make(map[string]error)
 	d.soft403Progress = 0
 	d.soft403Since = time.Time{}
 	d.soft403Mu.Unlock()
+	d.completing.Store(false)
 
 	if d.hostLimiter == nil {
 		d.hostLimiter = transport.DefaultHostRateLimiter
@@ -304,19 +272,20 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 
 	workingPath := destPath + types.IncompleteSuffix
 	downloadCtx, cancel := context.WithCancel(ctx)
+	queue := NewTaskQueue()
+	stopDownload := func() {
+		queue.StopDispatch()
+		cancel()
+	}
 
 	if d.State != nil {
-		d.State.SetCancelFunc(cancel)
+		d.State.SetCancelFunc(stopDownload)
 	}
 
 	client, httpTransport := d.setupNetwork()
 	// Release transport back to the pool ONLY after all helpers and workers are joined (LIFO: runs last)
 	defer transport.DefaultNetworkPool.ReleaseTransport(httpTransport)
 
-	// Helper synchronization for monitors and balancer
-	var wgHelpers sync.WaitGroup
-	// Ensure we wait for helpers to finish; run wait AFTER cancel (LIFO: Wait runs second, cancel runs first)
-	defer wgHelpers.Wait()
 	defer cancel()
 
 	// Ensure we have the total file size
@@ -330,27 +299,34 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 	d.TotalSize = fileSize
 
 	// Load saved state early to determine remaining size for connection count heuristic
-	savedState, err := store.LoadState(d.URL, destPath)
-	isResume := err == nil && savedState != nil && len(savedState.Tasks) > 0
+	savedState, err := store.LoadStateByID(d.ID)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("load download checkpoint: %w", err)
+	}
+	isResume := savedState != nil && len(savedState.Tasks) > 0
+	d.recovering = isResume && savedState.IsRecoveryCheckpoint()
+	if isResume && (savedState.DestPath != destPath || savedState.TotalSize != fileSize) {
+		return errors.New("download checkpoint does not match destination or file size")
+	}
 
 	effectiveSizeForWorkers := d.getEffectiveSizeForWorkers(fileSize, savedState, isResume)
 
 	numConns := d.getInitialConnections(effectiveSizeForWorkers)
-	d.concurrencyGate = newAdaptiveConcurrencyGate(numConns, d.Runtime.GetAdaptiveConcurrencyInterval())
+	workerMirrors := d.getWorkerMirrors(activeMirrors)
+	workerHosts := make([]string, len(workerMirrors))
+	for i, mirror := range workerMirrors {
+		workerHosts[i] = transport.MirrorHost(mirror)
+	}
+	d.workerHosts = workerHosts
+	initialCap := numConns
+	if d.Runtime.IsAdaptiveConcurrencyEnabled() {
+		initialCap = d.hostLimiter.ConcurrencyCapForHosts(workerHosts, numConns)
+	}
+	d.concurrencyGate = newAdaptiveConcurrencyGateWithInitialCap(numConns, initialCap, d.Runtime.GetAdaptiveConcurrencyInterval())
 	if d.State != nil {
 		d.State.RateLimited.Store(false)
 	}
 	chunkSize := d.determineChunkSize(fileSize, numConns)
-
-	workerMirrors := d.getWorkerMirrors(activeMirrors)
-
-	// Prewarming helps a fresh transfer discover usable connections. A resumed
-	// transfer may be recovering from a host cooldown, so extra probe requests
-	// only make the rate-limit situation worse.
-	hedgeCount := d.Runtime.GetDialHedgeCount()
-	if hedgeCount > 0 && !isResume {
-		d.prewarmConnections(downloadCtx, client, numConns, hedgeCount, workerMirrors)
-	}
 
 	// Open existing output file with .surge suffix (must be created by processing layer)
 	outFile, err := os.OpenFile(workingPath, os.O_RDWR, 0)
@@ -363,7 +339,7 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 		}
 	}()
 
-	// Initialize chunk visualization (must happen BEFORE setupTasks so RestoreBitmap can overwrite it)
+	// Initialize chunk visualization using the current connection heuristic.
 	if d.State != nil {
 		d.State.InitBitmap(fileSize, chunkSize)
 	}
@@ -373,40 +349,93 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 		return err
 	}
 
-	queue := NewTaskQueue()
 	queue.PushMultiple(tasks)
 
 	// Start monitoring and balancing helpers
-	d.startHelpers(downloadCtx, &wgHelpers, queue, fileSize, numConns)
-
-	// Execute download workers
-	downloadErr := d.executeWorkers(downloadCtx, cancel, client, outFile, queue, fileSize, workerMirrors, numConns)
-
-	// Handle pause request: must return types.ErrPaused to prevent finalization
-	if d.State != nil && d.State.IsPaused() {
-		pauseErr := d.handlePause(destPath, fileSize, queue, candidateMirrors)
-		if pauseErr == nil {
-			// Pause was requested at completion boundary, so handlePause finalized it.
-			return d.syncFile(outFile)
-		}
-		return pauseErr
+	var wgHelpers sync.WaitGroup
+	helpersCtx, stopHelpers := context.WithCancel(downloadCtx)
+	d.startHelpers(helpersCtx, &wgHelpers, queue, fileSize, numConns)
+	started := time.Now()
+	if d.State != nil && d.ID != "" {
+		initialProgress := d.State.Bytes.VerifiedProgress.Load()
+		wgHelpers.Go(func() {
+			d.runCheckpoints(helpersCtx, outFile, candidateMirrors, initialProgress)
+		})
 	}
 
-	if downloadErr != nil {
+	// Execute download workers
+	downloadErr := d.executeWorkers(downloadCtx, stopDownload, client, outFile, queue, fileSize, workerMirrors, numConns)
+
+	// Helpers can still move work between active tasks and the queue.
+	stopHelpers()
+	wgHelpers.Wait()
+	remainingTasks := queue.DrainRemaining()
+
+	// A pause at the last byte wins over worker cancellation, but must
+	// still pass through the same sync and verification handoff.
+	if d.State != nil && d.State.IsPaused() {
+		if err := d.handlePause(outFile, destPath, fileSize, remainingTasks, candidateMirrors); err != nil {
+			return err
+		}
+	} else if downloadErr != nil {
 		// Save state so that retries (like rate limit backoffs) resume from the correct progress
 		if d.State != nil && !errors.Is(downloadErr, context.Canceled) && !errors.Is(downloadErr, context.DeadlineExceeded) {
-			if saveErr := d.saveStateSnapshot(destPath, fileSize, queue, candidateMirrors, false); saveErr != nil {
+			if saveErr := d.saveStateSnapshot(outFile, destPath, fileSize, remainingTasks, candidateMirrors, false); saveErr != nil {
 				return errors.Join(downloadErr, fmt.Errorf("save resume state: %w", saveErr))
 			}
 		}
 		return downloadErr
-	}
-	if downloadCtx.Err() != nil {
-		return downloadCtx.Err()
+	} else if err := downloadCtx.Err(); err != nil {
+		return err
 	}
 
 	// Note: Download completion notifications are handled by the TUI via DownloadCompleteMsg
-	return d.syncFile(outFile)
+	if err := d.syncFile(outFile); err != nil {
+		return err
+	}
+	// Preserve the verification boundary on long transfers without another
+	// metadata flush on the short-download path.
+	if d.State != nil && d.ID != "" && (isResume || time.Since(started) >= checkpointInterval) &&
+		d.State.Bytes.VerifiedProgress.Load() == fileSize {
+		_, _, elapsed, _, _, _ := d.State.GetProgress()
+		ready := d.resumeRecord(destPath, fileSize, fileSize, nil, candidateMirrors, elapsed)
+		ready.Status = "verifying"
+		if err := store.SaveCheckpoint(ctx, ready); err != nil {
+			utils.Debug("Could not save verification checkpoint for %s: %v", d.ID, err)
+		}
+	}
+	return nil
+}
+
+func (d *ConcurrentDownloader) ExportThrottleState(cfg *types.DownloadRecord) {
+	if cfg == nil {
+		return
+	}
+	d.soft403Mu.Lock()
+	defer d.soft403Mu.Unlock()
+	cfg.ThrottleEpisodeStart = d.throttleEpisodeStart
+}
+
+func (d *ConcurrentDownloader) ImportThrottleState(cfg *types.DownloadRecord) {
+	if cfg == nil {
+		return
+	}
+	d.soft403Mu.Lock()
+	defer d.soft403Mu.Unlock()
+	d.throttleEpisodeStart = cfg.ThrottleEpisodeStart
+}
+
+func (d *ConcurrentDownloader) checkThrottleBudget(now time.Time, wait time.Duration) error {
+	d.soft403Mu.Lock()
+	defer d.soft403Mu.Unlock()
+	if d.throttleEpisodeStart.IsZero() {
+		d.throttleEpisodeStart = now
+	}
+	remaining := 10*time.Minute - now.Sub(d.throttleEpisodeStart)
+	if remaining <= 0 || wait > remaining {
+		return fmt.Errorf("host cooldown %v exceeds remaining throttle budget %v: %w", wait, remaining, types.ErrRetryBudgetExceeded)
+	}
+	return nil
 }
 
 func (d *ConcurrentDownloader) initMirrorStatus(rawurl string, candidateMirrors []string, activeMirrors []string, destPath string) {
@@ -480,29 +509,55 @@ func (d *ConcurrentDownloader) getEffectiveSizeForWorkers(fileSize int64, savedS
 
 func (d *ConcurrentDownloader) setupTasks(destPath string, fileSize, chunkSize int64, numConns int, outFile *os.File, savedState *types.DownloadRecord, isResume bool) ([]types.Task, error) {
 	if isResume {
-		if d.State != nil {
-			d.State.Bytes.Downloaded.Store(savedState.Downloaded)
-			d.State.Bytes.VerifiedProgress.Store(savedState.Downloaded)
-			d.State.SetSavedElapsed(time.Duration(savedState.Elapsed))
-			d.State.SyncSessionStart()
-
-			if len(savedState.ChunkBitmap) > 0 && savedState.ActualChunkSize > 0 {
-				d.State.RestoreBitmap(savedState.ChunkBitmap, savedState.ActualChunkSize)
-				d.State.RecalculateProgress(savedState.Tasks)
-				d.State.Bytes.Downloaded.Store(d.State.Bytes.VerifiedProgress.Load())
-				d.State.SyncSessionStart()
-				utils.Debug("Restored chunk map: size %d", savedState.ActualChunkSize)
+		if savedState.Status == "downloading" {
+			info, err := outFile.Stat()
+			if err != nil {
+				return nil, err
+			}
+			if !info.Mode().IsRegular() || info.Size() != fileSize {
+				return nil, errors.New("working file no longer matches checkpoint")
 			}
 		}
+		tasks := savedState.Tasks
+		if savedState.ActualChunkSize > 0 && savedState.ActualChunkSize != chunkSize && len(savedState.ChunkBitmap) > 0 {
+			tasks = intersectTasks(tasks, unverifiedTasksFromBitmap(savedState.ChunkBitmap, fileSize, savedState.ActualChunkSize))
+		}
+		if d.State != nil {
+			d.State.SetSavedElapsed(time.Duration(savedState.Elapsed))
+
+			if len(savedState.ChunkBitmap) > 0 && savedState.ActualChunkSize == chunkSize {
+				d.State.RestoreBitmap(savedState.ChunkBitmap, chunkSize)
+				utils.Debug("Restored chunk map: size %d", chunkSize)
+			} else {
+				// The connection heuristic may change on any resume. Do not let
+				// the persisted layout overwrite the newly calculated layout.
+				// Clear status bits before reconstructing progress from tasks.
+				chunks := (fileSize-1)/chunkSize + 1
+				d.State.RestoreBitmap(make([]byte, (chunks+3)/4), chunkSize)
+				utils.Debug("Rebuilt resume chunk map: old size %d, new size %d", savedState.ActualChunkSize, chunkSize)
+			}
+			d.State.RecalculateProgress(tasks)
+			downloaded := savedState.Downloaded
+			if vp := d.State.Bytes.VerifiedProgress.Load(); downloaded < vp {
+				downloaded = vp
+			}
+			d.State.Bytes.Downloaded.Store(downloaded)
+			d.State.SyncSessionStart()
+		}
 		utils.Debug("Resuming from saved state: %d tasks, %d bytes downloaded", len(savedState.Tasks), savedState.Downloaded)
-		return savedState.Tasks, nil
+		return tasks, nil
 	}
 
 	if err := outFile.Truncate(fileSize); err != nil {
 		return nil, fmt.Errorf("failed to preallocate file: %w", err)
 	}
+	// Workers start at spread-out offsets, which on a regular NTFS file zero-fills
+	// the gaps first. Truncate runs before this so a full disk still fails early.
+	if err := utils.MarkSparse(outFile); err != nil {
+		utils.Debug("Sparse file not supported, writing a regular file: %v", err)
+	}
 	if d.State != nil {
-		d.State.Bytes.Downloaded.Store(0)
+		d.State.ResetCoverage()
 		d.State.SyncSessionStart()
 	}
 	if d.Runtime.SequentialDownload {
@@ -512,21 +567,6 @@ func (d *ConcurrentDownloader) setupTasks(destPath string, fileSize, chunkSize i
 }
 
 func (d *ConcurrentDownloader) startHelpers(ctx context.Context, wg *sync.WaitGroup, queue *TaskQueue, fileSize int64, numConns int) {
-	if d.concurrencyGate != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			d.concurrencyGate.runRecovery(ctx, func(oldCap, newCap int, recovered bool) {
-				if newCap > oldCap {
-					utils.Debug("Adaptive concurrency: increased cap from %d to %d after healthy window", oldCap, newCap)
-				}
-				if recovered && d.State != nil {
-					d.State.RateLimited.Store(false)
-				}
-			})
-		}()
-	}
-
 	// Balancer for dynamic chunk splitting and work stealing
 	wg.Add(1)
 	go func() {
@@ -581,22 +621,40 @@ func (d *ConcurrentDownloader) runCompletionMonitor(ctx context.Context, queue *
 	for {
 		select {
 		case <-ctx.Done():
-			queue.Close()
+			queue.StopDispatch()
 			return
 		case <-ticker.C:
-			// Completion condition:
-			// 1. Queue is empty (no pending retries)
-			// AND
-			// 2. All workers are idle OR we've accounted for all bytes
-			// Ensure queue is empty (no pending retries) before considering byte count.
-			// This protects against cutting off active retries even if byte count seems high (due to overlaps etc).
+			if d.State != nil && d.State.Bytes.VerifiedProgress.Load() >= fileSize {
+				// Mark first so a cancelled worker recognizes completion.
+				d.completing.Store(true)
+				d.activeMu.Lock()
+				for _, at := range d.activeTasks {
+					if at != nil && at.Cancel != nil {
+						at.Cancel()
+					}
+				}
+				d.activeMu.Unlock()
+				queue.StopDispatch()
+				return
+			}
 			parked := int64(0)
 			if d.concurrencyGate != nil {
 				parked = d.concurrencyGate.parkedWorkers()
 			}
-			isDone := queue.Len() == 0 && (int(queue.IdleWorkers()+parked) == numConns || (d.State != nil && d.State.Bytes.Downloaded.Load() >= fileSize))
+			isDone := queue.Len() == 0 && int(queue.IdleWorkers()+parked) == numConns
+			if isDone && d.State != nil && d.State.Bytes.VerifiedProgress.Load() < fileSize {
+				isDone = false
+			}
 			if isDone {
-				queue.Close()
+				d.completing.Store(true)
+				d.activeMu.Lock()
+				for _, at := range d.activeTasks {
+					if at != nil && at.Cancel != nil {
+						at.Cancel()
+					}
+				}
+				d.activeMu.Unlock()
+				queue.StopDispatch()
 				return
 			}
 		}
@@ -638,7 +696,6 @@ func (d *ConcurrentDownloader) executeWorkers(ctx context.Context, cancel contex
 	go func() {
 		wg.Wait()
 		close(workerErrors)
-		queue.Close()
 	}()
 
 	// Check for errors or pause
@@ -656,75 +713,131 @@ func (d *ConcurrentDownloader) executeWorkers(ctx context.Context, cancel contex
 	return downloadErr
 }
 
-func (d *ConcurrentDownloader) handlePause(destPath string, fileSize int64, queue *TaskQueue, candidateMirrors []string) error {
-	return d.saveStateSnapshot(destPath, fileSize, queue, candidateMirrors, true)
+func (d *ConcurrentDownloader) handlePause(outFile *os.File, destPath string, fileSize int64, remainingTasks []types.Task, candidateMirrors []string) error {
+	return d.saveStateSnapshot(outFile, destPath, fileSize, remainingTasks, candidateMirrors, true)
 }
 
-func (d *ConcurrentDownloader) saveStateSnapshot(destPath string, fileSize int64, queue *TaskQueue, candidateMirrors []string, emitPauseEvent bool) error {
-	// 1. Collect active tasks as remaining work FIRST, then drain abandoned
-	// residuals (off-queue stashes from terminal-error workers), then drain
-	// the live queue.
-	var activeRemaining []types.Task
-	d.activeMu.Lock()
-	for _, active := range d.activeTasks {
-		if remaining := active.RemainingTask(); remaining != nil {
-			activeRemaining = append(activeRemaining, *remaining)
+// intersectTasks keeps only saved work that is not already verified by the bitmap.
+func intersectTasks(tasks, unverified []types.Task) []types.Task {
+	var result []types.Task
+	for _, task := range tasks {
+		for _, remaining := range unverified {
+			start := max(task.Offset, remaining.Offset)
+			end := min(task.Offset+task.Length, remaining.Offset+remaining.Length)
+			if start < end {
+				result = append(result, types.Task{Offset: start, Length: end - start})
+			}
 		}
 	}
-	abandoned := d.abandonedRemaining
-	d.abandonedRemaining = nil
-	d.activeMu.Unlock()
+	return result
+}
 
-	// 2. Collect remaining tasks from queue
-	allTasks := append(append(append([]types.Task(nil), activeRemaining...), abandoned...), queue.DrainRemaining()...)
-
-	remainingTasks := make([]types.Task, 0, len(allTasks))
-	var remainingBytes int64
-	for _, task := range allTasks {
-		remainingTasks = append(remainingTasks, task)
-		remainingBytes += task.Length
+// unverifiedTasksFromBitmap rebuilds resumable work from the persisted bitmap.
+func unverifiedTasksFromBitmap(bitmap []byte, fileSize, chunkSize int64) []types.Task {
+	if fileSize <= 0 || chunkSize <= 0 {
+		return nil
 	}
 
-	if remainingBytes == 0 {
+	numChunks := (fileSize + chunkSize - 1) / chunkSize
+	tasks := make([]types.Task, 0)
+	var start int64 = -1
+	for i := int64(0); i < numChunks; i++ {
+		status := types.ChunkPending
+		if byteIndex := i / 4; byteIndex < int64(len(bitmap)) {
+			status = types.ChunkStatus((bitmap[byteIndex] >> ((i % 4) * 2)) & 3)
+		}
+		if status != types.ChunkCompleted {
+			if start < 0 {
+				start = i * chunkSize
+			}
+			continue
+		}
+		if start >= 0 {
+			tasks = append(tasks, types.Task{Offset: start, Length: i*chunkSize - start})
+			start = -1
+		}
+	}
+	if start >= 0 {
+		tasks = append(tasks, types.Task{Offset: start, Length: fileSize - start})
+	}
+	return tasks
+}
+
+func (d *ConcurrentDownloader) saveStateSnapshot(outFile *os.File, destPath string, fileSize int64, remainingTasks []types.Task, candidateMirrors []string, emitPauseEvent bool) error {
+	if d.State == nil {
+		if len(remainingTasks) == 0 {
+			return nil
+		}
+		if emitPauseEvent {
+			return types.ErrPaused
+		}
+		return nil
+	}
+
+	vp := d.State.Bytes.VerifiedProgress.Load()
+	if vp >= fileSize {
 		utils.Debug("Download state save requested at completion boundary; finalizing as completed")
 		d.State.Resume()
 		_, _ = d.State.FinalizeSession(fileSize)
 		return nil
 	}
-	computedDownloaded := fileSize - remainingBytes
 
+	// Snapshot bitmap for state persistence and possible gap task reconstruction
+	bitmap, _, _, chunkSize, _ := d.State.GetBitmapSnapshot(false)
+
+	var remainingBytes int64
+	for _, task := range remainingTasks {
+		remainingBytes += task.Length
+	}
+
+	if remainingBytes == 0 {
+		// If tasks drained before chunks were verified, rebuild remaining tasks from bitmap
+		// so the record stays resumable.
+		if len(bitmap) > 0 && chunkSize > 0 {
+			if unverified := unverifiedTasksFromBitmap(bitmap, fileSize, chunkSize); len(unverified) > 0 {
+				remainingTasks = unverified
+				for _, task := range remainingTasks {
+					remainingBytes += task.Length
+				}
+			} else {
+				// All chunks are completed in the bitmap; finalize directly.
+				utils.Debug("Download pause at remainingBytes=0 with complete bitmap; finalizing as completed")
+				d.State.Resume()
+				_, _ = d.State.FinalizeSession(fileSize)
+				return nil
+			}
+		}
+
+		if remainingBytes == 0 {
+			// Skip saving if no resumable ranges exist to avoid persisting an unresumable record.
+			utils.Debug("Download pause with VP=%d < fileSize=%d and no resumable ranges; skipping state save", vp, fileSize)
+			if emitPauseEvent {
+				return types.ErrPaused
+			}
+			return nil
+		}
+	}
+
+	// A resumed transfer will skip every byte this record claims.
+	if err := d.syncFile(outFile); err != nil {
+		return err
+	}
+	computedDownloaded := fileSize - remainingBytes
+	// Never report less progress than physically verified on disk.
+	if vp > computedDownloaded {
+		computedDownloaded = vp
+	}
 	// Calculate total elapsed time
 	totalElapsed := d.State.FinalizePauseSession(computedDownloaded)
 
-	// Get persisted bitmap data
-	bitmap, _, _, chunkSize, _ := d.State.GetBitmapSnapshot(false)
-
-	var rateLimit int64
-	var rateLimitSet bool
-	if d.State != nil {
-		rateLimit, rateLimitSet = d.State.GetRateLimit()
-	} else {
-		rateLimit, rateLimitSet = d.RateLimitBps, d.RateLimitSet
+	s := d.resumeRecord(destPath, fileSize, computedDownloaded, remainingTasks, candidateMirrors, totalElapsed)
+	// A worker failure replaces the periodic detail and clears the history
+	// error code. The saved ranges must still require a probe on every retry.
+	if d.recovering {
+		s.Status = "downloading"
 	}
-
-	// Save state for resume (use computed value for consistency)
-	s := &types.DownloadRecord{
-		URL:             d.URL,
-		ID:              d.ID,
-		DestPath:        destPath,
-		TotalSize:       fileSize,
-		Downloaded:      computedDownloaded,
-		Tasks:           remainingTasks,
-		Filename:        filepath.Base(destPath),
-		Elapsed:         totalElapsed.Nanoseconds(),
-		Mirrors:         candidateMirrors,
-		ChunkBitmap:     bitmap,
-		ActualChunkSize: chunkSize,
-		RateLimit:       rateLimit,
-		RateLimitSet:    rateLimitSet,
-		Workers:         d.Runtime.GetWorkers(),
-		MinChunkSize:    d.Runtime.GetMinChunkSize(),
-	}
+	s.ChunkBitmap = bitmap
+	s.ActualChunkSize = chunkSize
 
 	d.State.SetPendingResumeState(s)
 	if err := store.SaveStateWithOptions(d.URL, destPath, s, store.SaveStateOptions{SkipFileHash: true}); err != nil {
@@ -740,8 +853,8 @@ func (d *ConcurrentDownloader) saveStateSnapshot(destPath string, fileSize int64
 				Filename:     filepath.Base(destPath),
 				Downloaded:   computedDownloaded,
 				State:        s,
-				RateLimit:    rateLimit,
-				RateLimitSet: rateLimitSet,
+				RateLimit:    s.RateLimit,
+				RateLimitSet: s.RateLimitSet,
 				Workers:      d.Runtime.GetWorkers(),
 				MinChunkSize: d.Runtime.GetMinChunkSize(),
 			}
@@ -773,6 +886,22 @@ func (d *ConcurrentDownloader) syncFile(outFile *os.File) error {
 }
 
 func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *http.Client, rawurl string) (int64, error) {
+	host := transport.MirrorHost(rawurl)
+	for {
+		until := d.hostLimiter.BlockedUntil(host, time.Now())
+		if until.IsZero() {
+			break
+		}
+		wait := time.Until(until)
+		if err := d.checkThrottleBudget(time.Now(), wait); err != nil {
+			return 0, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
 	if err != nil {
 		return 0, fmt.Errorf("failed to create concurrent bootstrap request: %w", err)
@@ -781,13 +910,16 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 	// Preserve auth/session cookies from the browser across the bootstrap request;
 	// the server may reject unauthenticated probes with 401/403.
 	for key, val := range d.Headers {
-		if key != "Range" {
+		if !strings.EqualFold(key, "Range") && !strings.EqualFold(key, "Accept-Encoding") {
 			req.Header.Set(key, val)
 		}
 	}
 	// Range must come after custom headers so a caller-supplied Range can't override the probe byte
 	req.Header.Set("User-Agent", d.Runtime.GetUserAgent())
 	req.Header.Set("Range", "bytes=0-0")
+	req.Header.Set("Accept-Encoding", "identity")
+	pin := d.Validators[rawurl].IfRange
+	transport.SetIfRange(req, pin)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -798,106 +930,41 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 		_ = resp.Body.Close()
 	}()
 
+	if err := transport.CheckIfRange(resp, pin); err != nil {
+		return 0, err
+	}
 	if resp.StatusCode != http.StatusPartialContent {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			now := time.Now()
+			ra, explicit := transport.ParseRetryAfter(resp.Header.Get("Retry-After"), now)
+			d.soft403Mu.Lock()
+			if d.throttleEpisodeStart.IsZero() {
+				d.throttleEpisodeStart = now
+			}
+			remainingBudget := 10*time.Minute - now.Sub(d.throttleEpisodeStart)
+			d.soft403Mu.Unlock()
+			d.hostLimiter.Penalize(host, ra, explicit, now)
+			if remainingBudget <= 0 || (explicit && ra > remainingBudget) {
+				return 0, types.ErrRetryBudgetExceeded
+			}
+			return 0, &rateLimitError{retryAfter: ra, explicit: explicit}
+		}
+		if resp.StatusCode == http.StatusOK {
+			return 0, types.ErrRangeUnsupported
+		}
 		if types.IsPermanentHTTPStatus(resp.StatusCode) {
 			return 0, fmt.Errorf("concurrent bootstrap requires 206 response, got %d: %w", resp.StatusCode, types.ErrPermanentHTTP)
 		}
 		return 0, fmt.Errorf("concurrent bootstrap requires 206 response, got %d", resp.StatusCode)
 	}
 
-	contentRange := resp.Header.Get("Content-Range")
-	if contentRange == "" {
-		return 0, fmt.Errorf("concurrent bootstrap missing Content-Range header")
+	fileSize, _, err := transport.ValidateContentRange(resp, 0, 0, 0)
+	if err != nil {
+		return 0, fmt.Errorf("concurrent bootstrap: %w", err)
 	}
-	idx := strings.LastIndex(contentRange, "/")
-	if idx == -1 || idx+1 >= len(contentRange) {
-		return 0, fmt.Errorf("concurrent bootstrap invalid Content-Range header: %q", contentRange)
-	}
-
-	sizeStr := contentRange[idx+1:]
-	if sizeStr == "*" {
-		return 0, fmt.Errorf("concurrent bootstrap returned unknown size")
-	}
-
-	fileSize, err := strconv.ParseInt(sizeStr, 10, 64)
-	if err != nil || fileSize <= 0 {
-		return 0, fmt.Errorf("concurrent bootstrap invalid file size %q", sizeStr)
-	}
-
 	if d.State != nil {
 		d.State.SetTotalSize(fileSize)
 	}
-
+	d.Validators.Pin(rawurl, transport.HTTPValidator(resp.Header))
 	return fileSize, nil
-}
-
-// prewarmConnections fires off concurrent pings to the mirrors to populate the connection pool
-func (d *ConcurrentDownloader) prewarmConnections(ctx context.Context, client *http.Client, numRequired, hedgeCount int, mirrors []string) {
-	totalToStart := numRequired + hedgeCount
-	if totalToStart > 128 { // Safety cap
-		totalToStart = 128
-	}
-
-	// Channel to signal when a connection is ready (handshake complete)
-	ready := make(chan struct{}, totalToStart)
-
-	// Create a sub-context for the pings so we can stop them once we have enough
-	pingCtx, cancelPings := context.WithCancel(ctx)
-	defer cancelPings()
-
-	for i := 0; i < totalToStart; i++ {
-		go func(idx int) {
-			// Round-robin mirrors
-			mirror := mirrors[idx%len(mirrors)]
-
-			// Use a fast Range request to ensure the handshake completes
-			req, err := http.NewRequestWithContext(pingCtx, http.MethodGet, mirror, nil)
-			if err != nil {
-				return
-			}
-
-			// Forward custom headers (essential for authenticated mirrors)
-			for key, val := range d.Headers {
-				if key != "Range" {
-					req.Header.Set(key, val)
-				}
-			}
-
-			// Ensure User-Agent and Range are set
-			if req.Header.Get("User-Agent") == "" {
-				req.Header.Set("User-Agent", d.Runtime.GetUserAgent())
-			}
-			req.Header.Set("Range", "bytes=0-0")
-
-			// Perform dial + request
-			resp, err := client.Do(req)
-			if err != nil {
-				return
-			}
-
-			// Drain body and close to return connection to idle pool, then signal readiness.
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			ready <- struct{}{}
-		}(i)
-	}
-
-	// Wait until we have enough ready connections OR we hit a timeout
-	completed := 0
-	timeout := time.After(types.DialTimeout) // Use standard dial timeout for the whole batch
-
-	for completed < numRequired {
-		select {
-		case <-ready:
-			completed++
-		case <-timeout:
-			utils.Debug("Pre-warming timed out after %d/%d connections", completed, numRequired)
-			return
-		case <-ctx.Done():
-			return
-		}
-	}
-
-	utils.Debug("Pre-warming complete: %d connections hot", completed)
-	// Remaining pings will be cancelled by defer cancelPings()
 }

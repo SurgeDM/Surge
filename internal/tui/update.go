@@ -6,15 +6,17 @@ import (
 	"os"
 	"time"
 
+	"github.com/SurgeDM/Surge/internal/clipboard"
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/selfupdate"
 	"github.com/SurgeDM/Surge/internal/utils"
 
-	"charm.land/bubbles/v2/key"
 	"charm.land/lipgloss/v2"
 
 	tea "charm.land/bubbletea/v2"
 )
+
+var writeClipboard = clipboard.Write
 
 func (m RootModel) updatePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	if m.state == DashboardState {
@@ -29,6 +31,14 @@ func (m RootModel) updatePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.state {
+	case HelpModalState:
+		if m.helpSearchActive {
+			var cmd tea.Cmd
+			m.helpSearchInput, cmd = m.helpSearchInput.Update(msg)
+			m.helpSearchQuery = m.helpSearchInput.Value()
+			return m, cmd
+		}
+		return m, nil
 	case InputState, ExtensionConfirmationState:
 		var cmd tea.Cmd
 		m.inputs[m.focusedInput], cmd = m.inputs[m.focusedInput].Update(msg)
@@ -45,6 +55,14 @@ func (m RootModel) updatePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case SettingsState:
+		if m.settingsSearchActive {
+			var cmd tea.Cmd
+			m.settingsSearchInput, cmd = m.settingsSearchInput.Update(msg)
+			m.settingsSearchQuery = m.settingsSearchInput.Value()
+			m.SettingsSelectedRow = 0
+			m.normalizeSettingsSelection()
+			return m, cmd
+		}
 		if m.SettingsIsEditing {
 			typ := m.getCurrentSettingType()
 			if typ == config.TypeCustomCategory || typ == config.TypeCustomCategoryAdd {
@@ -65,6 +83,38 @@ func (m RootModel) updatePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 
 // Update handles messages and updates the model
 func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if result, ok := msg.(categoryAssignedMsg); ok {
+		if d := m.FindDownloadByID(result.id); d != nil {
+			d.moving = false
+			if result.status != nil {
+				d.fileMissing = result.status.FileMissing
+				d.moving = result.status.Moving
+			}
+		}
+		m.UpdateListItems()
+		if result.err != nil {
+			if result.status != nil && result.status.FileMissing {
+				m.addStyledLogEntry(logError, "Move failed: file missing")
+				return m, nil
+			}
+			m.addStyledLogEntry(logError, "Category update failed: "+result.err.Error())
+			return m, nil
+		}
+		if d := m.FindDownloadByID(result.id); d != nil {
+			category := result.category
+			d.categoryOverride = &category
+			if result.status != nil {
+				if result.status.DestPath != "" {
+					d.Destination = result.status.DestPath
+				}
+				d.fileMissing = result.status.FileMissing
+			}
+		}
+		m.addStyledLogEntry(logStarted, "Category assignment saved")
+		m.UpdateListItems()
+		return m, nil
+	}
+
 	// Dynamically reload keymap.json on the fly if it is updated on disk
 	if time.Since(m.lastConfigCheckTime) > 1*time.Second {
 		m.lastConfigCheckTime = time.Now()
@@ -109,6 +159,8 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
+	case removalResultMsg:
+		return m.finishRemoval(msg)
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -132,12 +184,15 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.logViewport.SetWidth(layout.LogWidth - BoxStyle.GetHorizontalFrameSize())
 		m.logViewport.SetHeight(logHeight)
 		m.refreshLogViewportContent()
+		if m.state == LogMessageState {
+			m.resizeLogMessage()
+		}
 
 		// Setup download list dimensions
 		listInnerPadding := lipgloss.NewStyle().Padding(1, 2)
 		m.list.SetSize(
 			layout.ListWidth-listInnerPadding.GetHorizontalFrameSize()-BoxStyle.GetHorizontalFrameSize(),
-			layout.ListHeight-layout.TabBarHeight-BoxStyle.GetVerticalFrameSize()-listInnerPadding.GetVerticalFrameSize(),
+			layout.ListHeight-layout.TabBarHeight-BoxStyle.GetVerticalFrameSize()-listInnerPadding.GetVerticalFrameSize()-1,
 		)
 
 		// Update list based on active tab
@@ -163,18 +218,24 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case selfUpdateResultMsg:
 		if errors.Is(msg.err, selfupdate.ErrNoUpdate) {
-			m.addLogEntry(LogStyleComplete.Render("\u2714 Surge is already up to date"))
+			m.addStyledLogEntry(logComplete, "\u2713 Surge is already up to date")
 			return m, nil
 		}
 		if msg.err != nil {
-			m.addLogEntry(LogStyleError.Render(fmt.Sprintf("\u2716 Update failed: %s", msg.err.Error())))
+			m.addStyledLogEntry(logError, fmt.Sprintf("\u2717 Update failed: %s", msg.err.Error()))
 			return m, nil
+		}
+		if msg.setupPath != "" {
+			m.WindowsSetupPath = msg.setupPath
+			m.addStyledLogEntry(logComplete, "Verified Windows Setup. Closing Surge...")
+			m.shuttingDown = true
+			return m, shutdownCmd(m.Service)
 		}
 		versionLabel := "latest version"
 		if msg.Info != nil && msg.Info.LatestVersion != "" {
 			versionLabel = msg.Info.LatestVersion
 		}
-		m.addLogEntry(LogStyleComplete.Render(fmt.Sprintf("\u2714 Installed Surge %s. Restarting...", versionLabel)))
+		m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2713 Installed Surge %s. Restarting...", versionLabel))
 		m.RestartRequested = true
 		m.shuttingDown = true
 		return m, shutdownCmd(m.Service)
@@ -228,6 +289,9 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case DashboardState:
 			return m.updateDashboard(msg)
 
+		case LogMessageState:
+			return m.updateLogMessage(msg)
+
 		case DetailState:
 			if msg.String() == "esc" || msg.String() == "q" || msg.String() == "enter" {
 				m.state = DashboardState
@@ -261,8 +325,16 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case SpeedLimitsState:
 			return m.updateSpeedLimits(msg)
 
+		case CategoryMoveConfirmState:
+			return m.updateCategoryMoveConfirm(msg)
+
+		case CategoryPickerState:
+			return m.updateCategoryPicker(msg)
+
 		case SettingsState:
 			return m.updateSettings(msg)
+		case SettingsConfirmState:
+			return m.updateSettingsConfirmation(msg)
 
 		case UpdateAvailableState:
 			return m.updateUpdateAvailable(msg)
@@ -271,11 +343,7 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateURLUpdate(msg)
 
 		case HelpModalState:
-			if msg.String() == "esc" || key.Matches(msg, m.keys.Dashboard.ToggleHelp) {
-				m.state = DashboardState
-				return m, nil
-			}
-			return m, nil
+			return m.updateHelpModal(msg)
 
 		case BugReportTargetState:
 			return m.updateBugReportTarget(msg)

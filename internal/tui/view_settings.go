@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/config"
+	"github.com/SurgeDM/Surge/internal/service"
 	"github.com/SurgeDM/Surge/internal/tui/colors"
 	"github.com/SurgeDM/Surge/internal/tui/components"
 	"github.com/SurgeDM/Surge/internal/utils"
 
+	"charm.land/bubbles/v2/key"
 	"charm.land/lipgloss/v2"
 )
 
@@ -27,7 +29,7 @@ func (m RootModel) viewSettings() string {
 			Padding(DefaultPaddingY, DefaultPaddingX*2).
 			Foreground(colors.LightGray()).
 			Render("Terminal too small for settings view")
-		box := renderBtopBox(PaneTitleStyle.Render(" Settings "), "", content, width, height, colors.Magenta())
+		box := renderBtopBox(PaneTitleStyle.Render(" Settings "), m.settingsSearchTitle(), content, width, height, colors.Magenta())
 		return m.renderModalWithOverlay(box)
 	}
 
@@ -37,7 +39,7 @@ func (m RootModel) viewSettings() string {
 			Padding(1, 2).
 			Foreground(colors.LightGray()).
 			Render("No settings categories available")
-		box := renderBtopBox(PaneTitleStyle.Render(" Settings "), "", content, width, height, colors.Magenta())
+		box := renderBtopBox(PaneTitleStyle.Render(" Settings "), m.settingsSearchTitle(), content, width, height, colors.Magenta())
 		return m.renderModalWithOverlay(box)
 	}
 
@@ -51,15 +53,6 @@ func (m RootModel) viewSettings() string {
 
 	currentCategory := categories[activeTab]
 	settingsMeta := m.buildSettingsMetaForCategory(currentCategory)
-	if len(settingsMeta) == 0 {
-		content := lipgloss.NewStyle().
-			Padding(1, 2).
-			Foreground(colors.LightGray()).
-			Render("No settings available in this category")
-		box := renderBtopBox(PaneTitleStyle.Render(" Settings "), "", content, width, height, colors.Magenta())
-		return m.renderModalWithOverlay(box)
-	}
-
 	selectedRow := m.SettingsSelectedRow
 	if selectedRow < 0 {
 		selectedRow = 0
@@ -69,6 +62,13 @@ func (m RootModel) viewSettings() string {
 	}
 
 	settingsValues := m.getSettingsValues(currentCategory)
+	if m.settingsSearchQuery != "" {
+		for _, category := range categories {
+			for key, value := range m.getSettingsValues(category) {
+				settingsValues[key] = value
+			}
+		}
+	}
 	tabBar := m.renderSettingsTabBar(categories, activeTab, width-(ProgressBarWidthOffset+HeaderWidthOffset))
 	helpText := m.renderSettingsHelp(width - (ProgressBarWidthOffset + HeaderWidthOffset))
 
@@ -85,7 +85,7 @@ func (m RootModel) viewSettings() string {
 			Bold(true).
 			Padding(0, 2).
 			MaxWidth(width - 6).
-			Render("\u2716 " + m.settingsError)
+			Render("\u2717 " + m.settingsError)
 		errorHeight = lipgloss.Height(errorLine)
 	}
 
@@ -110,7 +110,9 @@ func (m RootModel) viewSettings() string {
 	}
 
 	var content string
-	if width >= 72 && bodyHeight >= 8 {
+	if len(settingsMeta) == 0 {
+		content = formatSettingsBlock("No matching settings", width-BoxStyle.GetHorizontalFrameSize(), bodyHeight)
+	} else if width >= 72 && bodyHeight >= 8 {
 		content = m.renderSettingsTwoColumn(settingsMeta, selectedRow, settingsValues, width, bodyHeight)
 	} else {
 		content = m.renderSettingsCompact(settingsMeta, selectedRow, settingsValues, width, bodyHeight)
@@ -138,7 +140,7 @@ func (m RootModel) viewSettings() string {
 
 	fullContent := lipgloss.JoinVertical(lipgloss.Left, parts...)
 
-	box := renderBtopBox(PaneTitleStyle.Render(" Settings "), "", fullContent, width, height, colors.Magenta())
+	box := renderBtopBox(PaneTitleStyle.Render(" Settings "), m.settingsSearchTitle(), fullContent, width, height, colors.Magenta())
 	return m.renderModalWithOverlay(box)
 }
 
@@ -146,6 +148,12 @@ func shortSettingsCategoryLabel(label string) string {
 	switch label {
 	case "General":
 		return "Gen"
+	case "Downloads":
+		return "DLs"
+	case "Advanced":
+		return "Adv"
+	case "Appearance":
+		return "Look"
 	case "Network":
 		return "Net"
 	case "Performance":
@@ -179,7 +187,7 @@ func (m RootModel) renderSettingsTabBar(categories []string, activeTab int, maxW
 	var settingsActiveTab lipgloss.Style
 	if m.SettingsFocusedPane == 0 {
 		settingsActiveTab = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("0")).
+			Foreground(colors.ContrastForeground(colors.Magenta())).
 			Background(colors.Magenta()).
 			Bold(true)
 	} else {
@@ -202,7 +210,7 @@ func (m RootModel) renderSettingsTabBar(categories []string, activeTab int, maxW
 	fallbackStyle := lipgloss.NewStyle().Foreground(colors.Gray())
 	if m.SettingsFocusedPane == 0 {
 		fallbackStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("0")).
+			Foreground(colors.ContrastForeground(colors.Magenta())).
 			Background(colors.Magenta()).
 			Bold(true)
 	}
@@ -213,6 +221,9 @@ func (m RootModel) renderSettingsTabBar(categories []string, activeTab int, maxW
 }
 
 func (m RootModel) renderSettingsHelp(width int) string {
+	if m.SettingsReadOnly {
+		return utils.WrapText("Read-only settings \u00B7 "+m.keys.Settings.Close.Help().Key+" close", width)
+	}
 	if width < 1 {
 		width = 1
 	}
@@ -220,13 +231,45 @@ func (m RootModel) renderSettingsHelp(width int) string {
 	help := m.help
 	help.SetWidth(width)
 	helpText := help.View(m.keys.Settings)
+	if !m.SettingsIsEditing && m.categoryListFocused() {
+		keys := []key.Binding{m.keys.Settings.Up, m.keys.Settings.Down, m.keys.Settings.Edit}
+		switch m.getCurrentSettingType() {
+		case config.TypeCustomCategory:
+			keys = append(keys, m.keys.Settings.DeleteCategory)
+		case config.TypeCustomCategoryAdd:
+			// Add has no existing category to delete or setting to reset.
+		default:
+			keys = append(keys, m.keys.Settings.Reset)
+		}
+		keys = append(keys, m.keys.Settings.Close)
+		helpText = help.ShortHelpView(keys)
+		var secondary []key.Binding
+		if m.settingsSearchQuery == "" && m.getCurrentSettingType() == config.TypeCustomCategory {
+			secondary = append(secondary, m.keys.Settings.MoveCategoryUp, m.keys.Settings.MoveCategoryDown)
+		}
+		if len(secondary) > 0 {
+			helpText = lipgloss.JoinVertical(lipgloss.Center, helpText, help.ShortHelpView(secondary))
+		}
+	}
 	if m.SettingsIsEditing {
 		helpText = help.View(m.keys.SettingsEditor)
+		if typ := m.getCurrentSettingType(); typ == config.TypeCustomCategory || typ == config.TypeCustomCategoryAdd {
+			navigation := []key.Binding{
+				key.NewBinding(key.WithKeys("tab", "down"), key.WithHelp("tab/\u2193", "next field")),
+				key.NewBinding(key.WithKeys("shift+tab", "up"), key.WithHelp("shift+tab/\u2191", "prev field")),
+			}
+			if m.catMgrEditField == 3 && !m.IsRemote {
+				navigation = append(navigation, m.keys.Settings.Browse)
+			}
+			helpText = lipgloss.JoinVertical(lipgloss.Center, helpText, help.ShortHelpView(navigation))
+		}
 	}
 
 	return lipgloss.NewStyle().
 		Foreground(colors.Gray()).
 		Width(width).
+		Height(2).
+		AlignVertical(lipgloss.Bottom).
 		Align(lipgloss.Center).
 		Render(helpText)
 }
@@ -273,11 +316,26 @@ func (m RootModel) renderSettingsListViewport(settingsMeta []config.SettingMeta,
 		selectedRow = len(settingsMeta) - 1
 	}
 
-	start := selectedRow - (rows / 2)
+	// Keep the category toggle separate from the editable rules without adding
+	// a navigable row to the settings model.
+	visualRows := make([]int, 0, len(settingsMeta)+1)
+	selectedVisualRow := selectedRow
+	for i, meta := range settingsMeta {
+		if m.settingsSearchQuery == "" && i > 0 && settingsMeta[i-1].Key == "category_enabled" &&
+			(meta.Type == config.TypeCustomCategory || meta.Type == config.TypeCustomCategoryAdd) {
+			visualRows = append(visualRows, -1)
+			if selectedRow >= i {
+				selectedVisualRow++
+			}
+		}
+		visualRows = append(visualRows, i)
+	}
+
+	start := selectedVisualRow - (rows / 2)
 	if start < 0 {
 		start = 0
 	}
-	maxStart := len(settingsMeta) - rows
+	maxStart := len(visualRows) - rows
 	if maxStart < 0 {
 		maxStart = 0
 	}
@@ -287,18 +345,18 @@ func (m RootModel) renderSettingsListViewport(settingsMeta []config.SettingMeta,
 
 	lines := make([]string, 0, rows)
 	for i := 0; i < rows; i++ {
-		idx := start + i
-		if idx >= len(settingsMeta) {
+		visualIndex := start + i
+		if visualIndex >= len(visualRows) || visualRows[visualIndex] < 0 {
 			lines = append(lines, "")
 			continue
 		}
-
+		idx := visualRows[visualIndex]
 		meta := settingsMeta[idx]
 		prefix := "  "
 		style := lipgloss.NewStyle().Foreground(colors.LightGray())
 		if idx == selectedRow {
 			if m.SettingsFocusedPane == 1 {
-				prefix = "\u25b8 "
+				prefix = "> "
 				style = lipgloss.NewStyle().Foreground(colors.Cyan()).Bold(true)
 			} else {
 				prefix = "  "
@@ -307,14 +365,14 @@ func (m RootModel) renderSettingsListViewport(settingsMeta []config.SettingMeta,
 		}
 
 		if meta.Key == "max_global_connections" {
-			style = lipgloss.NewStyle().Foreground(colors.ThemeColor("#aaaaaa", "238"))
+			style = lipgloss.NewStyle().Foreground(colors.LightGray())
 			if idx == selectedRow {
 				if m.SettingsFocusedPane == 1 {
 					prefix = "# "
 					style = lipgloss.NewStyle().Foreground(colors.Gray())
 				} else {
 					prefix = "  "
-					style = lipgloss.NewStyle().Foreground(colors.ThemeColor("#777777", "236"))
+					style = lipgloss.NewStyle().Foreground(colors.Gray())
 				}
 			}
 		}
@@ -328,7 +386,11 @@ func (m RootModel) renderSettingsListViewport(settingsMeta []config.SettingMeta,
 		// Truncate to avoid line wrapping which breaks parent height constraints
 		label = utils.TruncateMiddle(label, maxLabelLen)
 
-		lines = append(lines, style.Width(innerWidth).MaxWidth(innerWidth).Render(prefix+label))
+		line := style.Width(innerWidth).MaxWidth(innerWidth).Render(prefix + label)
+		if idx == selectedRow {
+			line = shadeSelectedRow(line, innerWidth, colors.SettingsSelectionBackground())
+		}
+		lines = append(lines, line)
 	}
 
 	return strings.Join(lines, "\n")
@@ -347,18 +409,30 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 
 	meta := settingsMeta[selectedRow]
 	value := settingsValues[meta.Key]
-	unit := m.getSettingUnit()
-	unitStyle := lipgloss.NewStyle().Foreground(colors.Gray())
+
+	unit := settingUnitSuffix(meta.Unit)
+	unitStyle := lipgloss.NewStyle().Foreground(colors.LightGray())
 
 	valueLabel := "Value: "
+	if !m.SettingsIsEditing && !m.SettingsReadOnly {
+		switch meta.Type {
+		case config.TypeString, config.TypeInt, config.TypeInt64, config.TypeFloat64, config.TypeDuration:
+			valueLabel = "[" + m.keys.Settings.Edit.Help().Key + "] Change value: "
+		}
+	}
 	var valueStr string
 	if m.SettingsIsEditing {
 		if meta.Type == config.TypeCustomCategory || meta.Type == config.TypeCustomCategoryAdd {
 			valueStr = lipgloss.JoinVertical(lipgloss.Left,
 				m.renderCategoryInputLine("Name:", 0, innerWidth),
+				"",
 				m.renderCategoryInputLine("Desc:", 1, innerWidth),
+				"",
 				m.renderCategoryInputLine("Regex:", 2, innerWidth),
+				"",
 				m.renderCategoryInputLine("Path:", 3, innerWidth),
+				"",
+				m.renderCategoryInputLine("Command:", 4, innerWidth),
 			)
 			valueLabel = ""
 		} else {
@@ -369,7 +443,7 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 		case config.TypeAuthToken:
 			token := GetAuthToken()
 			if token == "" {
-				valueStr = lipgloss.NewStyle().Foreground(colors.Gray()).Render("(Not generated yet)")
+				valueStr = lipgloss.NewStyle().Foreground(colors.LightGray()).Render("(Not generated yet)")
 			} else {
 				if m.ExtensionTokenCopied {
 					valueStr = lipgloss.NewStyle().Foreground(colors.StateDownloading()).Bold(true).Render("Copied!")
@@ -378,7 +452,7 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 					if len(token) > 16 {
 						displayToken = token[:8] + "..." + token[len(token)-8:]
 					}
-					valueStr = displayToken + lipgloss.NewStyle().Foreground(colors.Gray()).Render(" ["+m.keys.Settings.Edit.Help().Key+"] Copy")
+					valueStr = displayToken + lipgloss.NewStyle().Foreground(colors.LightGray()).Render(" ["+m.keys.Settings.Edit.Help().Key+"] Copy")
 				}
 			}
 		case config.TypeLink:
@@ -392,16 +466,25 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 			if !ok {
 				break
 			}
-			labelStyle := lipgloss.NewStyle().Foreground(colors.LightGray()).Width(8)
+			pattern := cat.Pattern
+			if strings.TrimSpace(pattern) == "" {
+				pattern = "Manual only"
+			}
+			labelStyle := lipgloss.NewStyle().Foreground(colors.LightGray()).Width(9)
 			valueStr = lipgloss.JoinVertical(lipgloss.Left,
 				lipgloss.JoinHorizontal(lipgloss.Top, labelStyle.Render("Name:"), utils.TruncateMiddle(cat.Name, innerWidth-20)),
+				"",
 				lipgloss.JoinHorizontal(lipgloss.Top, labelStyle.Render("Desc:"), utils.TruncateMiddle(cat.Description, innerWidth-20)),
-				lipgloss.JoinHorizontal(lipgloss.Top, labelStyle.Render("Regex:"), utils.TruncateMiddle(cat.Pattern, innerWidth-20)),
+				"",
+				lipgloss.JoinHorizontal(lipgloss.Top, labelStyle.Render("Regex:"), utils.TruncateMiddle(pattern, innerWidth-20)),
+				"",
 				lipgloss.JoinHorizontal(lipgloss.Top, labelStyle.Render("Path:"), utils.TruncateMiddle(cat.Path, innerWidth-20)),
+				"",
+				lipgloss.JoinHorizontal(lipgloss.Top, labelStyle.Render("Command:"), utils.TruncateMiddle(cat.PostDownloadCommand, innerWidth-20)),
 			)
 			valueLabel = ""
 		default:
-			valueStr = formatSettingValueForEdit(value, meta.Type, meta.Key, true)
+			valueStr = formatSettingValueForEdit(value, meta.Type, meta.Unit, meta.Key, true)
 			if valueStr != "\u221E" {
 				valueStr += unitStyle.Render(unit)
 			}
@@ -411,8 +494,18 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 		}
 	}
 
+	if meta.Key == "default_download_dir" && !m.SettingsIsEditing {
+		if path, ok := value.(string); ok && path == "" {
+			valueStr = "(current directory)"
+		}
+	}
+
 	if (meta.Key == "default_download_dir" || meta.Key == "theme_path") && !m.SettingsIsEditing {
 		valueLabel = "[" + m.keys.Settings.Browse.Help().Key + "] Browse: "
+	}
+
+	if !m.SettingsIsEditing && !m.SettingsReadOnly && meta.Type == config.TypeBool {
+		valueLabel = "[" + m.keys.Settings.Edit.Help().Key + "] Toggle: "
 	}
 
 	valueLabelStyle := lipgloss.NewStyle().Foreground(colors.LightGray()).Bold(true)
@@ -450,6 +543,19 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 	}
 
 	wrappedDesc := utils.WrapText(desc, innerWidth)
+	if meta.Key == "category_enabled" {
+		priority := utils.WrapText("Categories are checked from top to bottom; the first match wins.", innerWidth)
+		wrappedDesc += "\n\n" + lipgloss.NewStyle().Bold(true).Render(priority)
+		guidance := []string{
+			"Edit a category to set an optional Command that runs after a successful download, in the file's final directory.",
+			`$d is the download directory; $f is the filename. Quote variables to handle spaces.`,
+			`Example: 7z x "$f" -aou`,
+			"Leave Command empty to skip post-download processing.",
+		}
+		for _, text := range guidance {
+			wrappedDesc += "\n\n" + utils.WrapText(text, innerWidth)
+		}
+	}
 	descDisplay := lipgloss.NewStyle().
 		Foreground(colors.LightGray()).
 		Width(innerWidth).
@@ -468,7 +574,33 @@ func (m RootModel) renderSettingsDetailBlock(settingsMeta []config.SettingMeta, 
 		"",
 		descDisplay,
 	)
+	if meta.Key == "category_enabled" && rows > 1 && lipgloss.Height(detail) > rows {
+		lines := strings.Split(detail, "\n")
+		visible := rows - 1
+		positions := len(lines) - visible + 1
+		start := ((m.settingsDetailScroll % positions) + positions) % positions
+		detail = strings.Join(lines[start:start+visible], "\n") + "\n" +
+			lipgloss.NewStyle().Foreground(colors.Gray()).Render("PgUp/PgDn scroll")
+	}
 
+	if (meta.Type == config.TypeCustomCategory || meta.Type == config.TypeCustomCategoryAdd) && lipgloss.Height(detail) > rows {
+		lines := strings.Split(detail, "\n")
+		if m.SettingsIsEditing {
+			focus := min(2+2*m.catMgrEditField, len(lines)-1)
+			start := max(0, focus-rows+1)
+			detail = strings.Join(lines[start:], "\n")
+		} else if meta.Type == config.TypeCustomCategory {
+			// Compact the category fields first, keeping the command visible.
+			compact := []string{lines[0]}
+			for i := 2; i <= 10 && i < len(lines); i += 2 {
+				compact = append(compact, lines[i])
+			}
+			if len(compact) > rows {
+				compact = compact[len(compact)-rows:]
+			}
+			detail = strings.Join(compact, "\n")
+		}
+	}
 	return formatSettingsBlock(detail, innerWidth, rows)
 }
 
@@ -605,10 +737,10 @@ func (m *RootModel) updateSettingsInputWidthForViewport() {
 		_, rightWidth := calculateSettingsPaneWidths(modalWidth)
 
 		targetWidth = rightWidth - 10   // Fixed offset for labels
-		catInputWidth = rightWidth - 12 // rightWidth - 4 (padding) - 8 (label width)
+		catInputWidth = rightWidth - 13 // rightWidth - 4 (padding) - 9 (label width)
 	} else {
 		targetWidth = modalWidth - 16   // Fixed offset for labels
-		catInputWidth = modalWidth - 10 // modalWidth - 2 (padding) - 8 (label width)
+		catInputWidth = modalWidth - 11 // modalWidth - 2 (padding) - 9 (label width)
 	}
 
 	if targetWidth < MinSettingsInputW {
@@ -638,12 +770,9 @@ func (m RootModel) getSettingsValues(category string) map[string]interface{} {
 		return values
 	}
 
-	for _, cat := range m.Settings.CategoriesList {
-		if cat.Name == category {
-			for _, set := range cat.Settings {
-				values[set.Key] = set.Value
-			}
-			break
+	for _, meta := range config.GetSettingsMetadata()[category] {
+		if setting := m.Settings.FindSetting(category, meta.Key); setting != nil {
+			values[meta.Key] = setting.Value
 		}
 	}
 
@@ -719,9 +848,9 @@ func (m *RootModel) setSettingValue(category, key, value string) error {
 			parsedVal = b
 		}
 	case config.TypeString, config.TypeAuthToken, config.TypeLink:
-		if key == "global_rate_limit" || key == "default_download_rate_limit" {
+		if setting.Unit == config.UnitMegabytesPerSecond {
 			if _, err := strconv.ParseFloat(value, 64); err == nil {
-				value += " MB/s"
+				value += " MiB/s"
 			}
 			if bps, err := utils.ParseRateLimitValue(value); err == nil {
 				value = utils.FormatRateLimit(bps)
@@ -729,7 +858,7 @@ func (m *RootModel) setSettingValue(category, key, value string) error {
 		}
 		parsedVal = value
 	case "int":
-		if key == "worker_buffer_size" {
+		if setting.Unit == config.UnitKilobytes {
 			v, err := strconv.ParseFloat(value, 64)
 			if err != nil {
 				return fmt.Errorf("invalid number")
@@ -744,7 +873,7 @@ func (m *RootModel) setSettingValue(category, key, value string) error {
 		}
 	case "int64":
 		// Handle KB/MB scaling gracefully if specified
-		if key == "min_chunk_size" {
+		if setting.Unit == config.UnitMegabytes {
 			v, err := strconv.ParseFloat(value, 64)
 			if err != nil {
 				return fmt.Errorf("invalid number")
@@ -758,8 +887,14 @@ func (m *RootModel) setSettingValue(category, key, value string) error {
 			parsedVal = v
 		}
 	case config.TypeDuration:
-		if _, err := strconv.ParseFloat(value, 64); err == nil {
-			value += "s"
+		if setting.Unit == config.UnitSeconds || setting.Unit == config.UnitMinutes {
+			if _, err := strconv.ParseFloat(value, 64); err == nil {
+				if setting.Unit == config.UnitMinutes {
+					value += "m"
+				} else {
+					value += "s"
+				}
+			}
 		}
 		v, err := time.ParseDuration(value)
 		if err != nil {
@@ -776,8 +911,10 @@ func (m *RootModel) setSettingValue(category, key, value string) error {
 		parsedVal = value
 	}
 
-	if err := setting.Validate(parsedVal); err != nil {
-		return err
+	if !m.IsRemote || key != "default_download_dir" {
+		if err := setting.Validate(parsedVal); err != nil {
+			return err
+		}
 	}
 	setting.Value = parsedVal
 	if key == "auto_shutdown_after_downloads" {
@@ -787,8 +924,29 @@ func (m *RootModel) setSettingValue(category, key, value string) error {
 }
 
 func (m *RootModel) persistSettings() error {
-	if err := config.SaveSettings(m.Settings); err != nil {
+	if m.SaveSettingsFunc == nil {
+		return nil
+	}
+	if m.SettingsBaseline != nil {
+		patch := config.DiffSettings(m.SettingsBaseline, m.Settings)
+		if patch.Empty() {
+			return nil
+		}
+		if editor, ok := m.Service.(service.SettingsEditor); ok {
+			settings, err := editor.PatchSettings(patch)
+			if err != nil {
+				return err
+			}
+			m.Settings = settings
+			m.SettingsBaseline = settings.Clone()
+			return nil
+		}
+	}
+	if err := m.SaveSettingsFunc(m.Settings); err != nil {
 		return err
+	}
+	if _, ok := m.Service.(service.SettingsService); ok {
+		return nil // The settings owner already persisted and applied the snapshot.
 	}
 	if reloader, ok := m.Service.(interface {
 		ReloadSettings(settings *config.Settings) error
@@ -796,9 +954,6 @@ func (m *RootModel) persistSettings() error {
 		if err := reloader.ReloadSettings(m.Settings); err != nil {
 			return err
 		}
-	}
-	if m.Orchestrator != nil {
-		m.Orchestrator.ApplySettings(m.Settings)
 	}
 	return nil
 }
@@ -828,6 +983,22 @@ func (m RootModel) getCurrentSettingMeta() *config.SettingMeta {
 
 // buildSettingsMetaForCategory retrieves and dynamically augments metadata
 func (m RootModel) buildSettingsMetaForCategory(category string) []config.SettingMeta {
+	if m.settingsSearchQuery != "" {
+		unfiltered := m
+		unfiltered.settingsSearchQuery = ""
+		query := strings.ToLower(m.settingsSearchQuery)
+		var results []config.SettingMeta
+		for _, name := range config.CategoryOrder() {
+			for _, meta := range unfiltered.buildSettingsMetaForCategory(name) {
+				if strings.Contains(strings.ToLower(name+" "+meta.Label+" "+meta.Key+" "+meta.Description), query) {
+					meta.Label = "[" + name + "] " + meta.Label
+					results = append(results, meta)
+				}
+			}
+		}
+		return results
+	}
+
 	settingsMap := config.GetSettingsMetadata()
 	settingsList, ok := settingsMap[category]
 	if !ok {
@@ -849,7 +1020,7 @@ func (m RootModel) buildSettingsMetaForCategory(category string) []config.Settin
 		}
 		settingsList = append(settingsList, config.SettingMeta{
 			Key:   "add_category",
-			Label: "+ Add Category...",
+			Label: "+ Add category...",
 			Type:  config.TypeCustomCategoryAdd,
 		})
 	}
@@ -877,65 +1048,62 @@ func (m RootModel) getSettingsCount() int {
 	return 0
 }
 
-// getSettingUnit returns the unit suffix for the currently selected setting
-func (m RootModel) getSettingUnit() string {
-	key := m.getCurrentSettingKey()
-	switch key {
-	case "min_chunk_size":
+func settingUnitSuffix(unit config.SettingUnit) string {
+	switch unit {
+	case config.UnitMegabytes:
 		return " MB"
-	case "worker_buffer_size":
+	case config.UnitKilobytes:
 		return " KB"
-	case "dial_hedge_count":
+	case config.UnitConnections:
 		return " conns"
-	case "max_task_retries":
+	case config.UnitRetries:
 		return " retries"
-	case "slow_worker_grace_period", "stall_timeout":
+	case config.UnitSeconds:
 		return " seconds"
-	case "slow_worker_threshold", "speed_ema_alpha":
+	case config.UnitMinutes:
+		return " minutes"
+	case config.UnitRatio:
 		return " (0.0-1.0)"
-	case "global_rate_limit", "default_download_rate_limit":
-		return " MB/s"
+	case config.UnitMegabytesPerSecond:
+		return " MiB/s"
 	default:
 		return ""
 	}
 }
 
 // formatSettingValueForEdit returns a plain value without units for editing
-func formatSettingValueForEdit(value interface{}, typ config.SettingType, key string, truncate bool) string {
-	switch key {
-	case "min_chunk_size":
+func formatSettingValueForEdit(value interface{}, typ config.SettingType, unit config.SettingUnit, key string, truncate bool) string {
+	switch unit {
+	case config.UnitMegabytes:
 		if v, ok := asFloat64(value); ok {
 			mb := v / float64(utils.MiB)
 			return fmt.Sprintf("%.1f", mb)
 		}
-	case "worker_buffer_size":
+	case config.UnitKilobytes:
 		if v, ok := asFloat64(value); ok {
 			kb := v / float64(utils.KiB)
 			return fmt.Sprintf("%.0f", kb)
 		}
-	case "slow_worker_grace_period", "stall_timeout":
+
+	case config.UnitSeconds:
 		if v, ok := asFloat64(value); ok {
-			// Values might be duration or pure float64 depending on decode/init paths.
-			// The settings parse logic handles both, but for UI string we want raw seconds.
-			var secs float64
-			if _, isDuration := value.(time.Duration); isDuration {
-				secs = time.Duration(v).Seconds()
-			} else {
-				secs = v
-			}
-			return fmt.Sprintf("%.0f", secs)
+			// Numeric duration values use nanoseconds, including JSON numbers.
+			return strconv.FormatFloat(time.Duration(v).Seconds(), 'f', -1, 64)
 		}
-	case "global_rate_limit", "default_download_rate_limit":
+	case config.UnitMinutes:
+		if v, ok := asFloat64(value); ok {
+			return strconv.FormatFloat(time.Duration(v).Minutes(), 'f', -1, 64)
+		}
+	case config.UnitMegabytesPerSecond:
 		if vStr, ok := value.(string); ok && vStr != "" {
 			if parsed, err := utils.ParseRateLimitValue(vStr); err == nil {
 				if parsed == 0 {
 					return "\u221E"
 				}
-				mb := float64(parsed) / 1000000.0
-				if mb == float64(int64(mb)) {
-					return fmt.Sprintf("%.0f", mb)
+				if truncate && parsed >= utils.MiB/1000 {
+					return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.3f", float64(parsed)/float64(utils.MiB)), "0"), ".")
 				}
-				return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.3f", mb), "0"), ".")
+				return strconv.FormatFloat(float64(parsed)/float64(utils.MiB), 'f', -1, 64)
 			}
 		}
 	}
@@ -1049,13 +1217,13 @@ func (m *RootModel) resetSettingToDefault(category, key string, defaults *config
 }
 
 func (m RootModel) renderCategoryInputLine(label string, fieldIndex int, width int) string {
-	labelStyle := lipgloss.NewStyle().Foreground(colors.LightGray()).Width(8)
+	labelStyle := lipgloss.NewStyle().Foreground(colors.LightGray()).Width(9)
 	if m.catMgrEditField == fieldIndex {
 		labelStyle = labelStyle.Foreground(colors.Cyan()).Bold(true)
 	}
 
 	inputView := m.catMgrInputs[fieldIndex].View()
-	inputWidth := width - 8
+	inputWidth := width - 9
 	if inputWidth < 5 {
 		inputWidth = 5
 	}

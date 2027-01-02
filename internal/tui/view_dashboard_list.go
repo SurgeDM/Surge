@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"slices"
+
 	"charm.land/lipgloss/v2"
 
 	"github.com/SurgeDM/Surge/internal/tui/colors"
@@ -9,12 +11,50 @@ import (
 
 type listBoxRenderKey struct {
 	width, height                       int
-	version                             uint64
-	activeTab                           int
+	listWidth, listHeight               int
+	index, page, itemCount              int
+	activeTab, pinnedTab                int
 	activeCount, queuedCount, doneCount int
 	searchActive                        bool
 	searchQuery, searchView             string
+	searchShortcut                      string
 	logFocused                          bool
+}
+
+// listRowKey holds everything a row draws. Rows point at live downloads, so
+// comparing values catches state changes that never rebuild the list.
+type listRowKey struct {
+	title, category, spinner                         string
+	downloaded, total, rateLimit                     int64
+	speed                                            float64
+	rateLimitSet, done, paused, pausing, resuming    bool
+	started, failed, processing, moving, fileMissing bool
+}
+
+type listBoxCache struct {
+	renderCache[listBoxRenderKey]
+	rows []listRowKey
+}
+
+func (m *RootModel) visibleListRows() []listRowKey {
+	items := m.list.VisibleItems()
+	start, end := m.list.Paginator.GetSliceBounds(len(items))
+	rows := make([]listRowKey, 0, end-start)
+	for _, item := range items[start:end] {
+		i, ok := item.(DownloadItem)
+		if !ok {
+			continue
+		}
+		d := i.download
+		rows = append(rows, listRowKey{
+			title: i.Title(), category: i.category, spinner: i.spinnerView,
+			downloaded: d.Downloaded, total: d.Total, rateLimit: d.RateLimit, speed: d.Speed,
+			rateLimitSet: d.RateLimitSet, done: d.done, paused: d.paused, pausing: d.pausing,
+			resuming: d.resuming, started: d.started, failed: d.err != nil,
+			processing: d.processing, moving: d.moving, fileMissing: d.fileMissing,
+		})
+	}
+	return rows
 }
 
 // renderDownloadsBox generates the download list box with the top-left corner search bar string.
@@ -23,18 +63,22 @@ func (m *RootModel) renderDownloadsBox(width, height int, stats ViewStats) strin
 		return ""
 	}
 	if m.listBoxCache == nil {
-		m.listBoxCache = &renderCache[listBoxRenderKey]{}
+		m.listBoxCache = &listBoxCache{}
 	}
 	searchView := ""
 	if m.searchActive {
 		searchView = m.searchInput.View()
 	}
 	key := listBoxRenderKey{
-		width: width, height: height, version: m.listRenderVersion, activeTab: m.activeTab,
+		width: width, height: height, listWidth: m.list.Width(), listHeight: m.list.Height(),
+		index: m.list.Index(), page: m.list.Paginator.Page, itemCount: len(m.list.Items()),
+		activeTab: m.activeTab, pinnedTab: m.pinnedTab,
 		activeCount: stats.ActiveCount, queuedCount: stats.QueuedCount, doneCount: stats.DownloadedCount,
-		searchActive: m.searchActive, searchQuery: m.searchQuery, searchView: searchView, logFocused: m.logFocused,
+		searchActive: m.searchActive, searchQuery: m.searchQuery, searchView: searchView,
+		searchShortcut: m.keys.Dashboard.Search.Help().Key, logFocused: m.logFocused,
 	}
-	if render, ok := m.listBoxCache.Get(key); ok {
+	rows := m.visibleListRows()
+	if render, ok := m.listBoxCache.Get(key); ok && slices.Equal(m.listBoxCache.rows, rows) {
 		return render
 	}
 
@@ -58,11 +102,11 @@ func (m *RootModel) renderDownloadsBox(width, height int, stats ViewStats) strin
 		var searchDisplay string
 		if m.searchActive {
 			searchDisplay = m.searchInput.View() +
-				lipgloss.NewStyle().Foreground(colors.Gray()).Render(" [esc] Exit")
+				lipgloss.NewStyle().Foreground(colors.LightGray()).Render(" [esc] Exit")
 		} else {
-			// Show query with clear hint
+			// Show query with an edit hint.
 			searchDisplay = lipgloss.NewStyle().Foreground(colors.Pink()).Render(m.searchQuery) +
-				lipgloss.NewStyle().Foreground(colors.Gray()).Render(" ["+m.keys.Dashboard.Search.Help().Key+"] Clear")
+				lipgloss.NewStyle().Foreground(colors.LightGray()).Render(" ["+m.keys.Dashboard.Search.Help().Key+"] Edit")
 		}
 		// Pad the search bar to look like a title block
 		leftTitle = " " + lipgloss.JoinHorizontal(lipgloss.Left, searchIcon, searchDisplay) + " "
@@ -78,7 +122,7 @@ func (m *RootModel) renderDownloadsBox(width, height int, stats ViewStats) strin
 	tabBarHeight := lipgloss.Height(tabBar)
 
 	// listContentHeight handles available space for the bubbletea list itself
-	listContentHeight := contentHeight - padTopBottom - tabBarHeight
+	listContentHeight := contentHeight - padTopBottom - tabBarHeight - 1
 	if listContentHeight < 1 {
 		listContentHeight = 1
 	}
@@ -100,7 +144,7 @@ func (m *RootModel) renderDownloadsBox(width, height int, stats ViewStats) strin
 	}
 
 	// Build list inner content - No search bar inside
-	listInnerContent := lipgloss.JoinVertical(lipgloss.Left, tabBar, listContent)
+	listInnerContent := lipgloss.JoinVertical(lipgloss.Left, tabBar, "", listContent)
 	innerContent := listPadding.Render(listInnerContent)
 
 	downloadsBorderColor := colors.Pink()
@@ -111,5 +155,6 @@ func (m *RootModel) renderDownloadsBox(width, height int, stats ViewStats) strin
 	rightTitle := PaneTitleStyle.Render(" Downloads ")
 
 	render := renderBtopBox(leftTitle, rightTitle, innerContent, width, height, downloadsBorderColor)
+	m.listBoxCache.rows = rows
 	return m.listBoxCache.Set(key, render)
 }

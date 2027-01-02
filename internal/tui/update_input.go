@@ -83,11 +83,17 @@ func (m RootModel) submitInputForm() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	url, mirrors := parseURLInput(inputVal)
-
-	// Append mirrors from dedicated mirror input
-	if mirrorsVal := m.inputs[1].Value(); mirrorsVal != "" {
-		for _, part := range strings.Split(mirrorsVal, ",") {
+	url := strings.TrimSpace(inputVal)
+	var mirrors []string
+	headers := m.pendingHeaders
+	if m.hideMirrors {
+		// A copied cURL command has one URL. Commas are part of that URL.
+		if !utils.SameURLOrigin(m.pendingURL, url) {
+			headers = nil
+		}
+	} else {
+		url, mirrors = parseURLInput(inputVal)
+		for _, part := range strings.Split(m.inputs[1].Value(), ",") {
 			if cleaned := strings.TrimSpace(part); cleaned != "" {
 				mirrors = append(mirrors, cleaned)
 			}
@@ -109,10 +115,8 @@ func (m RootModel) submitInputForm() (tea.Model, tea.Cmd) {
 	}
 	filename := m.inputs[3].Value()
 
-	// Check if pending headers were populated from cURL parser
-	headers := m.pendingHeaders
-
 	if d := m.checkForDuplicate(url); d != nil {
+		m.pendingDownloadID = ""
 		m.pendingURL = url
 		m.pendingMirrors = mirrors
 		m.pendingHeaders = headers
@@ -182,15 +186,17 @@ func (m RootModel) updateExtensionConfirmation(msg tea.KeyPressMsg) (tea.Model, 
 			m.pendingPath = m.defaultDownloadPath()
 		}
 
-		if d := m.checkForDuplicate(m.pendingURL); d != nil {
-			utils.Debug("Duplicate download detected after confirmation: %s", m.pendingURL)
-			m.duplicateInfo = d.Filename
-			m.state = DuplicateWarningState
-			return m, nil
+		if !m.pendingSkipDuplicateWarning {
+			if d := m.checkForDuplicate(m.pendingURL); d != nil {
+				utils.Debug("Duplicate download detected after confirmation for host %s", utils.URLHostForLog(m.pendingURL))
+				m.duplicateInfo = d.Filename
+				m.state = DuplicateWarningState
+				return m, nil
+			}
 		}
 
 		m.state = DashboardState
-		updated, cmd := m.startDownload(m.pendingURL, m.pendingMirrors, m.pendingHeaders, m.pendingPath, m.pendingIsDefaultPath, m.pendingFilename, "", m.pendingWorkers, m.pendingMinChunkSize)
+		updated, cmd := m.startDownload(m.pendingURL, m.pendingMirrors, m.pendingHeaders, m.pendingPath, m.pendingIsDefaultPath, m.pendingFilename, m.pendingDownloadID, m.pendingWorkers, m.pendingMinChunkSize)
 		nextModel, nextCmd := updated.showNextPendingRequest()
 		return nextModel, tea.Batch(cmd, nextCmd)
 	}

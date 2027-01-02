@@ -8,21 +8,40 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/SurgeDM/Surge/internal/version"
 )
+
+func TestAssetClientRespectsUpdateDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	var opts Options
+	if timeout := opts.assetClient(ctx).Timeout; timeout != 0 {
+		t.Fatalf("caller deadline capped by client timeout %v", timeout)
+	}
+	if timeout := opts.assetClient(context.Background()).Timeout; timeout != 2*time.Minute {
+		t.Fatalf("fallback timeout = %v, want 2m", timeout)
+	}
+	opts.Client = &http.Client{Timeout: time.Second}
+	if opts.assetClient(ctx) != opts.Client {
+		t.Fatal("injected download client was replaced")
+	}
+}
 
 func TestSelectReleaseAsset(t *testing.T) {
 	assets := []version.GitHubAsset{
 		{Name: "Surge_1.2.0_linux_arm64.tar.gz"},
 		{Name: "Surge_1.2.0_linux_arm.tar.gz"},
-		{Name: "Surge_1.2.0_windows_amd64.zip"},
 		{Name: "checksums.txt"},
 	}
 
@@ -32,14 +51,6 @@ func TestSelectReleaseAsset(t *testing.T) {
 	}
 	if asset.Name != "Surge_1.2.0_linux_arm.tar.gz" {
 		t.Fatalf("asset = %q, want linux arm tarball", asset.Name)
-	}
-
-	asset, ok = selectReleaseAsset(assets, "windows", "amd64")
-	if !ok {
-		t.Fatal("selectReleaseAsset() did not find windows asset")
-	}
-	if asset.Name != "Surge_1.2.0_windows_amd64.zip" {
-		t.Fatalf("asset = %q, want windows amd64 zip", asset.Name)
 	}
 }
 
@@ -92,12 +103,7 @@ func TestUpdateUnsupportedWindows(t *testing.T) {
 
 func TestInstallBinaryStagesInTargetDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("installBinary is not used for Windows self-update yet")
-	}
-
-	src := filepath.Join(t.TempDir(), "surge")
-	if err := os.WriteFile(src, []byte("new surge binary"), 0o755); err != nil {
-		t.Fatal(err)
+		t.Skip("Windows uses Setup")
 	}
 
 	target := filepath.Join(t.TempDir(), "surge")
@@ -105,7 +111,7 @@ func TestInstallBinaryStagesInTargetDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := installBinary(src, target); err != nil {
+	if err := installBinary(strings.NewReader("new surge binary"), target); err != nil {
 		t.Fatalf("installBinary() returned error: %v", err)
 	}
 
@@ -124,8 +130,26 @@ func TestInstallBinaryStagesInTargetDirectory(t *testing.T) {
 	if gotMode := info.Mode().Perm(); gotMode != 0o700 {
 		t.Fatalf("installed mode = %v, want 0700", gotMode)
 	}
-	if _, err := os.Stat(src); err != nil {
-		t.Fatalf("source should remain after staged install: %v", err)
+}
+
+func TestInstallBinaryCleansUpPartialWrite(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "surge")
+	if err := os.WriteFile(target, []byte("old surge binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	src := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	if err := installBinary(src, target); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("installBinary() = %v, want unexpected EOF", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "old surge binary" {
+		t.Fatalf("original binary = %q, err = %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("target directory after failed install = %v, err = %v", entries, err)
 	}
 }
 

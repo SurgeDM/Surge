@@ -3,10 +3,45 @@ package utils
 import (
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"golang.org/x/net/publicsuffix"
 )
+
+// SameURLOrigin checks whether custom request headers can follow a URL change.
+func SameURLOrigin(source, target string) bool {
+	if source == target {
+		return true
+	}
+	from, err := url.Parse(source)
+	if err != nil || from.Hostname() == "" {
+		return false
+	}
+	to, err := url.Parse(target)
+	return err == nil && SameOrigin(from, to)
+}
+
+// SameOrigin compares the scheme, hostname and effective port of two URLs.
+func SameOrigin(first, next *url.URL) bool {
+	return strings.EqualFold(first.Scheme, next.Scheme) &&
+		strings.EqualFold(first.Hostname(), next.Hostname()) &&
+		effectivePort(first) == effectivePort(next)
+}
+
+func effectivePort(target *url.URL) string {
+	if port := target.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(target.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
 
 // SameSite checks if two hosts share the same registrable domain (eTLD+1).
 func SameSite(a, b string) bool {

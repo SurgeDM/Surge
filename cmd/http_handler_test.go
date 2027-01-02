@@ -25,12 +25,10 @@ import (
 )
 
 func TestHandleDownload_PathResolution(t *testing.T) {
-	// Setup temporary directory for mocking XDG_CONFIG_HOME
-	tempDir, err := os.MkdirTemp("", "surge-test-home")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.RemoveAll(tempDir) }()
+	// Resolve relative download paths inside a temporary directory, not the
+	// source tree that other package tests may be scanning concurrently.
+	tempDir := t.TempDir()
+	t.Chdir(tempDir)
 
 	origLifecycle := GlobalLifecycle
 	origLifecycleCleanup := GlobalLifecycleCleanup
@@ -92,17 +90,12 @@ func TestHandleDownload_PathResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Initialize GlobalPool (required by handleDownload)
+	// Release any pool inherited from an earlier test. Each subtest installs
+	// its own below because manager shutdown closes the pool it wraps.
 	if GlobalPool != nil {
 		GlobalPool.GracefulShutdown()
+		GlobalPool = nil
 	}
-	tmpPool := scheduler.New(nil, 1)
-	t.Cleanup(func() {
-		if tmpPool != nil {
-			tmpPool.GracefulShutdown()
-		}
-	})
-	GlobalPool = tmpPool
 
 	tests := []struct {
 		name               string
@@ -207,8 +200,11 @@ func TestHandleDownload_PathResolution(t *testing.T) {
 			w := httptest.NewRecorder()
 			eventBus := orchestrator.NewEventBus()
 			t.Cleanup(func() { eventBus.Shutdown() })
+			tmpPool := scheduler.New(nil, 1)
+			t.Cleanup(func() { tmpPool.GracefulShutdown() })
+			GlobalPool = tmpPool
 			getAll := func() []types.DownloadRecord { return GlobalPool.GetAll() }
-			tmpLifecycle := orchestrator.NewLifecycleManager(GlobalPool, eventBus, nil, buildActiveDownloadChecker(getAll))
+			tmpLifecycle := orchestrator.NewLifecycleManager(GlobalPool, eventBus, settings, buildActiveDownloadChecker(getAll))
 			t.Cleanup(func() { tmpLifecycle.Shutdown() })
 			GlobalLifecycle = tmpLifecycle
 			svc := service.NewLocalDownloadService(GlobalLifecycle)
@@ -249,9 +245,6 @@ func TestHandleDownload_PathResolution(t *testing.T) {
 			}
 		})
 	}
-	t.Cleanup(func() {
-		_ = os.RemoveAll(filepath.Join(mustGetwd(t), "relative"))
-	})
 }
 
 func TestShouldFallbackUnmappedWindowsPath(t *testing.T) {
@@ -331,6 +324,7 @@ func TestHandleDownload_SkipApprovalUsesLifecycleEnqueue(t *testing.T) {
 	})
 
 	firstRange := make(chan string, 1)
+	inspectDone := make(chan struct{})
 	probeServer := testutil.NewHTTPServerT(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rangeHeader := r.Header.Get("Range")
 		select {
@@ -344,12 +338,19 @@ func TestHandleDownload_SkipApprovalUsesLifecycleEnqueue(t *testing.T) {
 			_, _ = w.Write([]byte("x"))
 			return
 		}
+		// Keep the transfer in the scheduler until its configuration has been checked.
+		select {
+		case <-inspectDone:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Range", "bytes 0-6/7")
 		w.Header().Set("Content-Length", "7")
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write([]byte("content"))
 	}))
 	defer probeServer.Close()
+	defer close(inspectDone)
 
 	tempDir := t.TempDir()
 	expectedFile := "from-extension.bin"

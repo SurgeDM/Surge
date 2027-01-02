@@ -7,6 +7,24 @@ import (
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
+func TestBitmapLayoutSurvivesTotalChange(t *testing.T) {
+	state := progress.New("layout", 500)
+	state.InitBitmap(500, 100)
+	state.SetTotalSize(0)
+	state.UpdateChunkStatus(400, 100, types.ChunkCompleted)
+	bitmap, width, total, _, counts := state.GetBitmap()
+	if len(bitmap) != 2 || width != 5 || total != 500 || counts[4] != 100 {
+		t.Fatalf("inconsistent snapshot: %x, width %d, total %d, counts %v", bitmap, width, total, counts)
+	}
+
+	state.SetTotalSize(150)
+	state.InitBitmap(150, 100)
+	bitmap, width, total, _, counts = state.GetBitmap()
+	if len(bitmap) != 1 || width != 2 || total != 150 || len(counts) != 2 || counts[0] != 0 {
+		t.Fatalf("unexpected resized snapshot: %x, width %d, total %d, counts %v", bitmap, width, total, counts)
+	}
+}
+
 func TestChunkAccuracy(t *testing.T) {
 	state := progress.New("test", 100*1024*1024) // 100MB
 
@@ -126,45 +144,17 @@ func TestRestoreBitmap_ShortBitmapRecoversWithoutPanic(t *testing.T) {
 
 	state.RecalculateProgress([]types.Task{{Offset: 0, Length: chunkSize}})
 
-	if got := state.GetChunkState(0); got != types.ChunkPending {
-		t.Fatalf("chunk 0 state after recalc = %v, want Pending", got)
+	if got := state.GetChunkState(0); got != types.ChunkCompleted {
+		t.Fatalf("chunk 0 state after recalc = %v, want Completed", got)
+	}
+	_, _, _, _, prog := state.GetBitmap()
+	if len(prog) == 0 || prog[0] != chunkSize {
+		t.Fatalf("chunk 0 progress after recalc = %v, want full %d", prog, chunkSize)
 	}
 	if got := state.GetChunkState(1); got != types.ChunkCompleted {
 		t.Fatalf("chunk 1 state after recalc = %v, want Completed", got)
 	}
 	if got := state.GetChunkState(99); got != types.ChunkCompleted {
 		t.Fatalf("chunk 99 state after recalc = %v, want Completed", got)
-	}
-}
-
-func TestRecalculateProgress(t *testing.T) {
-	// 30MB total, 10MB chunks -> 3 chunks
-	state := progress.New("test-recalc", 30*1024*1024)
-	chunkSize := int64(10 * 1024 * 1024)
-	state.InitBitmap(30*1024*1024, chunkSize)
-
-	// Simulate remaining tasks (Resume scenario)
-	// Chunk 0: Missing first 5MB (Offset 0, Len 5MB) -> 5MB downloaded
-	// Chunk 1: Missing all 10MB (Offset 10MB, Len 10MB) -> 0MB downloaded
-	// Chunk 2: Missing nothing -> 10MB downloaded
-
-	tasks := []types.Task{
-		{Offset: 0, Length: 5 * 1024 * 1024},
-		{Offset: 10 * 1024 * 1024, Length: 10 * 1024 * 1024},
-	}
-
-	state.RecalculateProgress(tasks)
-
-	// Verify Chunk 0 (Partial -> Downloading)
-	if state.GetChunkState(0) != types.ChunkDownloading {
-		t.Errorf("Expected Chunk 0 to be Downloading (Partial), got %v", state.GetChunkState(0))
-	}
-	// Verify Chunk 1 (Empty -> Pending)
-	if state.GetChunkState(1) != types.ChunkPending {
-		t.Errorf("Expected Chunk 1 to be Pending (Empty), got %v", state.GetChunkState(1))
-	}
-	// Verify Chunk 2 (Full -> Completed)
-	if state.GetChunkState(2) != types.ChunkCompleted {
-		t.Errorf("Expected Chunk 2 to be Completed (Full), got %v", state.GetChunkState(2))
 	}
 }

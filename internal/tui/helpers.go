@@ -15,24 +15,48 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/SurgeDM/Surge/internal/config"
+	"github.com/SurgeDM/Surge/internal/service"
+	"github.com/SurgeDM/Surge/internal/tui/colors"
 	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 )
 
 // addLogEntry adds a log entry to the log viewport
 func (m *RootModel) addLogEntry(msg string) {
+	m.addStyledLogEntry(logPlain, msg)
+}
+
+type logKind uint8
+
+const (
+	logPlain logKind = iota
+	logStarted
+	logComplete
+	logError
+	logPaused
+)
+
+func (m *RootModel) addStyledLogEntry(kind logKind, msg string) {
+	follow := !m.logFocused || (m.state != LogMessageState && m.logCursor >= len(m.logEntries)-1)
 	timestamp := time.Now().Format("15:04:05")
 	entry := fmt.Sprintf("[%s] %s", timestamp, msg)
+	if len(m.logKinds) != len(m.logEntries) {
+		m.logKinds = make([]logKind, len(m.logEntries))
+	}
 	m.logEntries = append(m.logEntries, entry)
+	m.logKinds = append(m.logKinds, kind)
 
 	// Keep only the last 100 entries to prevent memory issues
 	if len(m.logEntries) > 100 {
 		m.logEntries = m.logEntries[len(m.logEntries)-100:]
+		m.logKinds = m.logKinds[len(m.logKinds)-100:]
+		m.logCursor = max(0, m.logCursor-1)
 	}
 
+	if follow {
+		m.logCursor = len(m.logEntries) - 1
+	}
 	m.refreshLogViewportContent()
-	// Auto-scroll to bottom
-	m.logViewport.GotoBottom()
 }
 
 // refreshLogViewportContent re-renders log entries with current viewport wrapping.
@@ -46,9 +70,31 @@ func (m *RootModel) refreshLogViewportContent() {
 	// TruncateTwoLines ensures long messages don't overflow the UI.
 
 	var wrappedEntries []string
-	for _, entry := range m.logEntries {
-		wrapped := utils.TruncateTwoLines(entry, width)
+	var selectedStart, selectedEnd int
+	for i, entry := range m.logEntries {
+		style := lipgloss.NewStyle().Foreground(colors.Foreground())
+		if i < len(m.logKinds) {
+			switch m.logKinds[i] {
+			case logStarted:
+				style = LogStyleStarted
+			case logComplete:
+				style = LogStyleComplete
+			case logError:
+				style = LogStyleError
+			case logPaused:
+				style = LogStylePaused
+			}
+		}
+		selected := m.logFocused && i == m.logCursor
+		if selected {
+			style = style.Reverse(true)
+			selectedStart = len(wrappedEntries)
+		}
+		wrapped := utils.TruncateTwoLines(style.Render(entry), width)
 		wrappedEntries = append(wrappedEntries, strings.Split(wrapped, "\n")...)
+		if selected {
+			selectedEnd = len(wrappedEntries)
+		}
 	}
 
 	// Bottom-align entries if they don't fill the viewport
@@ -56,9 +102,18 @@ func (m *RootModel) refreshLogViewportContent() {
 	if height > 0 && len(wrappedEntries) < height {
 		padding := make([]string, height-len(wrappedEntries), height)
 		wrappedEntries = append(padding, wrappedEntries...)
+		selectedStart += len(padding)
+		selectedEnd += len(padding)
 	}
 
 	m.logViewport.SetContent(strings.Join(wrappedEntries, "\n"))
+	if !m.logFocused || m.logCursor == len(m.logEntries)-1 {
+		m.logViewport.GotoBottom()
+	} else if selectedStart < m.logViewport.YOffset() {
+		m.logViewport.SetYOffset(selectedStart)
+	} else if selectedEnd > m.logViewport.YOffset()+height {
+		m.logViewport.SetYOffset(min(selectedStart, selectedEnd-height))
+	}
 	m.logRenderVersion++
 }
 
@@ -75,6 +130,7 @@ func (m *RootModel) removeDownloadByID(id string) bool {
 }
 
 func (m *RootModel) handleFilePickerSelection(path string) (tea.Model, tea.Cmd) {
+	path = filepath.Clean(path)
 	switch m.filepickerOrigin {
 	case FilePickerOriginTheme:
 		m.Settings.General.ThemePath.Value = path
@@ -181,6 +237,17 @@ func renderEmptyMessage(width, height int, message string) string {
 	}
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center,
 		EmptyMessageStyle.Render(message))
+}
+
+func (m *RootModel) refreshSettings() error {
+	if provider, ok := m.Service.(service.SettingsService); ok && !m.SettingsReadOnly {
+		settings, err := provider.GetSettings()
+		if err != nil {
+			return err
+		}
+		m.Settings = settings
+	}
+	return nil
 }
 
 func (m *RootModel) snapshotSettings() {

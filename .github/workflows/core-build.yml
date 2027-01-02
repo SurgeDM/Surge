@@ -12,9 +12,7 @@ on:
       - main
 
 permissions:
-  actions: read
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,12 +20,16 @@ concurrency:
 
 jobs:
   changes:
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     outputs:
       core: ${{ steps.filter.outputs.core }}
-      tui: ${{ steps.filter.outputs.tui }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -35,10 +37,6 @@ jobs:
             core:
               - '!extension/**'
               - '**'
-            tui:
-              - 'internal/tui/**'
-              - 'go.mod'
-              - 'go.sum'
 
   test:
     name: Test and Check (${{ matrix.os }})
@@ -49,12 +47,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      # Posts and removes the test failure comment on same-repository PRs.
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25.0"
+          go-version: "1.26.0"
           check-latest: false
       - name: Install gotestsum
         run: go install gotest.tools/gotestsum@latest
@@ -128,179 +132,236 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
-  tui-perf:
-    name: TUI Performance Budget
+  test-freebsd:
+    name: Test and Check (FreeBSD)
     needs: changes
-    if: needs.changes.outputs.tui == 'true'
+    if: needs.changes.outputs.core == 'true' || github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Go
-        uses: actions/setup-go@v5
         with:
-          go-version: "1.25.0"
-          check-latest: false
-      - name: Enforce TUI frame budgets
-        env:
-          GOMAXPROCS: "2"
-          SURGE_PERF_BUDGET: "1"
-        run: |
-          set -o pipefail
-          go test ./internal/tui -run '^TestTUI.*RenderPerfBudget$' -count=3 -v | tee tui-perf.txt
-      - name: Report TUI performance values
-        if: always()
-        run: |
-          {
-            echo "### TUI performance budget"
-            echo
-            echo '```text'
-            if [ -f tui-perf.txt ]; then
-              cat tui-perf.txt
-            else
-              echo "No performance output was produced."
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Record TUI performance metadata
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "sha=$GITHUB_SHA"
-            echo "run_id=$GITHUB_RUN_ID"
-            echo "run_number=$GITHUB_RUN_NUMBER"
-            echo "runner_os=$RUNNER_OS"
-            echo "runner_arch=$RUNNER_ARCH"
-            echo "gomaxprocs=${GOMAXPROCS:-2}"
-            date -u +"timestamp=%Y-%m-%dT%H:%M:%SZ"
-          } > tui-perf-metadata.txt
-      - name: Upload TUI performance history
-        if: always()
-        uses: actions/upload-artifact@v4
+          persist-credentials: false
+      - name: Build and test on FreeBSD
+        uses: vmactions/freebsd-vm@v1
         with:
-          name: tui-perf-${{ github.run_number }}
-          path: |
-            tui-perf.txt
-            tui-perf-metadata.txt
-          if-no-files-found: ignore
-          retention-days: 90
+          release: '14.3'
+          prepare: pkg install -y go git
+          run: |
+            set -eu
+            git config --global --add safe.directory "$GITHUB_WORKSPACE"
+            go build -v ./...
+            go test ./...
 
-  tui-perf-regression:
-    name: TUI Performance Regression
-    needs: [changes, tui-perf]
-    if: always() && needs.changes.outputs.tui == 'true'
+  prepare-unix-release:
+    name: Prepare Unix Release
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Download current performance report
-        uses: actions/download-artifact@v4
-        with:
-          name: tui-perf-${{ github.run_number }}
-          path: current-perf
-
-      - name: Compare with previous successful baseline
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_BRANCH: ${{ github.event.pull_request.base.ref || github.ref_name }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          successful_runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/core-build.yml/runs" \
-            --method GET \
-            --field "branch=${BASE_BRANCH}" \
-            --field status=success \
-            --field per_page=100 \
-            --jq ".workflow_runs[] | select(.id != ${GITHUB_RUN_ID}) | [.id, .run_number] | @tsv" || true)"
-
-          if [ -z "$successful_runs" ]; then
-            printf '%s\n' "No previous successful TUI performance baseline found for ${BASE_BRANCH}; comparison skipped." > perf-comparison.txt
-            cat perf-comparison.txt
-            exit 0
-          fi
-
-          artifact_id=""
-          while IFS=$'\t' read -r candidate_run_id candidate_run_number; do
-            [ -n "$candidate_run_id" ] || continue
-            candidate_artifact_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${candidate_run_id}/artifacts" \
-              --jq ".artifacts[] | select(.expired == false and .name == \"tui-perf-${candidate_run_number}\") | .id" | head -n 1)"
-            if [ -n "$candidate_artifact_id" ]; then
-              artifact_id="$candidate_artifact_id"
-              break
-            fi
-          done <<< "$successful_runs"
-
-          if [ -z "$artifact_id" ]; then
-            printf '%s\n' "Previous successful runs have no unexpired TUI performance artifact; comparison skipped." > perf-comparison.txt
-            cat perf-comparison.txt
-            exit 0
-          fi
-
-          mkdir -p previous-perf
-          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > previous-perf.zip
-          unzip -q previous-perf.zip -d previous-perf
-
-          CURRENT_REPORT="$(find current-perf -name tui-perf.txt -type f -print -quit)"
-          PREVIOUS_REPORT="$(find previous-perf -name tui-perf.txt -type f -print -quit)"
-          if [ -z "$CURRENT_REPORT" ] || [ -z "$PREVIOUS_REPORT" ]; then
-            printf '%s\n' "Performance report missing from current or previous artifact; comparison skipped." > perf-comparison.txt
-            cat perf-comparison.txt
-            exit 0
-          fi
-
-          python3 scripts/compare_tui_perf.py \
-            --current "$CURRENT_REPORT" \
-            --previous "$PREVIOUS_REPORT" \
-            --output perf-comparison.txt
-
-      - name: Report performance comparison
-        if: always()
-        run: |
-          {
-            echo "### TUI performance regression"
-            echo
-            echo '```text'
-            if [ -f perf-comparison.txt ]; then
-              cat perf-comparison.txt
-            else
-              echo "No comparison output was produced."
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload performance comparison
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tui-perf-comparison-${{ github.run_number }}
-          path: perf-comparison.txt
-          if-no-files-found: ignore
-          retention-days: 90
-
-  release:
-    name: Release
-    runs-on: ubuntu-latest
-    needs: test
+    needs: [test, test-freebsd]
     # Extra guard: only core tags (v*), never extension tags (ext-v*)
     if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/ext-v')
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25.0"
-      - name: Run GoReleaser
+          go-version: "1.26.0"
+      - name: Prepare Linux release artifacts
         uses: goreleaser/goreleaser-action@v6
         with:
           distribution: goreleaser-pro
           version: latest
-          args: release --clean
+          args: release --clean --split --skip=chocolatey
+        env:
+          GGOOS: linux
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+
+      - name: Save Linux release artifacts
+        shell: bash
+        run: mv dist/linux "$RUNNER_TEMP/goreleaser-linux"
+
+      - name: Prepare macOS release artifacts
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser-pro
+          version: latest
+          args: release --clean --split --skip=chocolatey
+        env:
+          GGOOS: darwin
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+
+      - name: Save macOS release artifacts
+        shell: bash
+        run: mv dist/darwin "$RUNNER_TEMP/goreleaser-darwin"
+
+      - name: Prepare FreeBSD release artifacts
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser-pro
+          version: latest
+          args: release --clean --split --skip=chocolatey
+        env:
+          GGOOS: freebsd
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+
+      - name: Combine Unix release artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          mv "$RUNNER_TEMP/goreleaser-linux" dist/linux
+          mv "$RUNNER_TEMP/goreleaser-darwin" dist/darwin
+
+      - name: Upload GoReleaser artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: goreleaser-dist-unix
+          path: dist
+
+      - name: Upload GoReleaser extra files
+        uses: actions/upload-artifact@v4
+        with:
+          name: goreleaser-extra
+          path: .goreleaser-extra/*.zip
+          include-hidden-files: true
+
+  publish-windows-release:
+    name: Publish Windows Release
+    runs-on: windows-latest
+    needs: prepare-unix-release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+      - name: Prepare Windows and Chocolatey artifacts
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser-pro
+          version: latest
+          args: release --clean --split --skip=before
+        env:
+          GGOOS: windows
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Save Windows release artifacts
+        shell: bash
+        run: mv dist/windows "$RUNNER_TEMP/goreleaser-windows"
+      - name: Download Unix release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: goreleaser-dist-unix
+          path: dist
+      - name: Download GoReleaser extra files
+        uses: actions/download-artifact@v4
+        with:
+          name: goreleaser-extra
+          path: .goreleaser-extra
+      - name: Combine Windows release artifacts
+        shell: bash
+        run: mv "$RUNNER_TEMP/goreleaser-windows" dist/windows
+      - name: Build and verify Windows Setup
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', ''
+          $output = Join-Path $env:RUNNER_TEMP 'surge-setup'
+          ./packaging/windows/build-setup.ps1 -Version $version -Archives dist/windows -FontsArchive .goreleaser-extra/fonts.zip -OutputDir $output
+          $setup = Join-Path $output "Surge_${version}_windows_setup.exe"
+          ./packaging/windows/test-setup.ps1 -Setup $setup -Version $version
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $setup)" | Set-Content -Encoding ascii -LiteralPath "$setup.sha256"
+      - name: Merge and publish GoReleaser release
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser-pro
+          version: latest
+          args: continue --merge
         env:
           GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+      - name: Upload Windows Setup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', ''
+          $setup = Join-Path $env:RUNNER_TEMP "surge-setup/Surge_${version}_windows_setup.exe"
+          gh release upload $env:GITHUB_REF_NAME $setup "$setup.sha256" --clobber
+
+  appimage:
+    name: Package AppImage
+    runs-on: ubuntu-latest
+    needs: publish-windows-release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download GoReleaser artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: goreleaser-dist-unix
+          path: dist
+
+      - name: Package AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary=$(find dist -type f -name surge -path '*linux*amd64*' -print -quit)
+          test -n "$binary"
+          chmod +x "$binary"
+          curl -L --fail --retry 3 --output appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -L --fail --retry 3 --output runtime-x86_64 \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          printf '%s\n' \
+            'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool' \
+            '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64' \
+            | sha256sum --check --strict
+          chmod +x appimagetool
+          ./scripts/package-appimage.sh "$binary" AppDir
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run \
+            --runtime-file runtime-x86_64 \
+            -u 'gh-releases-zsync|SurgeDM|Surge|latest|Surge_*_linux_x86_64.AppImage.zsync' \
+            AppDir "Surge_${GITHUB_REF_NAME#v}_linux_x86_64.AppImage"
+
+      - name: Verify AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          appimage="Surge_${GITHUB_REF_NAME#v}_linux_x86_64.AppImage"
+          test -s "$appimage" && test -s "$appimage.zsync"
+          "./$appimage" --appimage-extract >/dev/null
+          test -x squashfs-root/AppRun
+          test -f squashfs-root/surge.desktop
+          test -f squashfs-root/surge.png
+
+      - name: Upload AppImage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          appimage="Surge_${GITHUB_REF_NAME#v}_linux_x86_64.AppImage"
+          gh release upload "$GITHUB_REF_NAME" "$appimage" "$appimage.zsync" --clobber

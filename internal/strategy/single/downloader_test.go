@@ -1,14 +1,16 @@
 package single
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -207,9 +209,120 @@ func TestSingleDownloader_StreamingServer(t *testing.T) {
 	}
 }
 
+// The transport does not decompress responses, so a request without
+// Accept-Encoding: identity could write a server's gzip bytes to disk.
+func TestSingleDownloader_RequestsIdentityEncoding(t *testing.T) {
+	tmpDir, cleanup, _ := testutil.TempDir("surge-identity-single")
+	defer cleanup()
+
+	body := bytes.Repeat([]byte("surge "), 4096)
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write(body)
+	_ = zw.Close()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept-Encoding") != "identity" {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gz.Bytes())
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	destPath := filepath.Join(tmpDir, "identity_single.bin")
+	fileSize := int64(len(body))
+	downloader := NewSingleDownloader("identity-id", nil, progress.New("identity-single", fileSize), &types.RuntimeConfig{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if f, err := os.Create(destPath + ".surge"); err == nil {
+		_ = f.Close()
+	}
+
+	_ = downloader.Download(ctx, server.URL, destPath, fileSize, "identity.bin")
+
+	got, err := os.ReadFile(destPath + types.IncompleteSuffix)
+	if err != nil {
+		t.Fatalf("read download: %v", err)
+	}
+	if !bytes.Equal(got, body) {
+		t.Fatalf("downloaded %d bytes, want the %d identity bytes (gzip size is %d)", len(got), len(body), gz.Len())
+	}
+}
+
+// Browser handoffs forward the browser's User-Agent along with client hints;
+// replacing it with the default makes the request inconsistent.
+func TestSingleDownloader_KeepsForwardedUserAgent(t *testing.T) {
+	tmpDir, cleanup, _ := testutil.TempDir("surge-ua-single")
+	defer cleanup()
+
+	const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/142.0.0.0"
+	body := []byte("surge")
+	var gotUA string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	destPath := filepath.Join(tmpDir, "ua_single.bin")
+	fileSize := int64(len(body))
+	downloader := NewSingleDownloader("ua-id", nil, progress.New("ua-single", fileSize), &types.RuntimeConfig{})
+	downloader.Headers = map[string]string{"User-Agent": browserUA}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if f, err := os.Create(destPath + ".surge"); err == nil {
+		_ = f.Close()
+	}
+
+	if err := downloader.Download(ctx, server.URL, destPath, fileSize, "ua.bin"); err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+	if gotUA != browserUA {
+		t.Fatalf("User-Agent = %q, want the forwarded %q", gotUA, browserUA)
+	}
+}
+
 // =============================================================================
 // SingleDownloader - FailAfterBytes
 // =============================================================================
+
+func TestSingleDownloader_RetryAfterRangeFallback(t *testing.T) {
+	const size = 1024
+	dest := filepath.Join(t.TempDir(), "retry.bin")
+	if err := os.WriteFile(dest+types.IncompleteSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := progress.New("retry", size)
+	state.InitBitmap(size, 256)
+	state.SessionReset() // Range fallback keeps the chunk layout.
+
+	for _, prefix := range []int{512, 128} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1024")
+			_, _ = w.Write(make([]byte, prefix))
+		}))
+		d := NewSingleDownloader(state.ID, nil, state, &types.RuntimeConfig{})
+		err := d.Download(t.Context(), server.URL, dest, size, "retry.bin")
+		server.Close()
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("after %d bytes: got %v, want unexpected EOF", prefix, err)
+		}
+
+		downloaded, _, _, _, _, _ := state.GetProgress()
+		event := types.DownloadEvent{Downloaded: downloaded}
+		state.Bitmap.FillChunkSnapshot(&event)
+		if downloaded != int64(prefix) || event.Downloaded != downloaded {
+			t.Fatalf("after %d bytes: ordinary tick = %d, snapshot = %d, ranges = %v",
+				prefix, downloaded, event.Downloaded, event.CompletedRanges)
+		}
+	}
+}
 
 func TestSingleDownloader_FailAfterBytes(t *testing.T) {
 	tmpDir, cleanup, _ := testutil.TempDir("surge-failafter-single")
@@ -448,10 +561,12 @@ func TestSingleDownloader_Download_Cancellation(t *testing.T) {
 
 	// Large file with latency
 	fileSize := int64(5 * utils.MiB)
+	requestStarted := make(chan struct{}, 1)
 	server := testutil.NewMockServerT(t,
 		testutil.WithFileSize(fileSize),
 		testutil.WithRangeSupport(false),
 		testutil.WithByteLatency(500*time.Microsecond),
+		testutil.WithRequestStarted(requestStarted),
 	)
 	defer server.Close()
 
@@ -473,15 +588,17 @@ func TestSingleDownloader_Download_Cancellation(t *testing.T) {
 		done <- downloader.Download(ctx, server.URL(), destPath, fileSize, "cancel.bin")
 	}()
 
-	// Cancel after a short delay
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-requestStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Request did not start in time")
+	}
 	cancel()
 
 	select {
 	case err := <-done:
-		// Accept context.Canceled or wrapped errors
-		if err != nil && err != context.Canceled && err.Error() != "context canceled" {
-			t.Logf("Expected context.Canceled, got: %v", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context cancellation error, got: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Download didn't respond to cancellation")
@@ -664,10 +781,6 @@ func TestSingleDownloader_Download_ContentIntegrity(t *testing.T) {
 // =============================================================================
 
 func TestSingleDownloader_PreallocateFailure_ReleasesFileHandle(t *testing.T) {
-	// Cenário
-	tmpDir, cleanup, _ := testutil.TempDir("surge-prealloc-fail")
-	defer cleanup()
-
 	fileSize := int64(64 * utils.KiB)
 	server := testutil.NewMockServerT(t,
 		testutil.WithFileSize(fileSize),
@@ -675,42 +788,26 @@ func TestSingleDownloader_PreallocateFailure_ReleasesFileHandle(t *testing.T) {
 	)
 	defer server.Close()
 
-	destPath := filepath.Join(tmpDir, "prealloc_fail.bin")
-	runtime := &types.RuntimeConfig{}
-
-	downloader := NewSingleDownloader("prealloc-fail-id", nil, nil, runtime)
+	destPath := filepath.Join(t.TempDir(), "prealloc_fail.bin")
+	if err := os.WriteFile(destPath+types.IncompleteSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	downloader := NewSingleDownloader("prealloc-fail-id", nil, nil, &types.RuntimeConfig{})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Cenário: criar o .surge como read-only para que preallocateFile (Truncate) falhe
-	surgePath := destPath + types.IncompleteSuffix
-	f, err := os.Create(surgePath)
-	if err != nil {
-		t.Fatal(err)
+	preallocateErr := errors.New("preallocation failed")
+	var openedFile *os.File
+	err := downloader.download(ctx, server.URL(), destPath, fileSize, "prealloc_fail.bin", func(file *os.File, _ int64) error {
+		openedFile = file
+		return preallocateErr
+	})
+	if !errors.Is(err, preallocateErr) {
+		t.Fatalf("download error = %v, want %v", err, preallocateErr)
 	}
-	_ = f.Close()
-	if err := os.Chmod(surgePath, 0o444); err != nil {
-		t.Fatal(err)
-	}
-	// Restaurar permissões no cleanup para que TempDir possa remover
-	defer func() { _ = os.Chmod(surgePath, 0o644) }()
-
-	// Ação
-	err = downloader.Download(ctx, server.URL(), destPath, fileSize, "prealloc_fail.bin")
-
-	// Validação
-	if err == nil {
-		t.Fatal("Expected error when preallocate fails on read-only file")
-	}
-	if !strings.Contains(err.Error(), "preallocate") && !strings.Contains(err.Error(), "permission") {
-		t.Logf("Got error: %v (acceptable - file handle should still be released)", err)
-	}
-
-	// Verificar que o file handle foi liberado: o arquivo pode ser removido
-	_ = os.Chmod(surgePath, 0o644)
-	if err := os.Remove(surgePath); err != nil {
-		t.Errorf("Failed to remove .surge file after preallocate failure - possible file handle leak: %v", err)
+	if err := openedFile.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("file close after preallocation failure = %v, want closed file error", err)
 	}
 }
 
@@ -849,5 +946,94 @@ func TestThrottledReader_UsesLimiterErrorForCleanRead(t *testing.T) {
 	}
 	if !errors.Is(err, waitErr) {
 		t.Fatalf("Read error = %v, want %v", err, waitErr)
+	}
+}
+
+func TestSingleDownloader_Download_UnknownLength(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     []byte
+		wantSize int64
+	}{
+		{
+			name:     "chunked stream with content",
+			body:     []byte("hello chunked world from surge single stream downloader test"),
+			wantSize: int64(len("hello chunked world from surge single stream downloader test")),
+		},
+		{
+			name:     "empty stream",
+			body:     nil,
+			wantSize: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir, cleanup, err := testutil.TempDir("surge-chunked-single")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+					if len(tt.body) > 0 {
+						split := len(tt.body) / 2
+						_, _ = w.Write(tt.body[:split])
+						flusher.Flush()
+						_, _ = w.Write(tt.body[split:])
+						flusher.Flush()
+					}
+				}
+			}))
+			defer server.Close()
+
+			destPath := filepath.Join(tmpDir, "output.bin")
+			if f, err := os.Create(destPath + types.IncompleteSuffix); err == nil {
+				_ = f.Close()
+			} else {
+				t.Fatal(err)
+			}
+
+			state := progress.New("unknown-single-test", 0)
+			initialStartTime := state.Session.StartTime()
+			downloader := NewSingleDownloader("unknown-single-id", nil, state, &types.RuntimeConfig{})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			if err := downloader.Download(ctx, server.URL, destPath, 0, "output.bin"); err != nil {
+				t.Fatalf("Download failed: %v", err)
+			}
+
+			if downloader.TotalSize != tt.wantSize {
+				t.Errorf("downloader.TotalSize = %d, want %d", downloader.TotalSize, tt.wantSize)
+			}
+			if state.Bytes.TotalSize.Load() != tt.wantSize {
+				t.Errorf("state.Bytes.TotalSize = %d, want %d", state.Bytes.TotalSize.Load(), tt.wantSize)
+			}
+			if state.Bytes.Downloaded.Load() != tt.wantSize {
+				t.Errorf("state.Bytes.Downloaded = %d, want %d", state.Bytes.Downloaded.Load(), tt.wantSize)
+			}
+			if state.Bytes.VerifiedProgress.Load() != tt.wantSize {
+				t.Errorf("state.Bytes.VerifiedProgress = %d, want %d", state.Bytes.VerifiedProgress.Load(), tt.wantSize)
+			}
+			if !state.Session.StartTime().Equal(initialStartTime) {
+				t.Errorf("state.Session.StartTime() was reset")
+			}
+
+			if len(tt.body) > 0 {
+				workingPath := destPath + types.IncompleteSuffix
+				data, err := os.ReadFile(workingPath)
+				if err != nil {
+					t.Fatalf("ReadFile(%s) failed: %v", workingPath, err)
+				}
+				if string(data) != string(tt.body) {
+					t.Errorf("file content mismatch: got %q, want %q", string(data), string(tt.body))
+				}
+			}
+		})
 	}
 }

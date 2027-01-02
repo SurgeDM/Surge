@@ -20,6 +20,7 @@ type RateLimiter struct {
 	tokens     int64
 	bucketSize int64
 	lastRefill time.Time
+	generation uint64
 	mu         sync.Mutex
 	wakeCh     chan struct{}
 }
@@ -38,8 +39,19 @@ func NewRateLimiter(rate int64, bucketSize int64) *RateLimiter {
 }
 
 func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
+	_, err := r.waitN(ctx, n)
+	return err
+}
+
+// A charge can be refunded while the same bucket remains enabled.
+type tokenCharge struct {
+	limiter    *RateLimiter
+	generation uint64
+}
+
+func (r *RateLimiter) waitN(ctx context.Context, n int64) (tokenCharge, error) {
 	if n <= 0 {
-		return nil
+		return tokenCharge{}, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -51,7 +63,7 @@ func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
 
 		if r.rate <= 0 {
 			r.mu.Unlock()
-			return nil
+			return tokenCharge{}, nil
 		}
 
 		bucketCap := r.bucketSize
@@ -65,42 +77,13 @@ func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
 			bucketCap = n
 		}
 
-		now := time.Now()
-
-		if r.lastRefill.IsZero() {
-			r.lastRefill = now
-		} else {
-			elapsed := now.Sub(r.lastRefill)
-			if elapsed > 0 {
-				hi, lo := bits.Mul64(uint64(elapsed.Nanoseconds()), uint64(r.rate))
-				if hi >= uint64(time.Second) {
-					r.tokens = bucketCap
-					r.lastRefill = now
-				} else {
-					add, _ := bits.Div64(hi, lo, uint64(time.Second))
-					if add > 0 {
-						if add > uint64(maxInt64) {
-							r.tokens = maxInt64
-						} else {
-							r.tokens += int64(add)
-						}
-						if r.tokens > bucketCap {
-							r.tokens = bucketCap
-						}
-						r.lastRefill = now
-					}
-				}
-			}
-		}
-
-		if r.tokens > bucketCap {
-			r.tokens = bucketCap
-		}
-
+		r.refillLocked(time.Now(), bucketCap)
+		r.tokens = min(r.tokens, bucketCap)
 		if r.tokens >= n {
 			r.tokens -= n
+			charge := tokenCharge{limiter: r, generation: r.generation}
 			r.mu.Unlock()
-			return nil
+			return charge, nil
 		}
 
 		firstLoop = false
@@ -131,7 +114,7 @@ func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
 				default:
 				}
 			}
-			return ctx.Err()
+			return tokenCharge{}, ctx.Err()
 		case <-wakeCh:
 			if !timer.Stop() {
 				select {
@@ -144,6 +127,37 @@ func (r *RateLimiter) WaitN(ctx context.Context, n int64) error {
 	}
 }
 
+// refillLocked advances the clock only when whole tokens accrue.
+// The caller applies its own capacity limit after the refill.
+func (r *RateLimiter) refillLocked(now time.Time, overflowCap int64) {
+	if r.lastRefill.IsZero() {
+		r.lastRefill = now
+		return
+	}
+	elapsed := now.Sub(r.lastRefill)
+	if elapsed <= 0 || r.rate <= 0 {
+		return
+	}
+
+	hi, lo := bits.Mul64(uint64(elapsed), uint64(r.rate))
+	if hi >= uint64(time.Second) {
+		// The quotient would overflow bits.Div64.
+		r.tokens = overflowCap
+		r.lastRefill = now
+		return
+	}
+	add, _ := bits.Div64(hi, lo, uint64(time.Second))
+	if add == 0 {
+		return
+	}
+	if add > uint64(maxInt64-r.tokens) {
+		r.tokens = maxInt64
+	} else {
+		r.tokens += int64(add)
+	}
+	r.lastRefill = now
+}
+
 func (r *RateLimiter) SetRate(rate int64, bucketSize int64) {
 	if bucketSize < 0 {
 		bucketSize = 0
@@ -154,43 +168,28 @@ func (r *RateLimiter) SetRate(rate int64, bucketSize int64) {
 
 	now := time.Now()
 
-	// settle refill using the old rate before changing config
-	if !r.lastRefill.IsZero() && r.rate > 0 {
-		elapsed := now.Sub(r.lastRefill)
-		if elapsed > 0 {
-			hi, lo := bits.Mul64(uint64(elapsed.Nanoseconds()), uint64(r.rate))
-			if hi >= uint64(time.Second) {
-				r.tokens = r.bucketSize
-			} else {
-				add, _ := bits.Div64(hi, lo, uint64(time.Second))
-				if add > 0 {
-					if add > uint64(maxInt64) {
-						r.tokens = maxInt64
-					} else {
-						r.tokens += int64(add)
-					}
-				}
-			}
-		}
-	}
+	// Settle at the old rate before applying the new bucket size.
+	r.refillLocked(now, r.bucketSize)
 
-	oldRate := r.rate
 	r.rate = rate
 	r.bucketSize = bucketSize
 
 	if rate <= 0 {
+		// Disabling clears outstanding charges even if the limit is re-enabled.
+		r.generation++
 		r.tokens = 0
-	} else if oldRate <= 0 {
-		// Disabling a limiter intentionally drains its bucket. Re-seed the
-		// bucket when it is enabled again; otherwise the first read after
-		// removing a throttle waits for a full refill despite having a fresh
-		// burst budget.
-		r.tokens = bucketSize
 	} else if r.tokens > bucketSize {
 		r.tokens = bucketSize
 	}
 	r.lastRefill = now
 	r.wakeWaitersLocked()
+}
+
+// Rate returns the current rate in bytes per second; zero means unlimited.
+func (r *RateLimiter) Rate() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.rate
 }
 
 func (r *RateLimiter) wakeWaitersLocked() {
@@ -202,15 +201,18 @@ func (r *RateLimiter) wakeWaitersLocked() {
 	r.wakeCh = make(chan struct{})
 }
 
+// Refund returns tokens directly to the current bucket.
 func (r *RateLimiter) Refund(n int64) {
+	r.refund(n, nil)
+}
+
+func (r *RateLimiter) refund(n int64, generation *uint64) {
 	if n <= 0 {
 		return
 	}
 	r.mu.Lock()
-	// If the limiter is unlimited (rate == 0), WaitN never deducted tokens,
-	// so there is nothing to refund and no waiters to wake.
-	if r.rate <= 0 {
-		r.mu.Unlock()
+	defer r.mu.Unlock()
+	if r.rate <= 0 || (generation != nil && *generation != r.generation) {
 		return
 	}
 	r.tokens += n
@@ -218,5 +220,4 @@ func (r *RateLimiter) Refund(n int64) {
 		r.tokens = r.bucketSize
 	}
 	r.wakeWaitersLocked()
-	r.mu.Unlock()
 }

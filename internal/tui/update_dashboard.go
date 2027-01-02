@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	"charm.land/bubbles/v2/key"
-	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/clipboard"
 	"github.com/SurgeDM/Surge/internal/config"
@@ -16,7 +15,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Handle search input FIRST when active (intercepts ALL keys)
 	if m.searchActive {
 		switch msg.String() {
-		case "esc":
+		case "esc", "Q", "ctrl+c":
 			// Cancel search and clear query
 			m.searchActive = false
 			m.searchInput.Blur()
@@ -39,25 +38,30 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Toggle search with F
-	if key.Matches(msg, m.keys.Dashboard.Search) {
-		if m.searchQuery != "" {
-			// Clear existing search
-			m.searchQuery = ""
-			m.searchInput.SetValue("")
-			m.UpdateListItems()
-		} else {
-			// Start new search
-			m.searchActive = true
-			m.searchInput.Focus()
-		}
+	if m.logFocused && (msg.String() == "enter" || key.Matches(msg,
+		m.keys.Dashboard.LogClose, m.keys.Dashboard.LogUp, m.keys.Dashboard.LogDown,
+		m.keys.Dashboard.LogTop, m.keys.Dashboard.LogBottom)) {
+		return m.updateActivityLog(msg)
+	}
+
+	// Focus search.
+	if msg.String() == "/" || key.Matches(msg, m.keys.Dashboard.Search) {
+		m.searchActive = true
+		m.searchInput.Focus()
+		return m, nil
+	}
+
+	if d := m.GetSelectedDownload(); d != nil && d.moving && key.Matches(msg,
+		m.keys.Dashboard.Delete, m.keys.Dashboard.PurgeFile, m.keys.Dashboard.Pause,
+		m.keys.Dashboard.Refresh, m.keys.Dashboard.AssignCategory) {
+		m.addStyledLogEntry(logError, types.ErrMoving.Error())
 		return m, nil
 	}
 
 	// Tab switching
 	pinnedGuard := func() bool {
 		if m.pinnedTab != -1 {
-			m.addLogEntry(LogStyleError.Render("\u25c6 Tab is pinned \u2014 press " + m.keys.Dashboard.PinTab.Help().Key + " to unpin"))
+			m.addStyledLogEntry(logError, "\u25c6 Tab is pinned \u2014 press "+m.keys.Dashboard.PinTab.Help().Key+" to unpin")
 			return true
 		}
 		return false
@@ -70,6 +74,12 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if key.Matches(msg, m.keys.Dashboard.TabAll) {
+		if pinnedGuard() {
+			return m, nil
+		}
+		return switchTab(TabAll)
+	}
 	if key.Matches(msg, m.keys.Dashboard.TabQueued) {
 		if pinnedGuard() {
 			return m, nil
@@ -136,7 +146,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if pinnedGuard() {
 			return m, nil
 		}
-		m.activeTab = (m.activeTab + 1) % 3
+		m.activeTab = (m.activeTab + 1) % dashboardTabCount
 		m.ManualTabSwitch = true
 		m.UpdateListItems()
 		return m, nil
@@ -145,7 +155,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if pinnedGuard() {
 			return m, nil
 		}
-		m.activeTab = (m.activeTab + 2) % 3 // +2 mod 3 = prev
+		m.activeTab = (m.activeTab + dashboardTabCount - 1) % dashboardTabCount
 		m.ManualTabSwitch = true
 		m.UpdateListItems()
 		return m, nil
@@ -153,9 +163,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// Delete download
 	if key.Matches(msg, m.keys.Dashboard.Delete) {
-		if m.list.FilterState() == list.Filtering {
-			// Fall through
-		} else if d := m.GetSelectedDownload(); d != nil {
+		if d := m.GetSelectedDownload(); d != nil {
 			if !d.done || d.err != nil {
 				m.removeTargetID = d.ID
 				m.quitConfirmFocused = 1 // default focus on "Cancel"
@@ -168,15 +176,13 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// Delete download + file from disk (purge)
 	if key.Matches(msg, m.keys.Dashboard.PurgeFile) {
-		if m.list.FilterState() == list.Filtering {
-			// Fall through
-		} else if d := m.GetSelectedDownload(); d != nil {
-			if !d.done || d.err != nil {
-				m.addLogEntry(LogStyleError.Render("\u2716 Purge is only for successfully completed downloads"))
+		if d := m.GetSelectedDownload(); d != nil {
+			if d.phase != types.PhasePurgeCleanup && (!d.done || d.err != nil) {
+				m.addStyledLogEntry(logError, "\u2717 Purge is only for successfully completed downloads")
 				return m, nil
 			}
 			if m.Service == nil {
-				m.addLogEntry(LogStyleError.Render("\u2716 Service unavailable"))
+				m.addStyledLogEntry(logError, "\u2717 Service unavailable")
 				return m, nil
 			}
 			m.purgeTargetID = d.ID
@@ -190,27 +196,33 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, m.keys.Dashboard.Pause) {
 		if d := m.GetSelectedDownload(); d != nil {
 			if m.Service == nil {
-				m.addLogEntry(LogStyleError.Render("\u2716 Service unavailable"))
+				m.addStyledLogEntry(logError, "\u2717 Service unavailable")
 				return m, nil
 			}
-			if !d.done {
-				if d.paused {
-					// Resume
-					d.paused = false
-					d.resuming = true
-					if err := m.Service.Resume(d.ID); err != nil {
-						m.addLogEntry(LogStyleError.Render("\u2716 Resume failed: " + err.Error()))
-						d.paused = true // Revert
-						d.resuming = false
-					}
+			if d.paused || d.err != nil {
+				// Resume paused and errored downloads; keep their state on failure.
+				if err := m.Service.Resume(d.ID); err != nil {
+					m.addStyledLogEntry(logError, "\u2717 Resume failed: "+err.Error())
 				} else {
-					// Pause
-					if err := m.Service.Pause(d.ID); err != nil {
-						m.addLogEntry(LogStyleError.Render("\u2716 Pause failed: " + err.Error()))
-					} else {
-						d.resuming = false
-						d.pausing = true
-					}
+					d.phase = ""
+					d.done = false
+					d.err = nil
+					d.paused = false
+					d.pausing = false
+					d.resuming = true
+					d.started = false
+					d.Speed = 0
+					d.Connections = 0
+					m.UpdateListItems()
+					return m, m.spinner.Tick
+				}
+			} else if !d.done {
+				// Pause an active download; completed downloads remain untouched.
+				if err := m.Service.Pause(d.ID); err != nil {
+					m.addStyledLogEntry(logError, "\u2717 Pause failed: "+err.Error())
+				} else {
+					d.resuming = false
+					d.pausing = true
 				}
 			}
 		}
@@ -219,6 +231,27 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// Open file
+
+	if key.Matches(msg, m.keys.Dashboard.CopyID) {
+		if d := m.GetSelectedDownload(); d != nil && d.ID != "" {
+			if err := clipboard.Write(d.ID); err != nil {
+				m.addStyledLogEntry(logError, "Copy ID failed: "+err.Error())
+			} else {
+				m.addStyledLogEntry(logComplete, "ID copied")
+			}
+		}
+		return m, nil
+	}
+	if key.Matches(msg, m.keys.Dashboard.CopyURL) {
+		if d := m.GetSelectedDownload(); d != nil && d.URL != "" {
+			if err := clipboard.Write(d.URL); err != nil {
+				m.addStyledLogEntry(logError, "Copy URL failed: "+err.Error())
+			} else {
+				m.addStyledLogEntry(logComplete, "URL copied")
+			}
+		}
+		return m, nil
+	}
 	if key.Matches(msg, m.keys.Dashboard.OpenFile) {
 		if d := m.GetSelectedDownload(); d != nil {
 			canOpen := d.done || (config.Resolve[bool](m.Settings.Network.SequentialDownload) && !d.paused && d.Downloaded > 0)
@@ -227,7 +260,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if !d.done {
 					filePath = d.Destination + types.IncompleteSuffix
 				}
-				_ = openWithSystem(filePath)
+				_ = utils.OpenFile(filePath)
 			}
 		}
 		return m, nil
@@ -251,7 +284,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, m.keys.Dashboard.Refresh) {
 		if d := m.GetSelectedDownload(); d != nil {
 			if m.Service == nil {
-				m.addLogEntry(LogStyleError.Render("\u2716 Service unavailable"))
+				m.addStyledLogEntry(logError, "\u2717 Service unavailable")
 				return m, nil
 			}
 			// Only allow refresh if download is paused or errored
@@ -260,7 +293,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.urlUpdateInput.SetValue(d.URL)
 				m.urlUpdateInput.Focus()
 			} else {
-				m.addLogEntry(LogStyleError.Render("\u2716 Pause download before refreshing URL"))
+				m.addStyledLogEntry(logError, "\u2717 Pause download before refreshing URL")
 			}
 		}
 		return m, nil
@@ -269,6 +302,8 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Other keys...
 	if key.Matches(msg, m.keys.Dashboard.Log) {
 		m.logFocused = !m.logFocused
+		m.logCursor = max(0, len(m.logEntries)-1)
+		m.refreshLogViewportContent()
 		return m, nil
 	}
 
@@ -286,6 +321,11 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if key.Matches(msg, m.keys.Dashboard.Settings) {
+		if err := m.refreshSettings(); err != nil {
+			m.addLogEntry("Failed to retrieve settings: " + err.Error())
+			return m, nil
+		}
+		m.clearSettingsSearch()
 		m.snapshotSettings()
 		m.state = SettingsState
 		m.SettingsActiveTab = 0
@@ -296,6 +336,10 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if key.Matches(msg, m.keys.Dashboard.SpeedLimits) {
+		if err := m.refreshSettings(); err != nil {
+			m.addLogEntry("Failed to retrieve settings: " + err.Error())
+			return m, nil
+		}
 		m.snapshotSettings()
 		m.state = SpeedLimitsState
 		m.speedLimitsCursor = 0
@@ -305,44 +349,39 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if key.Matches(msg, m.keys.Dashboard.CategoryFilter) {
+		m.categoryPickerAssign = false
+		m.categoryPickerTarget = ""
 		if !config.Resolve[bool](m.Settings.Categories.CategoryEnabled) || len(m.Settings.Categories.Categories) == 0 {
-			if m.categoryFilter != "" {
-				m.categoryFilter = ""
-				m.addLogEntry(LogStyleStarted.Render("\U0001F4C2 Filter: All"))
-				m.UpdateListItems()
-				return m, nil
-			}
-			m.addLogEntry(LogStyleError.Render("\u2716 Enable categories in Settings first"))
+			m.addStyledLogEntry(logError, "\u2717 Enable categories in Settings first")
 			return m, nil
 		}
-		names := config.CategoryNames(m.Settings.Categories.Categories)
-		cycle := append([]string{""}, names...)
-		cycle = append(cycle, "Uncategorized")
-		current := 0
-		for i, n := range cycle {
-			if n == m.categoryFilter {
-				current = i
-				break
-			}
+		m.categoryPickerCursor = m.categoryFilterPickerCursor()
+		m.state = CategoryPickerState
+		return m, nil
+	}
+	if key.Matches(msg, m.keys.Dashboard.AssignCategory) && m.GetSelectedDownload() != nil {
+		d := m.GetSelectedDownload()
+		m.categoryPickerAssign = true
+		if !config.Resolve[bool](m.Settings.Categories.CategoryEnabled) || len(m.Settings.Categories.Categories) == 0 {
+			m.addStyledLogEntry(logError, "\u2717 Enable categories in Settings first")
+			return m, nil
 		}
-		m.categoryFilter = cycle[(current+1)%len(cycle)]
-		label := m.categoryFilter
-		if label == "" {
-			label = "All"
-		}
-		m.addLogEntry(LogStyleStarted.Render("\U0001F4C2 Filter: " + label))
-		m.UpdateListItems()
+		m.categoryPickerTarget = d.ID
+		m.categoryPickerCursor = 0
+		m.state = CategoryPickerState
 		return m, nil
 	}
 
 	if key.Matches(msg, m.keys.Dashboard.PinTab) {
 		if m.pinnedTab == m.activeTab {
 			m.pinnedTab = -1
-			m.addLogEntry(LogStyleStarted.Render("\u25c6 Tab Unpinned"))
+			m.addStyledLogEntry(logStarted, "\u25c6 Tab Unpinned")
 		} else {
 			m.pinnedTab = m.activeTab
 			var tabName string
 			switch m.activeTab {
+			case TabAll:
+				tabName = "All"
 			case TabActive:
 				tabName = "Active"
 			case TabDone:
@@ -350,7 +389,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			default:
 				tabName = "Queued"
 			}
-			m.addLogEntry(LogStyleStarted.Render("\u25c6 Tab Pinned: " + tabName))
+			m.addStyledLogEntry(logStarted, "\u25c6 Tab Pinned: "+tabName)
 		}
 		return m, nil
 	}
@@ -364,30 +403,6 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.logFocused {
-		if key.Matches(msg, m.keys.Dashboard.LogClose) {
-			m.logFocused = false
-			return m, nil
-		}
-		if key.Matches(msg, m.keys.Dashboard.LogDown) {
-			m.logViewport.ScrollDown(1)
-			m.logRenderVersion++
-			return m, nil
-		}
-		if key.Matches(msg, m.keys.Dashboard.LogUp) {
-			m.logViewport.ScrollUp(1)
-			m.logRenderVersion++
-			return m, nil
-		}
-		if key.Matches(msg, m.keys.Dashboard.LogTop) {
-			m.logViewport.GotoTop()
-			m.logRenderVersion++
-			return m, nil
-		}
-		if key.Matches(msg, m.keys.Dashboard.LogBottom) {
-			m.logViewport.GotoBottom()
-			m.logRenderVersion++
-			return m, nil
-		}
 		return m, nil
 	}
 
@@ -399,59 +414,39 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Pass messages to the list for navigation/filtering
 	var cmd tea.Cmd
 	m.list, cmd = m.list.Update(msg)
-	m.listRenderVersion++
 	return m, cmd
 }
 
 func (m RootModel) handleClipboardPaste(text string) (tea.Model, tea.Cmd) {
 	url, headers := clipboard.ParseCurl(text)
-	if url == "" {
-		if strings.HasPrefix(strings.TrimSpace(text), "http") {
-			url = strings.TrimSpace(text)
-		} else {
-			url = clipboard.ReadURL()
-		}
-		if url == "" {
+	isCurl := url != ""
+	if !isCurl {
+		url = strings.TrimSpace(text)
+		if !strings.HasPrefix(url, "http") {
 			return m, nil
 		}
-		m.pendingHeaders = nil // clear stale headers
-		m.state = InputState
-		m.hideMirrors = false
-		m.focusedInput = 0
-		m.inputs[0].Focus()
-
-		defaultDir := config.Resolve[string](m.Settings.General.DefaultDownloadDir)
-		if defaultDir == "" {
-			defaultDir = "."
-		}
-		m.inputs[2].SetValue(defaultDir)
-		m.inputs[2].Blur()
-		m.inputs[3].SetValue("")
-		m.inputs[3].Blur()
-		m.inputs[1].SetValue("") // Clear mirrors
-		m.inputs[1].Blur()
-		m.inputs[0].SetValue(url)
-		return m, nil
-	} else {
-		defaultDir := config.Resolve[string](m.Settings.General.DefaultDownloadDir)
-		if defaultDir == "" {
-			defaultDir = "."
-		}
-
-		m.pendingHeaders = headers
-		m.state = InputState
-		m.hideMirrors = true
-		m.focusedInput = 0
-		m.inputs[0].Focus()
-
-		m.inputs[2].SetValue(defaultDir)
-		m.inputs[2].Blur()
-		m.inputs[3].SetValue("")
-		m.inputs[3].Blur()
-		m.inputs[1].SetValue("") // Clear mirrors
-		m.inputs[1].Blur()
-		m.inputs[0].SetValue(url)
-
-		return m, nil
+		headers = nil
 	}
+
+	m.pendingHeaders = headers
+	m.hideMirrors = isCurl
+	if isCurl {
+		m.pendingURL = url
+	}
+	m.state = InputState
+	m.focusedInput = 0
+	m.inputs[0].Focus()
+	m.inputs[0].SetValue(url)
+
+	defaultDir := config.Resolve[string](m.Settings.General.DefaultDownloadDir)
+	if defaultDir == "" {
+		defaultDir = "."
+	}
+	m.inputs[2].SetValue(defaultDir)
+	m.inputs[2].Blur()
+	m.inputs[3].SetValue("")
+	m.inputs[3].Blur()
+	m.inputs[1].SetValue("") // Clear mirrors
+	m.inputs[1].Blur()
+	return m, nil
 }

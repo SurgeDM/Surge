@@ -2,21 +2,25 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/orchestrator"
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/testutil"
 	"github.com/SurgeDM/Surge/internal/types"
+	"github.com/SurgeDM/Surge/internal/utils"
 )
 
-func setupTestService(t *testing.T) (*LocalDownloadService, *httptest.Server, string) {
+func setupTestService(t *testing.T) (*LocalDownloadService, *httptest.Server, string, <-chan string) {
 	testutil.SetupStateDB(t)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -38,22 +42,35 @@ func setupTestService(t *testing.T) (*LocalDownloadService, *httptest.Server, st
 
 	svc := NewLocalDownloadService(mgr)
 
-	// Mock event worker to handle EventRemoved
+	core, stopCore := eb.SubscribeLifecycle()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+	t.Cleanup(func() {
+		stopCore()
+		mgr.Shutdown()
+		<-workerDone
+	})
+
+	// Observe removal after the lifecycle worker applies it.
 	ch, cleanup := eb.Subscribe()
+	removed := make(chan string, 10)
 	go func() {
 		for e := range ch {
 			if e.Type == types.EventRemoved {
-				_ = store.DeleteState(e.DownloadID)
+				removed <- e.DownloadID
 			}
 		}
 	}()
 	t.Cleanup(cleanup)
 
-	return svc, ts, tmpDir
+	return svc, ts, tmpDir, removed
 }
 
 func TestLocalDownloadService_AddWithID_UsesProvidedID(t *testing.T) {
-	svc, globalTs, tmpDir := setupTestService(t)
+	svc, globalTs, tmpDir, _ := setupTestService(t)
 	defer globalTs.Close()
 	t.Cleanup(func() { _ = svc.Shutdown() })
 
@@ -94,7 +111,7 @@ func TestLocalDownloadService_AddWithID_UsesProvidedID(t *testing.T) {
 }
 
 func TestLocalDownloadService_StreamEvents(t *testing.T) {
-	svc, ts, tmpDir := setupTestService(t)
+	svc, ts, tmpDir, _ := setupTestService(t)
 	defer ts.Close()
 
 	ch, cleanup, err := svc.StreamEvents(context.Background())
@@ -134,7 +151,7 @@ func TestLocalDownloadService_StreamEvents(t *testing.T) {
 }
 
 func TestLocalDownloadService_RateLimits(t *testing.T) {
-	svc, ts, tmpDir := setupTestService(t)
+	svc, ts, tmpDir, _ := setupTestService(t)
 	defer ts.Close()
 	t.Cleanup(func() { _ = svc.Shutdown() })
 
@@ -160,8 +177,8 @@ func TestLocalDownloadService_RateLimits(t *testing.T) {
 	}
 
 	settings := svc.lifecycle.GetSettings()
-	if settings.Network.GlobalRateLimit.Value != "4.9 KiB/s" && settings.Network.GlobalRateLimit.Value != "5000" {
-		t.Errorf("expected GlobalRateLimit to be set to 4.9 KiB/s, got %s", settings.Network.GlobalRateLimit.Value)
+	if rate, err := utils.ParseRateLimitValue(settings.Network.GlobalRateLimit.Value); err != nil || rate != 5000 {
+		t.Errorf("expected GlobalRateLimit to resolve to 5000 B/s, got %v (error: %v)", settings.Network.GlobalRateLimit.Value, err)
 	}
 
 	// Test Default Rate Limit
@@ -192,9 +209,6 @@ func TestLocalDownloadService_RateLimits(t *testing.T) {
 	// Add a download and set its specific rate limit
 	id, _ := svc.Add(rateTs.URL, tmpDir, "rate.txt", nil, nil, false, 1, 0)
 
-	// Wait briefly for the download to be picked up by the scheduler
-	time.Sleep(100 * time.Millisecond)
-
 	err = svc.SetRateLimit(id, 2000)
 	if err != nil {
 		t.Errorf("SetRateLimit failed: %v", err)
@@ -218,7 +232,7 @@ func TestLocalDownloadService_RateLimits(t *testing.T) {
 }
 
 func TestLocalDownloadService_Purge(t *testing.T) {
-	svc, ts, tmpDir := setupTestService(t)
+	svc, ts, tmpDir, _ := setupTestService(t)
 	defer ts.Close()
 	t.Cleanup(func() { _ = svc.Shutdown() })
 
@@ -241,9 +255,6 @@ func TestLocalDownloadService_Purge(t *testing.T) {
 
 	id, _ := svc.AddWithID(purgeTs.URL, tmpDir, "purge.txt", nil, nil, "purge-id", false, 1, 0)
 
-	// Wait a tiny bit for the file to be created
-	time.Sleep(100 * time.Millisecond)
-
 	status, err := svc.GetStatus(id)
 	if err != nil {
 		t.Fatalf("GetStatus failed: %v", err)
@@ -255,9 +266,6 @@ func TestLocalDownloadService_Purge(t *testing.T) {
 		t.Errorf("Purge failed: %v", err)
 	}
 
-	// Wait a tiny bit to ensure worker exited and no re-creation happened
-	time.Sleep(100 * time.Millisecond)
-
 	// Check that the file was deleted
 	if _, err := os.Stat(filepath.Join(tmpDir, "purge.txt")); !os.IsNotExist(err) {
 		t.Errorf("file purge.txt was not deleted")
@@ -267,8 +275,25 @@ func TestLocalDownloadService_Purge(t *testing.T) {
 	}
 }
 
+func TestSnapshotReadFailure(t *testing.T) {
+	dir := testutil.SetupStateDB(t)
+	svc := NewLocalDownloadService(nil)
+	if _, err := svc.GetStatus("absent"); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("absent download: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "master.gob"), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.List(); err == nil {
+		t.Fatal("accepted an incomplete snapshot")
+	}
+	if _, err := svc.GetStatus("absent"); err == nil || errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("expected a store read error, got %v", err)
+	}
+}
+
 func TestLocalDownloadService_HistoryAndList(t *testing.T) {
-	svc, ts, tmpDir := setupTestService(t)
+	svc, ts, tmpDir, _ := setupTestService(t)
 	defer ts.Close()
 	t.Cleanup(func() { _ = svc.Shutdown() })
 
@@ -303,10 +328,12 @@ func TestLocalDownloadService_HistoryAndList(t *testing.T) {
 
 	// Seed an errored download to verify Error survives a DB round-trip via List/GetStatus.
 	testutil.SeedMasterList(t, types.DownloadRecord{
-		ID:       "db-error-id",
-		Status:   "error",
-		Error:    "connection reset by peer",
-		Filename: "failed.txt",
+		ErrorCode: "integrity_mismatch",
+		Artifact:  types.ArtifactPolicy{Verification: "failed"},
+		ID:        "db-error-id",
+		Status:    "error",
+		Error:     "connection reset by peer",
+		Filename:  "failed.txt",
 	})
 
 	list, err := svc.List()
@@ -328,6 +355,9 @@ func TestLocalDownloadService_HistoryAndList(t *testing.T) {
 	}
 	if errorFound == nil {
 		t.Fatal("errored download missing from list")
+	}
+	if errorFound.ErrorCode != "integrity_mismatch" || errorFound.Artifact.Verification != "failed" {
+		t.Fatalf("list lost error metadata: %+v", errorFound)
 	}
 	if errorFound.Status != "error" {
 		t.Errorf("error record status = %q, want %q", errorFound.Status, "error")
@@ -361,7 +391,7 @@ func TestLocalDownloadService_HistoryAndList(t *testing.T) {
 }
 
 func TestLocalDownloadService_Delete(t *testing.T) {
-	svc, ts, tmpDir := setupTestService(t)
+	svc, ts, tmpDir, removed := setupTestService(t)
 	defer ts.Close()
 	t.Cleanup(func() { _ = svc.Shutdown() })
 
@@ -372,11 +402,467 @@ func TestLocalDownloadService_Delete(t *testing.T) {
 		t.Errorf("Delete failed: %v", err)
 	}
 
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case removedID := <-removed:
+		if removedID != id {
+			t.Fatalf("removed download ID = %q, want %q", removedID, id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for removal event to be processed")
+	}
 
 	// Check if it's gone
 	_, err = svc.GetStatus(id)
 	if err == nil {
 		t.Error("expected error getting status of deleted download")
+	}
+}
+
+func TestSettingsReadDuringRateUpdates(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	pool := scheduler.New(make(chan types.DownloadEvent, 100), 1)
+	mgr := orchestrator.NewLifecycleManager(pool, nil, config.DefaultSettings())
+	defer mgr.Shutdown()
+	svc := NewLocalDownloadService(mgr)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			if err := svc.SetGlobalRateLimit(int64(i)); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			if _, err := svc.GetSettings(); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func TestUpdateSettingsAppliesInheritedRateLimit(t *testing.T) {
+	stateDir := testutil.SetupStateDB(t)
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	pool := scheduler.New(make(chan types.DownloadEvent, 100), 1)
+	settings := config.DefaultSettings()
+	settings.General.DefaultDownloadDir.Value = dir
+	settings.Categories.Categories = nil
+	mgr := orchestrator.NewLifecycleManager(pool, nil, settings)
+	defer mgr.Shutdown()
+	svc := NewLocalDownloadService(mgr)
+	block := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+	}))
+	defer ts.Close()
+	defer close(block)
+	cfg := types.DownloadRecord{ID: "queued-limit", URL: ts.URL, Filename: "file", DestPath: filepath.Join(dir, "file"), Status: "queued"}
+	if err := store.AddToMasterList(cfg); err != nil {
+		t.Fatal(err)
+	}
+	pool.Add(cfg)
+	// Simulate a failed master-list read after settings have been published.
+	master := filepath.Join(stateDir, "master.gob")
+	if err := os.Rename(master, master+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(master, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings.Network.DefaultDownloadRateLimit.Value = "1 KiB/s"
+	if err := svc.UpdateSettings(settings); err == nil {
+		t.Fatal("expected a persistence failure")
+	}
+	if err := os.Remove(master); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(master+".bak", master); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	if record, err := store.GetDownload(cfg.ID); err != nil || record == nil || record.RateLimit != 1024 {
+		t.Fatalf("retry did not persist inherited rate: %+v, %v", record, err)
+	}
+	queued := pool.GetAll()
+	if len(queued) != 1 || queued[0].RateLimit != 1024 {
+		t.Fatalf("queued rate = %#v", queued)
+	}
+	loaded, err := config.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Network.DefaultDownloadRateLimit.Value != "1 KiB/s" {
+		t.Fatalf("persisted rate = %v", loaded.Network.DefaultDownloadRateLimit.Value)
+	}
+	settings.Network.DefaultDownloadRateLimit.Value = "2 KiB/s"
+	if snapshot, _ := svc.GetSettings(); snapshot.Network.DefaultDownloadRateLimit.Value != "1 KiB/s" {
+		t.Fatal("caller mutation changed live settings")
+	}
+	if err := config.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReloadSettingsFromDisk(); err != nil {
+		t.Fatal(err)
+	}
+	queued = pool.GetAll()
+	if len(queued) != 1 || queued[0].RateLimit != 2048 {
+		t.Fatalf("reloaded queued rate = %#v", queued)
+	}
+	records, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records.Downloads) != 1 || records.Downloads[0].RateLimit != 2048 {
+		t.Fatalf("reloaded persisted rate = %#v", records)
+	}
+}
+
+func TestInvalidBindHostPreservesDiskAndLiveSettings(t *testing.T) {
+	for _, content := range []string{
+		"[network]\nbind_host = '127.0.0.l'\n",
+		"[network\nbind_host = '127.0.0.1'\n",
+	} {
+		t.Run(content, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("APPDATA", t.TempDir())
+			baseline := config.DefaultSettings()
+			baseline.Network.BindHost.Value = config.LoopbackBindHost
+			if err := config.SaveSettings(baseline); err != nil {
+				t.Fatal(err)
+			}
+			mgr := orchestrator.NewLifecycleManager(nil, nil, baseline)
+			svc := NewLocalDownloadService(mgr)
+			path := config.GetSettingsPath()
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.ReloadSettingsFromDisk(); err == nil {
+				t.Fatal("reload accepted invalid bind host")
+			}
+			updated := baseline.Clone()
+			updated.General.AutoResume.Value = !config.Resolve[bool](baseline.General.AutoResume)
+			if err := svc.UpdateSettings(updated); err == nil {
+				t.Fatal("snapshot save overwrote invalid bind host")
+			}
+			if _, err := svc.PatchSettings(config.DiffSettings(baseline, updated)); err == nil {
+				t.Fatal("patch save overwrote invalid bind host")
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != content {
+				t.Fatalf("disk settings changed: %q, %v", data, err)
+			}
+			live, err := svc.GetSettings()
+			if err != nil || live.Network.BindHost.Value != config.LoopbackBindHost || live.General.AutoResume.Value != baseline.General.AutoResume.Value {
+				t.Fatalf("live settings changed: %+v, %v", live, err)
+			}
+			// Once repaired, normal settings edits must work again.
+			if err := config.SaveSettings(baseline); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.UpdateSettings(updated); err != nil {
+				t.Fatalf("save after repair: %v", err)
+			}
+		})
+	}
+}
+
+func TestConcurrentSettingsPatchesPreserveBothEdits(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	baseline := config.DefaultSettings()
+	baseline.Categories.Categories = nil
+	mgr := orchestrator.NewLifecycleManager(nil, nil, baseline)
+	defer mgr.Shutdown()
+	svc := NewLocalDownloadService(mgr)
+	var wg sync.WaitGroup
+	for _, key := range []string{"auto_resume", "warn_on_duplicate"} {
+		edited := baseline.Clone()
+		edited.FindSetting("General", key).Value = !config.Resolve[bool](baseline.FindSetting("General", key))
+		patch := config.DiffSettings(baseline, edited)
+		wg.Go(func() {
+			if _, err := svc.PatchSettings(patch); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	got, _ := svc.GetSettings()
+	persisted, err := config.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"auto_resume", "warn_on_duplicate"} {
+		if got.FindSetting("General", key).Value == baseline.FindSetting("General", key).Value || got.FindSetting("General", key).Value != persisted.FindSetting("General", key).Value {
+			t.Fatalf("lost edit or persistence mismatch: %s", key)
+		}
+	}
+}
+
+func TestFailedSettingsPersistenceLeavesOwnerUnchanged(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.Categories.Categories = nil
+	mgr := orchestrator.NewLifecycleManager(nil, nil, settings)
+	defer mgr.Shutdown()
+	svc := NewLocalDownloadService(mgr)
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", blocker)
+	t.Setenv("APPDATA", blocker)
+	updated := settings.Clone()
+	updated.Network.GlobalRateLimit.Value = "1024 B/s"
+	if err := svc.UpdateSettings(updated); err == nil {
+		t.Fatal("expected persistence failure")
+	}
+	current, _ := svc.GetSettings()
+	if current.Network.GlobalRateLimit.Value != settings.Network.GlobalRateLimit.Value {
+		t.Fatal("failed save published new settings")
+	}
+	if _, err := svc.PatchSettings(config.DiffSettings(settings, updated)); err == nil {
+		t.Fatal("expected patch persistence failure")
+	}
+	current, _ = svc.GetSettings()
+	if current.Network.GlobalRateLimit.Value != settings.Network.GlobalRateLimit.Value {
+		t.Fatal("failed patch published new settings")
+	}
+}
+
+func TestSettingsOwnerRejectsInvalidSnapshotsWithoutMutatingCaller(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	baseline := config.DefaultSettings()
+	baseline.Categories.Categories = nil
+	mgr := orchestrator.NewLifecycleManager(nil, nil, baseline)
+	defer mgr.Shutdown()
+	svc := NewLocalDownloadService(mgr)
+	invalid := baseline.Clone()
+	invalid.General.AutoResume = nil
+	if err := svc.UpdateSettings(invalid); !errors.Is(err, ErrInvalidSettings) {
+		t.Fatalf("expected invalid settings error, got %v", err)
+	}
+	if err := svc.UpdateSettings(nil); !errors.Is(err, ErrInvalidSettings) {
+		t.Fatalf("expected nil settings error, got %v", err)
+	}
+	updated := baseline.Clone()
+	updated.Network.MaxConcurrentDownloads.Value = float64(5)
+	if err := svc.UpdateSettings(updated); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := updated.Network.MaxConcurrentDownloads.Value.(float64); !ok {
+		t.Fatal("owner mutated caller during normalization")
+	}
+	updated.Network.MaxConcurrentDownloads.Value = 6
+	current, _ := svc.GetSettings()
+	if current.Network.MaxConcurrentDownloads.Value != 5 {
+		t.Fatal("owner retained caller snapshot")
+	}
+	persisted, err := config.LoadSettings()
+	if err != nil || persisted.Network.MaxConcurrentDownloads.Value != 5 {
+		t.Fatalf("settings not persisted: %v", err)
+	}
+}
+
+func TestMissingCategoryDirectoryDoesNotBlockSettingsSave(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	categoryDir := filepath.Join(t.TempDir(), "new-category")
+	for _, enabled := range []bool{false, true} {
+		settings := config.DefaultSettings()
+		settings.Categories.CategoryEnabled.Value = enabled
+		settings.Categories.Categories = []config.Category{{Name: "Archive", Pattern: ".*", Path: categoryDir}}
+		mgr := orchestrator.NewLifecycleManager(nil, nil, settings)
+		svc := NewLocalDownloadService(mgr)
+		settings.General.AutoResume.Value = true
+		err := svc.UpdateSettings(settings)
+		mgr.Shutdown()
+		if err != nil {
+			t.Fatalf("enabled=%v: unrelated save blocked: %v", enabled, err)
+		}
+		loaded, err := config.LoadSettings()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !config.Resolve[bool](loaded.General.AutoResume) || len(loaded.Categories.Categories) != 1 || loaded.Categories.Categories[0].Path != categoryDir {
+			t.Fatalf("enabled=%v: reload lost settings or category path", enabled)
+		}
+		if _, err := os.Stat(categoryDir); !os.IsNotExist(err) {
+			t.Fatalf("settings save created category directory: %v", err)
+		}
+	}
+}
+
+func TestListCompletedDownloadUsesActualFileSize(t *testing.T) {
+	testutil.SetupStateDB(t)
+	path := filepath.Join(t.TempDir(), "completed.bin")
+	if err := os.WriteFile(path, make([]byte, 1234), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddToMasterList(types.DownloadRecord{ID: "actual-size", Filename: "completed.bin", DestPath: path, Status: "completed", TotalSize: 9999, Downloaded: 9999}); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := NewLocalDownloadService(nil).List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].TotalSize != 1234 || statuses[0].Downloaded != 1234 {
+		t.Fatalf("completed status should use file size: %+v", statuses)
+	}
+}
+
+func TestCategoryAssignmentIsDurableAndExposedByService(t *testing.T) {
+	testutil.SetupStateDB(t)
+	settings := config.DefaultSettings()
+	settings.Categories.Categories = []config.Category{{Name: "Videos", Path: t.TempDir(), Pattern: ".*"}}
+	mgr := orchestrator.NewLifecycleManager(nil, orchestrator.NewEventBus(), settings)
+	svc := NewLocalDownloadService(mgr)
+	t.Cleanup(func() {
+		if err := svc.Shutdown(); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+	})
+	entry := types.DownloadRecord{ID: "category", Status: "paused", DestPath: filepath.Join(t.TempDir(), "file.bin")}
+	if err := store.AddToMasterList(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.AssignCategory(entry.ID, "Videos", true); err != nil {
+		t.Fatal(err)
+	}
+	status, err := svc.GetStatus(entry.ID)
+	if err != nil || status.CategoryOverride == nil || *status.CategoryOverride != "Videos" || status.DestPath != entry.DestPath {
+		t.Fatalf("status=%+v error=%v", status, err)
+	}
+	if err := svc.AssignCategory(entry.ID, "", false); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := svc.List()
+	if err != nil || len(statuses) != 1 || statuses[0].CategoryOverride == nil || *statuses[0].CategoryOverride != "" {
+		t.Fatalf("list=%+v error=%v", statuses, err)
+	}
+	if err := svc.AssignCategory(entry.ID, "missing", false); err == nil {
+		t.Fatal("unknown category accepted")
+	}
+}
+
+func TestCompletedFileMissingIsTransient(t *testing.T) {
+	svc := NewLocalDownloadService(nil)
+	path := filepath.Join(t.TempDir(), "file.bin")
+	status := types.DownloadStatus{Status: "completed", DestPath: path}
+	svc.attachPostDownloadState(&status, true)
+	if !status.FileMissing {
+		t.Fatal("missing completed file not detected")
+	}
+	paused := types.DownloadStatus{Status: "paused", DestPath: path}
+	svc.attachPostDownloadState(&paused, true)
+	if paused.FileMissing {
+		t.Fatal("paused file treated as missing")
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	svc.attachPostDownloadState(&status, true)
+	if status.FileMissing {
+		t.Fatal("restored file still missing")
+	}
+}
+
+func TestListKeepsQueuedPhaseAndPersistedCategory(t *testing.T) {
+	testutil.SetupStateDB(t)
+	pool := scheduler.New(make(chan types.DownloadEvent, 10), 1)
+	mgr := orchestrator.NewLifecycleManager(pool, nil, config.DefaultSettings())
+	defer mgr.Shutdown()
+	svc := NewLocalDownloadService(mgr)
+	category := "Videos"
+	entry := types.DownloadRecord{ID: "pending", Status: "queued", CategoryOverride: &category}
+	testutil.SeedMasterList(t, entry)
+	// Hold the reservation while taking the snapshot, before any worker can start.
+	stop := errors.New("end reservation")
+	_, err := pool.AddWithBeforeStart(types.DownloadRecord{ID: entry.ID}, func() error {
+		list, err := svc.List()
+		if err != nil {
+			return err
+		}
+		if len(list) != 1 || list[0].Phase != "queued" || list[0].CategoryOverride == nil || *list[0].CategoryOverride != category {
+			t.Errorf("queued snapshot: %+v", list)
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("reservation: %v", err)
+	}
+}
+
+func TestAssignCategoryMissingRecordReturnsNotFound(t *testing.T) {
+	testutil.SetupStateDB(t)
+	settings := config.DefaultSettings()
+	settings.General.DefaultDownloadDir.Value = t.TempDir()
+	mgr := orchestrator.NewLifecycleManager(nil, nil, settings)
+	svc := NewLocalDownloadService(mgr)
+	t.Cleanup(func() { _ = svc.Shutdown() })
+	if err := svc.AssignCategory("missing", "", true); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("got %v, want not found", err)
+	}
+}
+
+func TestMovingStatusAndMutationGuards(t *testing.T) {
+	testutil.SetupStateDB(t)
+	mgr := orchestrator.NewLifecycleManager(nil, nil, config.DefaultSettings())
+	svc := NewLocalDownloadService(mgr)
+	t.Cleanup(func() { _ = svc.Shutdown() })
+	source := filepath.Join(t.TempDir(), "file.bin")
+	if err := os.WriteFile(source, []byte("contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddToMasterList(types.DownloadRecord{ID: "moving", Status: "completed", DestPath: source}); err != nil {
+		t.Fatal(err)
+	}
+	err := store.MoveCompletedCategory("moving", "Videos", t.TempDir(), func(moving bool) {
+		if !moving {
+			return
+		}
+		status, err := svc.GetStatus("moving")
+		if err != nil || status == nil || !status.Moving {
+			t.Errorf("moving status missing: %+v %v", status, err)
+		}
+		statuses, err := svc.List()
+		if err != nil || len(statuses) != 1 || !statuses[0].Moving {
+			t.Errorf("moving list status missing: %+v %v", statuses, err)
+		}
+		for _, mutate := range []func() error{
+			func() error { return svc.AssignCategory("moving", "", false) },
+			func() error { return svc.Delete("moving") },
+			func() error { return svc.Purge("moving") },
+			func() error { return svc.UpdateURL("moving", "other") },
+			func() error { return svc.SetRateLimit("moving", 1) },
+			func() error { return svc.ClearRateLimit("moving") },
+			func() error { return svc.Resume("moving") },
+		} {
+			if err := mutate(); !errors.Is(err, types.ErrMoving) {
+				t.Errorf("mutation returned %v, want moving", err)
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := svc.GetStatus("moving")
+	if err != nil || status.Moving {
+		t.Fatalf("moving status did not clear: %+v %v", status, err)
 	}
 }

@@ -78,7 +78,9 @@ func (p *NetworkPool) AcquireTransport(proxyURL, customDNS string, maxConns int)
 	}
 
 	lease.refs++
-	utils.Debug("NetworkPool: AcquireTransport (key=%+v, refs=%d)", key, lease.refs)
+	if utils.IsLoggingEnabled() {
+		utils.Debug("NetworkPool: AcquireTransport (proxy host=%s, refs=%d)", utils.URLHostForLog(key.proxyURL), lease.refs)
+	}
 
 	return lease.transport
 }
@@ -102,23 +104,31 @@ func (p *NetworkPool) ReleaseTransport(t *http.Transport) {
 	if lease.refs < 0 {
 		lease.refs = 0
 	}
-	utils.Debug("NetworkPool: ReleaseTransport (key=%+v, refs=%d)", lease.key, lease.refs)
+	if utils.IsLoggingEnabled() {
+		utils.Debug("NetworkPool: ReleaseTransport (proxy host=%s, refs=%d)", utils.URLHostForLog(lease.key.proxyURL), lease.refs)
+	}
 
 	if lease.refs == 0 {
 		lease.timerGen++
 		gen := lease.timerGen
 		lease.idleTimer = time.AfterFunc(10*time.Second, func() {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-
-			if lease.refs == 0 && lease.timerGen == gen {
-				utils.Debug("NetworkPool: idle timeout reached, evicting transport")
-				lease.transport.CloseIdleConnections()
-				delete(p.configMap, lease.key)
-				delete(p.transportMap, lease.transport)
-			}
+			p.evictIdle(lease, gen)
 		})
 	}
+}
+
+func (p *NetworkPool) evictIdle(lease *transportLease, gen int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// A timer already waiting on the mutex can outlive CloseAll and its pool entry.
+	if lease.refs != 0 || lease.timerGen != gen || p.configMap[lease.key] != lease {
+		return
+	}
+	utils.Debug("NetworkPool: idle timeout reached, evicting transport")
+	lease.transport.CloseIdleConnections()
+	delete(p.configMap, lease.key)
+	delete(p.transportMap, lease.transport)
 }
 
 // CloseAll evicts all transports and closes their idle connections immediately.
@@ -138,7 +148,7 @@ func (p *NetworkPool) CloseAll() {
 }
 
 func (p *NetworkPool) createNewTransport(proxyURL, customDNS string, maxConns int) *http.Transport {
-	utils.Debug("NetworkPool: creating new shared transport (proxy=%s, limit=%d)", proxyURL, maxConns)
+	utils.Debug("NetworkPool: creating new shared transport (proxy host=%s, limit=%d)", utils.URLHostForLog(proxyURL), maxConns)
 
 	dialer := &net.Dialer{
 		Timeout:   types.DialTimeout,
@@ -151,7 +161,7 @@ func (p *NetworkPool) createNewTransport(proxyURL, customDNS string, maxConns in
 		if parsed, err := url.Parse(proxyURL); err == nil {
 			proxyFunc = http.ProxyURL(parsed)
 		} else {
-			utils.Debug("NetworkPool: invalid proxy URL %s: %v", proxyURL, err)
+			utils.Debug("NetworkPool: invalid proxy URL for host %s", utils.URLHostForLog(proxyURL))
 		}
 	}
 

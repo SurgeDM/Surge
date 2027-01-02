@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,7 +57,7 @@ func TestCLI_DeleteEndpoint_CleansPausedStateAndPartialFile(t *testing.T) {
 	lifecycle := orchestrator.NewLifecycleManager(GlobalPool, eventBus, nil, buildActiveDownloadChecker(getAll))
 	svc := service.NewLocalDownloadService(lifecycle)
 	t.Cleanup(func() { _ = svc.Shutdown() })
-	stream, streamCleanup, err := svc.StreamEvents(context.Background())
+	stream, streamCleanup, err := svc.StreamLifecycleEvents(context.Background())
 	if err != nil {
 		t.Fatalf("failed to open event stream: %v", err)
 	}
@@ -181,5 +182,77 @@ func TestCLI_DeleteEndpoint_CleansPausedStateAndPartialFile(t *testing.T) {
 		if st.ID == id {
 			t.Fatalf("expected deleted download to be absent from list, found status: %+v", st)
 		}
+	}
+}
+
+func TestDeleteEndpointReportsCleanupFailureAndLeavesRetryVisible(t *testing.T) {
+	root := testutil.SetupStateDB(t)
+	bus := orchestrator.NewEventBus()
+	mgr := orchestrator.NewLifecycleManager(nil, bus, nil)
+	svc := service.NewLocalDownloadService(mgr)
+	stream, stop := bus.SubscribeLifecycle()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.StartEventWorker(stream)
+	}()
+	t.Cleanup(func() {
+		mgr.Shutdown()
+		stop()
+		<-done
+	})
+
+	const id = "blocked-removal"
+	path := filepath.Join(root, "file.bin")
+	partial := path + types.IncompleteSuffix
+	if err := os.Mkdir(partial, 0700); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(partial, "blocker")
+	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID: id, Filename: "file.bin", DestPath: path, Status: "paused",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	registerHTTPRoutes(mux, 0, "", svc)
+	request := func(method, url string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, httptest.NewRequest(method, url, nil))
+		return recorder
+	}
+	if resp := request(http.MethodDelete, "/delete?id="+id); resp.Code != http.StatusInternalServerError {
+		t.Fatalf("delete with blocked cleanup = %d %s", resp.Code, resp.Body)
+	}
+	if saved, err := store.GetDownload(id); err != nil || saved != nil {
+		t.Fatalf("persisted download after cleanup failure = %+v, %v", saved, err)
+	}
+	resp := request(http.MethodGet, "/list")
+	var jobs []types.DownloadStatus
+	if err := json.Unmarshal(resp.Body.Bytes(), &jobs); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != id || jobs[0].Status != "error" || jobs[0].Error == "" {
+		t.Fatalf("list after cleanup failure = %+v", jobs)
+	}
+	if status, err := svc.GetStatus(id); err != nil || status.DestPath != path || status.Error == "" {
+		t.Fatalf("status after cleanup failure = %+v, %v", status, err)
+	}
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if resp := request(http.MethodDelete, "/delete?id="+id); resp.Code != http.StatusOK {
+		t.Fatalf("delete retry = %d %s", resp.Code, resp.Body)
+	}
+	if _, err := os.Lstat(partial); !os.IsNotExist(err) {
+		t.Fatalf("partial after successful retry: %v", err)
+	}
+	if jobs, err := svc.List(); err != nil || len(jobs) != 0 {
+		t.Fatalf("list after successful retry = %+v, %v", jobs, err)
 	}
 }

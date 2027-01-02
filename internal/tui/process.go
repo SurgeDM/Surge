@@ -16,7 +16,7 @@ import (
 
 func (m *RootModel) processProgressMsg(msg types.DownloadEvent) tea.Cmd {
 	d := m.FindDownloadByID(msg.DownloadID)
-	if d == nil || d.done || d.paused {
+	if d == nil || !d.started || d.done || d.paused {
 		return nil
 	}
 
@@ -27,9 +27,6 @@ func (m *RootModel) processProgressMsg(msg types.DownloadEvent) tea.Cmd {
 	d.Elapsed = msg.Elapsed
 	d.Connections = msg.Connections
 	d.rateLimited = msg.RateLimited
-	// List items retain pointers to downloads, so progress does not require a
-	// structural list rebuild. It does require invalidating the cached pane.
-	m.listRenderVersion++
 
 	// Update smoothed ETA on every progress tick
 	d.UpdateETA()
@@ -39,18 +36,25 @@ func (m *RootModel) processProgressMsg(msg types.DownloadEvent) tea.Cmd {
 		d.resuming = false
 	}
 
+	// Highlight only byte ranges that advanced between visualization snapshots.
+	if msg.BitmapWidth > 0 && msg.CompletedRanges != nil {
+		d.updateWritingRanges(msg.CompletedRanges, time.Now())
+	}
+
 	// Update Chunk State if provided
-	if msg.BitmapWidth > 0 && len(msg.ChunkBitmap) > 0 {
+	if !d.liveProgress && msg.BitmapWidth > 0 && len(msg.ChunkBitmap) > 0 {
 		if d.state != nil && msg.Total > 0 {
 			d.state.SetTotalSize(msg.Total)
 		}
-		// We only get bitmap, no progress array (to save bandwidth)
-		// State needs to be updated carefully
+		// Remote sessions reconstruct visualization state from snapshots.
 		if d.state != nil {
 			d.state.RestoreBitmap(msg.ChunkBitmap, msg.ChunkSize)
 		}
 		if d.state != nil && len(msg.ChunkProgress) > 0 {
 			d.state.SetChunkProgress(msg.ChunkProgress)
+		}
+		if d.state != nil {
+			d.state.Bitmap.SetCompletedRanges(msg.CompletedRanges)
 		}
 	}
 
@@ -89,7 +93,7 @@ func (m *RootModel) processProgressMsg(msg types.DownloadEvent) tea.Cmd {
 // startDownload initiates a new download
 func (m RootModel) startDownload(url string, mirrors []string, headers map[string]string, path string, isDefaultPath bool, filename, id string, workers int, minChunkSize int64) (RootModel, tea.Cmd) {
 	if m.Service == nil {
-		m.addLogEntry(LogStyleError.Render("\u2716 Service unavailable"))
+		m.addStyledLogEntry(logError, "\u2717 Service unavailable")
 		return m, nil
 	}
 
@@ -98,6 +102,14 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 
 	candidateFilename := strings.TrimSpace(filename)
 	requestID := strings.TrimSpace(id)
+	if requestID != "" {
+		for _, download := range m.downloads {
+			if download.ID == requestID {
+				m.addStyledLogEntry(logError, "\u2717 Download ID already exists")
+				return m, nil
+			}
+		}
+	}
 
 	resolvedPath := path
 	resolvedFilename := candidateFilename
@@ -111,7 +123,7 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 			optimisticFilename = f
 		}
 	} else {
-		utils.Debug("Optimistic destination resolve failed for %s: %v", url, err)
+		utils.Debug("Optimistic destination resolve failed for host %s: %v", utils.URLHostForLog(url), err)
 	}
 
 	// Call Orchestrator Enqueue
@@ -122,7 +134,6 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 		Mirrors:            mirrors,
 		Headers:            headers,
 		IsExplicitCategory: !isDefaultPath,
-		SkipApproval:       true,
 		Workers:            workers,
 		MinChunkSize:       minChunkSize,
 	}
@@ -147,7 +158,7 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 	}
 	m.downloads = append(m.downloads, newDownload)
 	m.SelectedDownloadID = optimisticID
-	if m.pinnedTab == -1 {
+	if m.pinnedTab == -1 && m.activeTab != TabAll {
 		m.activeTab = TabQueued
 	}
 	m.UpdateListItems()
@@ -185,7 +196,7 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 		if err != nil {
 			m.removeDownloadByID(optimisticID)
 			m.UpdateListItems()
-			m.addLogEntry(LogStyleError.Render("\u2716 Failed to add download: " + err.Error()))
+			m.addStyledLogEntry(logError, "\u2717 Failed to add download: "+err.Error())
 			return m, nil
 		}
 
@@ -227,7 +238,7 @@ func (m RootModel) startDownload(url string, mirrors []string, headers map[strin
 		}
 	}
 
-	utils.Debug("Queued enqueue command (via Orchestrator): %s -> %s", url, optimisticFilename)
+	utils.Debug("Queued enqueue command (via Orchestrator): host %s -> %s", utils.URLHostForLog(url), optimisticFilename)
 	return m, cmd
 }
 

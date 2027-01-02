@@ -1,8 +1,11 @@
 export interface PendingDup {
   url: string;
   filename: string;
+  // Name the browser gave the download; empty or missing when it gave none.
+  browserFilename?: string;
   directory: string;
   timestamp: number;
+  headers: Record<string, string>;
 }
 
 export function extractPathInfo(downloadItem: { filename?: string }): { filename: string; directory: string } {
@@ -24,6 +27,21 @@ export function extractPathInfo(downloadItem: { filename?: string }): { filename
   }
 
   return { filename, directory };
+}
+
+// Windows device names (CON, NUL, COM1, ...) as the part before the first dot.
+// On a Windows server filepath.IsLocal rejects the bare names, and before
+// Windows 11 also the names with an extension, like con.txt. The extension does
+// not know the server OS, so it does not send these names.
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(\..*)?$/i;
+
+// The server (validateDownloadRequest in cmd/root_downloads.go) rejects these
+// names, and a rejected handoff falls back to the browser. Send no hint for
+// them instead, so Surge still takes the download and names it from the probe.
+export function filenameHintForSurge(filename: string): string {
+  if (filename === '.' || filename.includes('..') || /[/\\:\0]/.test(filename)) return '';
+  if (WINDOWS_DEVICE_NAME.test(filename)) return '';
+  return filename;
 }
 
 export function coerceStoredBoolean(value: unknown): boolean | undefined {
@@ -116,6 +134,7 @@ interface DownloadRequestBodyOptions {
   directory: string;
   headers: Record<string, string>;
   skipApproval?: boolean;
+  skipDuplicateWarning?: boolean;
 }
 
 export function buildDownloadRequestBody(opts: DownloadRequestBodyOptions): Record<string, unknown> {
@@ -124,6 +143,7 @@ export function buildDownloadRequestBody(opts: DownloadRequestBodyOptions): Reco
     filename: opts.filename,
     headers: Object.keys(opts.headers).length > 0 ? opts.headers : undefined,
     skip_approval: opts.skipApproval === true ? true : undefined,
+    skip_duplicate_warning: opts.skipDuplicateWarning === true ? true : undefined,
   };
 
   if (opts.directory) body.path = opts.directory;
@@ -153,11 +173,13 @@ export async function openEventStream(
 
 interface QueueDuplicateDownloadOptions {
   pendingDuplicates: Map<string, PendingDup>;
-  pendingDuplicateCounter: number;
+  pendingId: string;
   url: string;
   filename: string;
+  browserFilename?: string;
   directory: string;
-  persistPendingDuplicates: () => Promise<void>;
+  headers: Record<string, string>;
+  persistPendingDuplicates: () => Promise<unknown>;
   updateBadge: () => void;
   openPopup: () => Promise<void>;
   sendPrompt: (message: { type: 'promptDuplicate'; id: string; filename: string }) => Promise<unknown>;
@@ -165,13 +187,14 @@ interface QueueDuplicateDownloadOptions {
   now?: () => number;
 }
 
-export async function queueDuplicateDownload(opts: QueueDuplicateDownloadOptions): Promise<number> {
-  const nextCounter = opts.pendingDuplicateCounter + 1;
-  const pendingId = `dup_${nextCounter}`;
+export async function queueDuplicateDownload(opts: QueueDuplicateDownloadOptions): Promise<void> {
+  const { pendingId } = opts;
   opts.pendingDuplicates.set(pendingId, {
     url: opts.url,
     filename: opts.filename,
+    browserFilename: opts.browserFilename ?? '',
     directory: opts.directory,
+    headers: { ...opts.headers },
     timestamp: opts.now?.() ?? Date.now(),
   });
 
@@ -186,5 +209,4 @@ export async function queueDuplicateDownload(opts: QueueDuplicateDownloadOptions
   }
 
   opts.sendPrompt({ type: 'promptDuplicate', id: pendingId, filename: opts.filename }).catch(() => {});
-  return nextCounter;
 }

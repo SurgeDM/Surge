@@ -1,58 +1,114 @@
 package cmd
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
-	"os"
+	"io"
+	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
-	"github.com/SurgeDM/Surge/internal/store"
+	"github.com/SurgeDM/Surge/internal/clioutput"
 	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 	"github.com/spf13/cobra"
 )
 
-var lsCmd = &cobra.Command{
-	Use:     "ls [id]",
-	Aliases: []string{"l"},
-	Short:   "List downloads",
-	Long:    `List all downloads from the running server or database. Optionally show details for a specific download by ID.`,
-	Args:    cobra.MaximumNArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := initializeGlobalState(); err != nil {
-			return err
-		}
+var lsCmd = newListCommand()
 
-		jsonOutput, _ := cmd.Flags().GetBool("json")
-		watch, _ := cmd.Flags().GetBool("watch")
+func newListCommand() *cobra.Command {
+	command := &cobra.Command{
+		Use:     "ls [id]",
+		Aliases: []string{"l"},
+		Short:   "List downloads",
+		Long:    `List all downloads from the running server or database. Optionally show details for a specific download by ID.`,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.MaximumNArgs(1)(cmd, args); err != nil {
+				return clioutput.NewError(clioutput.InvalidArguments, "Expected at most one download ID.", err)
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			jsonOutput, _ := cmd.Flags().GetBool("json")
+			watch, _ := cmd.Flags().GetBool("watch")
+			version, _ := cmd.Flags().GetString("output-version")
+			if cmd.Flags().Changed("output-version") && version != "1" {
+				return clioutput.NewError(clioutput.InvalidArguments, "Only --output-version 1 is supported.", nil)
+			}
+			if version == "1" && watch {
+				return clioutput.NewError(clioutput.InvalidArguments, "--watch cannot be used with --output-version; v1 produces a single snapshot.", nil)
+			}
+			if err := validateLSFlags(len(args), jsonOutput, watch); err != nil {
+				return clioutput.NewError(clioutput.InvalidArguments, err.Error(), err)
+			}
+			if err := initializeClientState(); err != nil {
+				return err
+			}
 
-		baseURL, token, err := resolveAPIConnection(false)
-		if err != nil {
-			return err
-		}
+			baseURL, token, err := resolveAPIConnection(false)
+			if err != nil {
+				return err
+			}
 
-		// If ID provided, show details for that download
-		if len(args) == 1 {
-			return showDownloadDetails(args[0], jsonOutput, baseURL, token)
-		}
-
-		strictRemote := resolveHostTarget() != ""
-
-		if watch {
-			for {
-				// Clear screen first for watch mode
-				fmt.Print("\033[H\033[2J")
-				if err := printDownloads(jsonOutput, baseURL, token, strictRemote); err != nil {
+			strictRemote := resolveHostTarget() != ""
+			lastWarning := ""
+			render := func(out io.Writer) error {
+				var snapshot downloadSnapshot
+				var err error
+				if len(args) == 1 {
+					snapshot, err = readDownloadDetails(cmd.Context(), args[0], baseURL, token, strictRemote)
+				} else {
+					snapshot, err = readDownloadSnapshot(cmd.Context(), baseURL, token, strictRemote)
+				}
+				if err != nil {
 					return err
 				}
-				time.Sleep(1 * time.Second)
+				if version != "1" && (len(snapshot.downloads) > 0 || baseURL != "") && snapshot.warning != "" && snapshot.warning != lastWarning {
+					if err := clioutput.WriteText(cmd.ErrOrStderr(), snapshot.warning+"\n"); err != nil {
+						return err
+					}
+				}
+				lastWarning = snapshot.warning
+				if version == "1" {
+					return clioutput.WriteJSON(out, snapshot.result())
+				}
+				if watch {
+					if err := clioutput.WriteText(out, "Source: "+snapshot.source+"\n"); err != nil {
+						return err
+					}
+				}
+				if len(args) == 1 {
+					return printDownloadDetail(out, snapshot.downloads[0], jsonOutput)
+				}
+				return renderDownloads(out, jsonOutput, snapshot.downloads)
 			}
-		}
-		return printDownloads(jsonOutput, baseURL, token, strictRemote)
-	},
+			if watch {
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				return watchDownloads(cmd.Context(), cmd.OutOrStdout(), ticker.C, supportsWatchRedraw(cmd.OutOrStdout()), render)
+			}
+			return render(cmd.OutOrStdout())
+		},
+	}
+	command.Flags().Bool("json", false, "Output in JSON format (legacy list/detail shapes)")
+	command.Flags().Bool("watch", false, "Watch mode: refresh every second")
+	command.Flags().String("output-version", "", "Use a versioned JSON contract (supported: 1)")
+	command.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return clioutput.NewError(clioutput.InvalidArguments, "Invalid command flags.", err)
+	})
+	return command
+}
+
+func validateLSFlags(argCount int, jsonOutput, watch bool) error {
+	if watch && jsonOutput {
+		return errors.New("--watch cannot be used with --json because watch output is not a single JSON document")
+	}
+	if watch && argCount == 1 {
+		return errors.New("--watch cannot be used with a download ID")
+	}
+	return nil
 }
 
 // downloadInfo is a unified structure for display
@@ -67,71 +123,35 @@ type downloadInfo struct {
 	Speed      float64 `json:"speed,omitempty"`
 }
 
-func printDownloads(jsonOutput bool, baseURL string, token string, strictRemote bool) error {
-	var downloads []downloadInfo
+func listDownloads(baseURL string, token string, strictRemote bool) ([]types.DownloadStatus, error) {
+	snapshot, err := readDownloadSnapshot(context.Background(), baseURL, token, strictRemote)
+	return snapshot.downloads, err
+}
 
-	// Try to get from running server first
-	if baseURL != "" {
-		serverDownloads, err := GetRemoteDownloads(baseURL, token)
-		if err != nil {
-			if strictRemote {
-				return fmt.Errorf("error listing remote downloads: %w", err)
-			}
-		} else {
-			for _, s := range serverDownloads {
-				downloads = append(downloads, downloadInfo{
-					ID:         s.ID,
-					Filename:   s.Filename,
-					Status:     s.Status,
-					Progress:   s.Progress,
-					TotalSize:  s.TotalSize,
-					Downloaded: s.Downloaded,
-					Speed:      s.Speed,
-				})
-			}
-		}
+func printDownloads(out io.Writer, jsonOutput bool, baseURL string, token string, strictRemote bool) error {
+	statuses, err := listDownloads(baseURL, token, strictRemote)
+	if err != nil {
+		return err
 	}
+	return renderDownloads(out, jsonOutput, statuses)
+}
 
-	// Fall back to database only when not explicitly targeting a remote host.
-	if len(downloads) == 0 && (!strictRemote || baseURL == "") {
-		dbDownloads, err := store.ListAllDownloads()
-		if err != nil {
-			return fmt.Errorf("error listing downloads: %w", err)
-		}
-
-		for _, d := range dbDownloads {
-			var progress float64
-			if d.TotalSize > 0 {
-				progress = float64(d.Downloaded) * 100 / float64(d.TotalSize)
-			}
-			downloads = append(downloads, downloadInfo{
-				ID:         d.ID,
-				Filename:   d.Filename,
-				Status:     d.Status,
-				Progress:   progress,
-				TotalSize:  d.TotalSize,
-				Downloaded: d.Downloaded,
-			})
-		}
-	}
-
-	if len(downloads) == 0 {
-		if !jsonOutput {
-			fmt.Println("No downloads found.")
-		} else {
-			fmt.Println("[]")
-		}
-		return nil
+func renderDownloads(out io.Writer, jsonOutput bool, statuses []types.DownloadStatus) error {
+	downloads := make([]downloadInfo, 0, len(statuses))
+	for _, status := range statuses {
+		downloads = append(downloads, downloadInfoFromStatus(status))
 	}
 
 	if jsonOutput {
-		data, _ := json.MarshalIndent(downloads, "", "  ")
-		fmt.Println(string(data))
-		return nil
+		return clioutput.WriteJSON(out, downloads)
+	}
+	if len(downloads) == 0 {
+		return clioutput.WriteText(out, "No downloads found.\n")
 	}
 
 	// Table output
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	var text strings.Builder
+	w := tabwriter.NewWriter(&text, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(w, "ID\tFILENAME\tSTATUS\tPROGRESS\tSPEED\tSIZE")
 	_, _ = fmt.Fprintln(w, "--\t--------\t------\t--------\t-----\t----")
 
@@ -148,122 +168,111 @@ func printDownloads(jsonOutput bool, baseURL string, token string, strictRemote 
 		}
 
 		// Truncate ID for display
-		id := d.ID
+		id := safeTerminalText(d.ID)
 		if len(id) > 8 {
 			id = id[:8]
 		}
 
 		// Truncate filename
-		filename := d.Filename
-		if len(filename) > 25 {
-			filename = filename[:22] + "..."
-		}
+		filename := truncateFilenameForDisplay(safeTerminalText(d.Filename), 25)
 
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", id, filename, d.Status, progress, speed, size)
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", id, filename, safeTerminalText(d.Status), progress, speed, size)
 	}
-	_ = w.Flush()
-	return nil
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return clioutput.WriteText(out, text.String())
 }
 
-func showDownloadDetails(partialID string, jsonOutput bool, baseURL string, token string) error {
-	strictRemote := resolveHostTarget() != ""
-
-	// Resolve partial ID
-	fullID, err := resolveDownloadID(partialID)
+func showDownloadDetails(out io.Writer, partialID string, jsonOutput bool, baseURL string, token string) error {
+	status, err := getDownloadDetails(partialID, baseURL, token)
 	if err != nil {
 		return err
 	}
-
-	// Try to get from running server first
-	if baseURL != "" {
-		path := fmt.Sprintf("/download?id=%s", url.QueryEscape(fullID))
-		resp, err := doAPIRequest(http.MethodGet, baseURL, token, path, nil)
-		if err != nil {
-			if strictRemote {
-				return fmt.Errorf("error fetching remote download details: %w", err)
-			}
-		} else {
-			defer func() {
-				if err := resp.Body.Close(); err != nil {
-					utils.Debug("Error closing response body: %v", err)
-				}
-			}()
-			if resp.StatusCode == http.StatusOK {
-				var status types.DownloadStatus
-				if err := json.NewDecoder(resp.Body).Decode(&status); err == nil {
-					printDownloadDetail(status, jsonOutput)
-					return nil
-				} else if strictRemote {
-					return fmt.Errorf("error decoding remote download details: %w", err)
-				}
-			} else if strictRemote {
-				if resp.StatusCode == http.StatusNotFound {
-					return fmt.Errorf("remote download not found: %s", partialID)
-				}
-				return fmt.Errorf("remote server returned %s", resp.Status)
-			}
-		}
-	}
-
-	// Fall back to database - search through all downloads
-	downloads, err := store.ListAllDownloads()
-	if err != nil {
-		return fmt.Errorf("error listing downloads: %w", err)
-	}
-
-	var found *types.DownloadRecord
-	for _, d := range downloads {
-		if d.ID == fullID {
-			found = &d
-			break
-		}
-	}
-
-	if found == nil {
-		return fmt.Errorf("download not found: %s", partialID)
-	}
-
-	var progress float64
-	if found.TotalSize > 0 {
-		progress = float64(found.Downloaded) * 100 / float64(found.TotalSize)
-	}
-
-	status := types.DownloadStatus{
-		ID:         found.ID,
-		URL:        found.URL,
-		Filename:   found.Filename,
-		Status:     found.Status,
-		TotalSize:  found.TotalSize,
-		Downloaded: found.Downloaded,
-		Progress:   progress,
-	}
-	printDownloadDetail(status, jsonOutput)
-	return nil
+	return printDownloadDetail(out, status, jsonOutput)
 }
 
-func printDownloadDetail(d types.DownloadStatus, jsonOutput bool) {
-	if jsonOutput {
-		data, _ := json.MarshalIndent(d, "", "  ")
-		fmt.Println(string(data))
-		return
+func getDownloadDetails(partialID string, baseURL string, token string) (types.DownloadStatus, error) {
+	snapshot, err := readDownloadDetails(context.Background(), partialID, baseURL, token, resolveHostTarget() != "")
+	if err != nil {
+		return types.DownloadStatus{}, err
+	}
+	return snapshot.downloads[0], nil
+}
+
+func downloadInfoFromStatus(status types.DownloadStatus) downloadInfo {
+	status = withoutInactiveRates(status)
+	return downloadInfo{
+		ID:         status.ID,
+		URL:        status.URL,
+		Filename:   status.Filename,
+		Status:     status.Status,
+		Progress:   status.Progress,
+		TotalSize:  status.TotalSize,
+		Downloaded: status.Downloaded,
+		Speed:      status.Speed,
+	}
+}
+
+func statusFromRecord(record types.DownloadRecord) types.DownloadStatus {
+	progress := 0.0
+	if record.TotalSize > 0 {
+		progress = float64(record.Downloaded) * 100 / float64(record.TotalSize)
+	} else if record.Status == "completed" {
+		progress = 100
 	}
 
-	fmt.Printf("ID:         %s\n", d.ID)
-	fmt.Printf("URL:        %s\n", d.URL)
-	fmt.Printf("Filename:   %s\n", d.Filename)
-	fmt.Printf("Status:     %s\n", d.Status)
-	fmt.Printf("Progress:   %.1f%%\n", d.Progress)
-	fmt.Printf("Downloaded: %s / %s\n", utils.FormatBytes(d.Downloaded), utils.FormatBytes(d.TotalSize))
+	return types.DownloadStatus{
+		ID:           record.ID,
+		URL:          record.URL,
+		Filename:     record.Filename,
+		DestPath:     record.DestPath,
+		Status:       record.Status,
+		Error:        record.Error,
+		TotalSize:    record.TotalSize,
+		Downloaded:   record.Downloaded,
+		Progress:     progress,
+		Speed:        0,
+		AddedAt:      record.CreatedAt,
+		TimeTaken:    record.TimeTaken,
+		AvgSpeed:     record.AvgSpeed,
+		RateLimit:    record.RateLimit,
+		RateLimitSet: record.RateLimitSet,
+	}
+}
+
+func truncateFilenameForDisplay(filename string, maxRunes int) string {
+	if utf8.RuneCountInString(filename) <= maxRunes {
+		return filename
+	}
+	return string([]rune(filename)[:maxRunes-3]) + "..."
+}
+
+func printDownloadDetail(out io.Writer, d types.DownloadStatus, jsonOutput bool) error {
+	d = withoutInactiveRates(d)
+	if jsonOutput {
+		return clioutput.WriteJSON(out, d)
+	}
+
+	var text strings.Builder
+	fmt.Fprintf(&text, "ID:         %s\n", safeTerminalText(d.ID))
+	fmt.Fprintf(&text, "URL:        %s\n", safeTerminalText(d.URL))
+	fmt.Fprintf(&text, "Filename:   %s\n", safeTerminalText(d.Filename))
+	fmt.Fprintf(&text, "Status:     %s\n", safeTerminalText(d.Status))
+	fmt.Fprintf(&text, "Progress:   %.1f%%\n", d.Progress)
+	fmt.Fprintf(&text, "Downloaded: %s / %s\n", utils.FormatBytes(d.Downloaded), utils.FormatBytes(d.TotalSize))
 	if d.Speed > 0 {
-		fmt.Printf("Speed:      %s\n", utils.FormatSpeed(d.Speed))
+		fmt.Fprintf(&text, "Speed:      %s\n", utils.FormatSpeed(d.Speed))
+	}
+	if d.AvgSpeed > 0 {
+		fmt.Fprintf(&text, "Average:    %s\n", utils.FormatSpeed(d.AvgSpeed))
 	}
 	if d.Error != "" {
-		fmt.Printf("Error:      %s\n", d.Error)
+		fmt.Fprintf(&text, "Error:      %s\n", safeTerminalText(d.Error))
 	}
+	return clioutput.WriteText(out, text.String())
 }
 
 func init() {
 	rootCmd.AddCommand(lsCmd)
-	lsCmd.Flags().Bool("json", false, "Output in JSON format")
-	lsCmd.Flags().Bool("watch", false, "Watch mode: refresh every second")
 }

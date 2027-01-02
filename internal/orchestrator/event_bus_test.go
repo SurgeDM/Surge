@@ -3,7 +3,9 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/types"
@@ -57,67 +59,32 @@ func TestEventBus_MultipleSubscribers(t *testing.T) {
 	}
 }
 
-func TestEventBus_ProgressMsgDropBehavior(t *testing.T) {
-	eb := NewEventBus()
-	defer eb.Shutdown()
-
-	// Subscriber that doesn't read from the channel (will block quickly)
-	_, cleanup := eb.Subscribe()
-	defer cleanup()
-
-	// Fill the buffer (size 100 for outCh) by publishing 100 items
-	for i := 0; i < 100; i++ {
-		_ = eb.Publish(types.DownloadEvent{})
-	}
-
-	// Give the broadcast loop time to fill the subscriber's channel buffer
-	time.Sleep(100 * time.Millisecond)
-
-	// Publish a progress message. It should be dropped immediately without blocking for 1s.
-	start := time.Now()
-	msg := types.DownloadEvent{
-		Type: types.EventProgress, DownloadID: "test"}
-	_ = eb.Publish(msg)
-
-	// Since it's a progress message and the subscriber channel is full, it should drop it and return quickly.
-	// Wait a little bit to ensure broadcastLoop processed it.
-	time.Sleep(50 * time.Millisecond)
-	elapsed := time.Since(start)
-
-	if elapsed >= 1*time.Second {
-		t.Errorf("publish of ProgressMsg took too long (%v), it should be dropped immediately", elapsed)
-	}
-}
-
-func TestEventBus_CriticalMsgWaitBehavior(t *testing.T) {
-	eb := NewEventBus()
-	defer eb.Shutdown()
-
-	// Subscriber that doesn't read
-	_, cleanup := eb.Subscribe()
-	defer cleanup()
-
-	// Fill buffer
-	for i := 0; i < 100; i++ {
-		_ = eb.Publish(types.DownloadEvent{})
-	}
-
-	// Give the broadcast loop time to fill the subscriber's channel buffer
-	time.Sleep(100 * time.Millisecond)
-
-	// Publish a critical message (not progress). It should block for up to 1 second before dropping.
-	start := time.Now()
-	msg := types.DownloadEvent{Message: "critical"}
-	_ = eb.Publish(msg)
-
-	// Wait for processing
-	time.Sleep(1200 * time.Millisecond)
-	elapsed := time.Since(start)
-
-	// broadcastLoop should take at least 1s to try sending to a blocked subscriber
-	if elapsed < 1*time.Second {
-		t.Errorf("broadcast loop did not wait 1s for critical message, elapsed: %v", elapsed)
-	}
+func TestEventBus_SlowObserversNeverWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sub := newEventSubscription(false)
+		for range eventQueueCapacity {
+			sub.critical <- types.DownloadEvent{Type: types.EventQueued}
+		}
+		eb := &EventBus{listeners: map[*eventSubscription]struct{}{sub: {}}}
+		start := time.Now()
+		eb.broadcastMsg(types.DownloadEvent{Type: types.EventProgress, Downloaded: 1})
+		eb.broadcastMsg(types.DownloadEvent{Type: types.EventProgress, Downloaded: 2})
+		if got := (<-sub.progress).Downloaded; got != 2 {
+			t.Fatalf("latest progress=%d", got)
+		}
+		eb.publishLifecycleResult(types.DownloadEvent{Type: types.EventComplete})
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("observer wait=%v", elapsed)
+		}
+		select {
+		case <-sub.done:
+		default:
+			t.Fatal("overflowing observer was not disconnected")
+		}
+		if len(eb.listeners) != 0 {
+			t.Fatal("disconnected observer retained")
+		}
+	})
 }
 
 func TestEventBus_ShutdownCleanly(t *testing.T) {
@@ -177,4 +144,83 @@ func TestEventBus_Unsubscribe(t *testing.T) {
 
 	// Should be safe to call cleanup multiple times (sync.Once)
 	cleanup()
+}
+
+func TestEventBus_SaturatedObserverDoesNotDelayLifecycleOrHealthyClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := NewEventBus()
+		slow, stopSlow := bus.Subscribe()
+		defer stopSlow()
+		healthy, stopHealthy := bus.Subscribe()
+		defer stopHealthy()
+		core, stopCore := bus.SubscribeLifecycle()
+		defer stopCore()
+		persisted := make(chan int, 1)
+		go func() {
+			count := 0
+			for range core {
+				count++
+			}
+			persisted <- count
+		}()
+		start := time.Now()
+		const events = 500
+		for index := range events {
+			msg := types.DownloadEvent{Type: types.EventQueued, Downloaded: int64(index)}
+			if err := bus.Publish(msg); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case got, ok := <-healthy:
+				if !ok || got.Downloaded != int64(index) {
+					t.Fatalf("healthy observer lost lifecycle event %d", index)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("healthy observer blocked behind slow client")
+			}
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("observer added wait time: %v", elapsed)
+		}
+		for range slow {
+		} // Overflow closes even an observer that never read before.
+		bus.Shutdown()
+		if got := <-persisted; got != events {
+			t.Fatalf("persisted %d events, want %d", got, events)
+		}
+		after, cleanup := bus.Subscribe()
+		defer cleanup()
+		if _, ok := <-after; ok {
+			t.Fatal("subscription after shutdown is not closed")
+		}
+	})
+}
+
+func TestEventBus_ConcurrentCleanupAndShutdown(t *testing.T) {
+	bus := NewEventBus()
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, cleanup := bus.Subscribe()
+				_ = bus.Publish(types.DownloadEvent{Type: types.EventProgress})
+				cleanup()
+				cleanup()
+			}
+		}()
+	}
+	bus.Shutdown()
+	wg.Wait()
+}
+
+func BenchmarkEventBusSaturatedObserver(b *testing.B) {
+	sub := newEventSubscription(false)
+	bus := &EventBus{listeners: map[*eventSubscription]struct{}{sub: {}}}
+	msg := types.DownloadEvent{Type: types.EventBatchProgress}
+	b.ReportAllocs()
+	for b.Loop() {
+		bus.broadcastMsg(msg)
+	}
 }

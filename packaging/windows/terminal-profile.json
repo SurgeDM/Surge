@@ -1,0 +1,10 @@
+{
+  "profiles": [
+    {
+      "guid": "{64df35a8-b0ac-4f68-89e7-6d30af4961f5}",
+      "name": "Surge",
+      "commandline": "@SURGE_COMMAND@",
+      "font": { "face": "JetBrainsMono Nerd Font Mono" }
+    }
+  ]
+}

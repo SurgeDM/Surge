@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,8 +20,29 @@ import (
 
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/service"
+	"github.com/SurgeDM/Surge/internal/tui/components"
 	"github.com/SurgeDM/Surge/internal/types"
+	"github.com/SurgeDM/Surge/internal/version"
 )
+
+func TestUpdateReleasePageLogsMissingURL(t *testing.T) {
+	for name, info := range map[string]*version.UpdateInfo{
+		"missing update info": nil,
+		"empty release URL":   {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := RootModel{state: UpdateAvailableState, keys: config.DefaultKeyMap(), UpdateInfo: info}
+			updated, cmd := m.updateUpdateAvailable(tea.KeyPressMsg{Code: 'o', Text: "o"})
+			got := updated.(RootModel)
+			if got.state != DashboardState || got.UpdateInfo != nil || cmd != nil {
+				t.Fatal("expected the update prompt to close")
+			}
+			if !strings.Contains(strings.Join(got.logEntries, "\n"), "release URL is unavailable") {
+				t.Fatalf("expected an error log for the missing release URL, got %v", got.logEntries)
+			}
+		})
+	}
+}
 
 type updateMockService struct {
 	service.DownloadService
@@ -258,6 +280,8 @@ func TestUpdate_PauseResumeEventsNormalizeFlags(t *testing.T) {
 		t.Fatalf("Expected paused=true and others false after DownloadPausedMsg, got paused=%v pausing=%v resuming=%v", d.paused, d.pausing, d.resuming)
 	}
 
+	// An explicit pause can follow resume before any progress event.
+	d.phase = types.Interrupted
 	updated, _ = m2.Update(types.DownloadEvent{
 		Type:       types.EventResumed,
 		DownloadID: "id-1",
@@ -265,8 +289,16 @@ func TestUpdate_PauseResumeEventsNormalizeFlags(t *testing.T) {
 	})
 	m3 := updated.(RootModel)
 	d = m3.downloads[0]
+	if d.phase == types.Interrupted {
+		t.Fatal("resumed transfer still displays Interrupted")
+	}
 	if d.paused || d.pausing || !d.resuming {
 		t.Fatalf("Expected paused/pausing cleared and resuming=true after DownloadResumedMsg, got paused=%v pausing=%v resuming=%v", d.paused, d.pausing, d.resuming)
+	}
+	updated, _ = m3.Update(types.DownloadEvent{Type: types.EventPaused, DownloadID: d.ID})
+	d = updated.(RootModel).downloads[0]
+	if !d.paused || d.phase == types.Interrupted {
+		t.Fatal("explicit pause before progress displayed an interruption")
 	}
 }
 
@@ -346,6 +378,7 @@ func TestUpdate_DownloadQueuedExistingDownloadPropagatesRateLimit(t *testing.T) 
 func TestProcessProgressMsg_ClearsResumingOnTransfer(t *testing.T) {
 	dm := NewDownloadModel("id-1", "http://example.com/file", "file", 100)
 	dm.resuming = true
+	dm.started = true
 	dm.Downloaded = 50
 	m := RootModel{
 		downloads: []*DownloadModel{dm},
@@ -496,6 +529,7 @@ func TestUpdate_DownloadRemoved_NoOpWhenUnknownID(t *testing.T) {
 
 func TestProcessProgressMsg_UpdatesElapsed(t *testing.T) {
 	dm := NewDownloadModel("id-1", "http://example.com/file", "file", 1000)
+	dm.started = true
 	m := RootModel{
 		downloads: []*DownloadModel{dm},
 		list:      NewDownloadList(80, 20),
@@ -580,6 +614,17 @@ func TestUpdate_DownloadRequestMsg(t *testing.T) {
 	if newRoot.state != DuplicateWarningState {
 		t.Errorf("Expected DuplicateWarningState, got %v", newRoot.state)
 	}
+
+	// The extension can suppress only the duplicate warning. Its general
+	// confirmation setting still applies in the TUI.
+	m.Settings.Extension.ExtensionPrompt.Value = true
+	msg.SkipDuplicateWarning = true
+	newM, _ = m.Update(msg)
+	newRoot = newM.(RootModel)
+	if newRoot.state != ExtensionConfirmationState {
+		t.Errorf("Expected ExtensionConfirmationState with duplicate warning disabled, got %v", newRoot.state)
+	}
+	msg.SkipDuplicateWarning = false
 
 	// 3. Test No Prompt (Direct Download)
 	m.Settings.Extension.ExtensionPrompt.Value = false
@@ -697,6 +742,15 @@ func TestUpdate_BatchDownloadRequestMsg_QueuesWhileConfirmationActive(t *testing
 	}
 	if root.pendingURL != first.URL {
 		t.Fatalf("queued batch should not mutate abandoned single fields, got pendingURL %q", root.pendingURL)
+	}
+}
+
+func TestStartDownload_RejectsExistingID(t *testing.T) {
+	existing := &DownloadModel{ID: "request-id", Filename: "existing.zip"}
+	m := RootModel{Service: &mockService{}, downloads: []*DownloadModel{existing}, SelectedDownloadID: "request-id"}
+	updated, cmd := m.startDownload("https://example.com/new.zip", nil, nil, t.TempDir(), false, "new.zip", " request-id ", 0, 0)
+	if cmd != nil || len(updated.downloads) != 1 || updated.downloads[0] != existing || existing.Filename != "existing.zip" || updated.SelectedDownloadID != "request-id" {
+		t.Fatal("duplicate ID must leave the existing download unchanged and not enqueue")
 	}
 }
 
@@ -1220,7 +1274,7 @@ func TestUpdate_FilePickerUseDirReturnsToAddInput(t *testing.T) {
 		filepicker:       newFilepicker(browseDir),
 		filepickerOrigin: FilePickerOriginAdd,
 	}
-	m.filepicker.CurrentDirectory = browseDir
+	m.filepicker.CurrentDirectory = browseDir + string(filepath.Separator)
 
 	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m2 := unwrapRootModel(t, updated)
@@ -1294,6 +1348,61 @@ func TestUpdate_DashboardSearchPasteRoutesToSearchInput(t *testing.T) {
 	}
 }
 
+func TestUpdate_DashboardSearchShortcutRefocusesExistingQuery(t *testing.T) {
+	m := InitialRootModel(1701, "test", nil, nil, config.DefaultSettings(), false)
+	m.searchQuery = "ubuntu"
+	m.searchInput.SetValue(m.searchQuery)
+
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
+	m2 := unwrapRootModel(t, updated)
+	if !m2.searchActive || !m2.searchInput.Focused() {
+		t.Fatal("search shortcut did not focus the existing query")
+	}
+
+	updated, _ = m2.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	m3 := unwrapRootModel(t, updated)
+	if m3.state != DashboardState || m3.searchInput.Value() != "ubuntua" {
+		t.Fatalf("a escaped search: state = %v, search = %q", m3.state, m3.searchInput.Value())
+	}
+}
+
+func TestUpdate_DashboardSlashSearchesInsteadOfFilteringList(t *testing.T) {
+	m := InitialRootModel(1701, "test", nil, nil, config.DefaultSettings(), false)
+
+	updated, _ := m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m2 := unwrapRootModel(t, updated)
+	if !m2.searchActive || m2.list.FilteringEnabled() {
+		t.Fatal("slash did not focus dashboard search")
+	}
+
+	updated, _ = m2.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	m3 := unwrapRootModel(t, updated)
+	if m3.state != DashboardState || m3.searchInput.Value() != "a" {
+		t.Fatalf("a escaped slash search: state = %v, search = %q", m3.state, m3.searchInput.Value())
+	}
+}
+
+func TestUpdate_DashboardSearchEscapeKeysClearAndExit(t *testing.T) {
+	for _, keyPress := range []tea.KeyPressMsg{
+		{Code: tea.KeyEscape},
+		{Code: 'q', Text: "Q", Mod: tea.ModShift},
+	} {
+		t.Run(keyPress.String(), func(t *testing.T) {
+			m := InitialRootModel(1701, "test", nil, nil, config.DefaultSettings(), false)
+			m.searchActive = true
+			m.searchQuery = "ubuntu"
+			m.searchInput.SetValue(m.searchQuery)
+			m.searchInput.Focus()
+
+			updated, _ := m.Update(keyPress)
+			m2 := unwrapRootModel(t, updated)
+			if m2.searchActive || m2.searchQuery != "" || m2.searchInput.Value() != "" {
+				t.Fatalf("search remained active: active = %t, query = %q", m2.searchActive, m2.searchQuery)
+			}
+		})
+	}
+}
+
 func TestUpdate_URLUpdateStatePasteRoutesToURLInput(t *testing.T) {
 	urlInput := textinput.New()
 	urlInput.Focus()
@@ -1326,7 +1435,7 @@ func TestUpdate_SettingsEditingPasteRoutesToSettingsInput(t *testing.T) {
 }
 
 func TestUpdate_SettingsCategoryEditPasteRoutesToCatInput(t *testing.T) {
-	var catInputs [4]textinput.Model
+	var catInputs [5]textinput.Model
 	for i := range catInputs {
 		catInputs[i] = textinput.New()
 	}
@@ -1385,5 +1494,104 @@ func TestUpdate_UnlistedStatePasteIsIgnored(t *testing.T) {
 	}
 	if got := m2.urlUpdateInput.Value(); got != "https://example.com/original" {
 		t.Fatalf("expected unlisted state paste to be ignored, got %q", got)
+	}
+}
+
+func TestDownloadConfirmationPreservesRequestID(t *testing.T) {
+	for _, duplicate := range []bool{false, true} {
+		name := "extension"
+		if duplicate {
+			name = "duplicate"
+		}
+		t.Run(name, func(t *testing.T) {
+			m := RootModel{
+				Settings: config.DefaultSettings(),
+				Service:  &updateMockService{DownloadService: &mockService{}},
+				list:     NewDownloadList(80, 20),
+				keys:     config.DefaultKeyMap(),
+				inputs:   []textinput.Model{textinput.New(), textinput.New(), textinput.New(), textinput.New()},
+			}
+			m.Settings.Extension.ExtensionPrompt.Value = true
+			m.Settings.General.WarnOnDuplicate.Value = true
+			request := types.DownloadEvent{
+				URL: "https://example.com/confirmation-id.bin", Filename: "confirmation-id.bin",
+				Path: t.TempDir(), DownloadID: "caller-request-id",
+			}
+			if duplicate {
+				m.downloads = append(m.downloads, NewDownloadModel("existing", request.URL, request.Filename, 0))
+			}
+			model, _ := m.handleDownloadRequestMsg(request, false)
+			pending := model.(RootModel)
+			var confirmed tea.Model
+			if duplicate {
+				if pending.state != DuplicateWarningState {
+					t.Fatalf("state = %v, want duplicate warning", pending.state)
+				}
+				confirmed, _ = pending.updateDuplicateWarning(tea.KeyPressMsg{Code: tea.KeyEnter})
+			} else {
+				if pending.state != ExtensionConfirmationState {
+					t.Fatalf("state = %v, want extension confirmation", pending.state)
+				}
+				confirmed, _ = pending.updateExtensionConfirmation(tea.KeyPressMsg{Code: tea.KeyEnter})
+			}
+			root := confirmed.(RootModel)
+			if got := root.downloads[len(root.downloads)-1].ID; got != request.DownloadID {
+				t.Fatalf("confirmed download ID = %q, want %q", got, request.DownloadID)
+			}
+		})
+	}
+}
+
+func TestQueuedAndResumedDownloadsWaitForStart(t *testing.T) {
+	for _, event := range []types.EventType{types.EventQueued, types.EventResumed} {
+		d := NewDownloadModel("id-1", "http://example.com/file", "file", 100)
+		d.started, d.Speed, d.Connections = true, 100, 3
+		m := RootModel{downloads: []*DownloadModel{d}, list: NewDownloadList(80, 20), logViewport: viewport.New(viewport.WithWidth(40), viewport.WithHeight(5)), activeTab: TabQueued, pinnedTab: TabQueued}
+		updated, _ := m.Update(types.DownloadEvent{Type: event, DownloadID: d.ID})
+		m = updated.(RootModel)
+		if d.started || d.Speed != 0 || d.Connections != 0 || len(m.getFilteredDownloads()) != 1 || m.ComputeViewStats().QueuedCount != 1 {
+			t.Fatalf("event %v did not move download to queue: %+v", event, d)
+		}
+		updated, _ = m.Update(types.DownloadEvent{Type: types.EventStarted, DownloadID: d.ID, Filename: "file", Total: 100})
+		m = updated.(RootModel)
+		m.activeTab = TabActive
+		if !d.started || len(m.getFilteredDownloads()) != 1 || m.ComputeViewStats().ActiveCount != 1 {
+			t.Fatalf("event %v: started download did not become active", event)
+		}
+	}
+}
+
+func TestUpdate_TerminalEventsClearTransferTransitions(t *testing.T) {
+	components.InitializeStatusCache()
+	for _, tc := range []struct {
+		name  string
+		event types.DownloadEvent
+		label string
+	}{
+		{"complete", types.DownloadEvent{Type: types.EventComplete, Total: 100}, "Completed"},
+		{"error", types.DownloadEvent{Type: types.EventError, Err: errors.New("transfer failed")}, "Error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewDownloadModel("job", "", "file.bin", 100)
+			d.paused, d.pausing, d.resuming = true, true, true
+			d.phase = "verifying"
+			m := RootModel{
+				downloads:   []*DownloadModel{d},
+				list:        NewDownloadList(80, 20),
+				logViewport: viewport.New(viewport.WithWidth(40), viewport.WithHeight(5)),
+			}
+			tc.event.DownloadID = d.ID
+			updated, _ := m.Update(tc.event)
+			updated, _ = updated.Update(types.DownloadEvent{Type: types.EventPaused, DownloadID: d.ID})
+			updated, _ = updated.Update(resumeResultMsg{id: d.ID})
+			result := updated.(RootModel)
+			d = result.FindDownloadByID(d.ID)
+			if !d.done || d.paused || d.pausing || d.resuming || d.phase != "" {
+				t.Fatal("terminal result retained a transfer transition")
+			}
+			if label := getDownloadStatus(d, "spinner"); !strings.Contains(label, tc.label) {
+				t.Fatalf("displayed label %q does not contain %q", label, tc.label)
+			}
+		})
 	}
 }

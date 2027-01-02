@@ -13,6 +13,7 @@ import {
   notificationsEnabled, setNotificationsEnabled,
   fallbackToBrowser, setFallbackToBrowser,
   minFileSize, setMinFileSize,
+  warnOnDuplicate, setWarnOnDuplicate,
 } from '../store';
 import {
   handleAddProfile as _handleAddProfile,
@@ -39,7 +40,7 @@ export default function SettingsView() {
   const [isConnecting, setIsConnecting] = createSignal(false);
   const [connectionValid, setConnectionValid] = createSignal(false);
 
-  const extensionVersion = browser.runtime.getManifest().version;
+  const extensionVersion = __SURGE_LOCAL_COMMIT__ || `v${browser.runtime.getManifest().version}`;
   const isFirefox = (browser.runtime.getURL as (path?: string) => string)('').startsWith('moz-extension:');
 
   const makeStore = () => ({
@@ -127,6 +128,10 @@ export default function SettingsView() {
     setNotificationsEnabled(checked);
     await browser.storage.local.set({ [STORAGE_KEYS.NOTIFICATIONS]: checked });
   };
+  const handleWarnOnDuplicateToggle = async (checked: boolean) => {
+    setWarnOnDuplicate(checked);
+    await browser.storage.local.set({ [STORAGE_KEYS.WARN_ON_DUPLICATE]: checked });
+  };
   const handleFallbackToggle = async (checked: boolean) => {
     setFallbackToBrowser(checked);
     await browser.storage.local.set({ [STORAGE_KEYS.FALLBACK_TO_BROWSER]: checked });
@@ -163,6 +168,17 @@ export default function SettingsView() {
               type="checkbox"
               checked={notificationsEnabled()}
               onChange={(e) => { void handleNotificationsToggle((e.target as HTMLInputElement).checked); }}
+            />
+            <span class="toggle-slider" />
+          </div>
+        </label>
+        <label class="toggle-row">
+          <span>Warn on duplicate</span>
+          <div class="toggle">
+            <input
+              type="checkbox"
+              checked={warnOnDuplicate()}
+              onChange={(e) => { void handleWarnOnDuplicateToggle((e.target as HTMLInputElement).checked); }}
             />
             <span class="toggle-slider" />
           </div>
@@ -284,7 +300,7 @@ export default function SettingsView() {
       <div class="settings-group">
         <div class="settings-group-header">
           <h3 class="settings-group-title">Support</h3>
-          <div class="version-badge">v{extensionVersion}</div>
+          <div class="version-badge">{extensionVersion}</div>
         </div>
         <a
           href="https://github.com/SurgeDM/Surge"

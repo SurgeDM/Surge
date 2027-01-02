@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/progress"
@@ -14,8 +15,7 @@ import (
 // rate limit set via SetDownloadRateLimit while the download is queued is
 // carried through to the limiter when the worker starts.
 func TestWorkerPool_RateLimit_QueuedUpdateHonored(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 1)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	id := "queued-rate-test"
 	state := progress.New(id, 0)
@@ -28,10 +28,10 @@ func TestWorkerPool_RateLimit_QueuedUpdateHonored(t *testing.T) {
 	}
 
 	pool.SetDefaultDownloadRateLimit(1000)
-	pool.mu.Lock()
-	pool.ensureLimiterForConfigLocked(&cfg)
-	pool.queued[id] = &queuedTask{cfg: cfg}
-	pool.mu.Unlock()
+	t.Cleanup(pool.GracefulShutdown)
+	if !pool.Add(cfg) {
+		t.Fatal("queue admission refused")
+	}
 
 	pool.SetDownloadRateLimit(id, 5*1024*1024)
 
@@ -50,18 +50,13 @@ func TestWorkerPool_RateLimit_QueuedUpdateHonored(t *testing.T) {
 	if rate != 5*1024*1024 || !rateSet {
 		t.Fatalf("state rate limit = (%d, %v), want (%d, true)", rate, rateSet, 5*1024*1024)
 	}
-
-	pool.mu.Lock()
-	delete(pool.queued, id)
-	pool.mu.Unlock()
 }
 
 // TestWorkerPool_RateLimit_ExplicitUnlimitedSurvivesDefaultChange verifies
 // that a download with RateLimitSet=true and RateLimitBps=0 (explicit
 // unlimited) keeps rate=0 when the default is later raised.
 func TestWorkerPool_RateLimit_ExplicitUnlimitedSurvivesDefaultChange(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 1)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	id := "explicit-unlimited"
 	cfg := types.DownloadRecord{
@@ -71,43 +66,20 @@ func TestWorkerPool_RateLimit_ExplicitUnlimitedSurvivesDefaultChange(t *testing.
 		RateLimitSet: true,
 	}
 
-	pool.Add(cfg)
-
-	// Verify ensureLimiterForConfigLocked respects explicit unlimited
-	testCfg := cfg
-	pool.mu.Lock()
-	pool.ensureLimiterForConfigLocked(&testCfg)
-	pool.mu.Unlock()
-
-	if testCfg.RateLimit != 0 {
-		t.Fatalf("Explicit unlimited should stay at 0, got %d", testCfg.RateLimit)
+	t.Cleanup(pool.GracefulShutdown)
+	if !pool.Add(cfg) {
+		t.Fatal("queue admission refused")
 	}
-
-	// Now raise the default
 	pool.SetDefaultDownloadRateLimit(5 * 1024 * 1024)
-
-	pool.mu.RLock()
-	qTask, stillQueued := pool.queued[id]
-	var qCfg types.DownloadRecord
-	if stillQueued {
-		qCfg = qTask.cfg
+	if got := pool.queued[id].cfg; got.RateLimit != 0 || !got.RateLimitSet {
+		t.Fatalf("queued rate = (%d, %v), want explicit unlimited", got.RateLimit, got.RateLimitSet)
 	}
-	pool.mu.RUnlock()
-
-	if stillQueued && qCfg.RateLimit != 0 {
-		t.Errorf("Explicit unlimited was overridden by default change: got %d", qCfg.RateLimit)
-	}
-
-	pool.mu.Lock()
-	delete(pool.queued, id)
-	pool.mu.Unlock()
 }
 
 // TestWorkerPool_RateLimit_DefaultChangeUpdatesInheritedActiveLimiter verifies
 // that changing the default affects already-running downloads that inherit it.
 func TestWorkerPool_RateLimit_DefaultChangeUpdatesInheritedActiveLimiter(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 1)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	id := "active-inherited"
 	oldRate := int64(1)
@@ -138,8 +110,8 @@ func TestWorkerPool_RateLimit_DefaultChangeUpdatesInheritedActiveLimiter(t *test
 	}()
 
 	select {
-	case <-done:
-		t.Fatal("active inherited limiter waiter should be blocked")
+	case err := <-done:
+		t.Fatalf("active inherited limiter waiter should be blocked; returned %v", err)
 	case <-time.After(100 * time.Millisecond):
 		// expected
 	}
@@ -175,8 +147,7 @@ func TestWorkerPool_RateLimit_DefaultChangeUpdatesInheritedActiveLimiter(t *test
 // TestWorkerPool_RateLimit_DefaultChangeLeavesExplicitActiveLimiter verifies
 // that default changes do not alter active downloads with explicit overrides.
 func TestWorkerPool_RateLimit_DefaultChangeLeavesExplicitActiveLimiter(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 1)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	id := "active-explicit"
 	explicitRate := int64(1)
@@ -207,8 +178,8 @@ func TestWorkerPool_RateLimit_DefaultChangeLeavesExplicitActiveLimiter(t *testin
 	}()
 
 	select {
-	case <-done:
-		t.Fatal("active explicit limiter waiter should be blocked")
+	case err := <-done:
+		t.Fatalf("active explicit limiter waiter should be blocked; returned %v", err)
 	case <-time.After(100 * time.Millisecond):
 		// expected
 	}
@@ -216,8 +187,8 @@ func TestWorkerPool_RateLimit_DefaultChangeLeavesExplicitActiveLimiter(t *testin
 	pool.SetDefaultDownloadRateLimit(newDefaultRate)
 
 	select {
-	case <-done:
-		t.Fatal("active explicit limiter should not be updated by default change")
+	case err := <-done:
+		t.Fatalf("active explicit limiter should not be updated by default change; returned %v", err)
 	case <-time.After(100 * time.Millisecond):
 		// expected
 	}
@@ -250,8 +221,7 @@ func TestWorkerPool_RateLimit_DefaultChangeLeavesExplicitActiveLimiter(t *testin
 }
 
 func TestWorkerPool_RateLimit_UnknownDownloadDoesNotCreateLimiter(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 1)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	if ok := pool.SetDownloadRateLimit("missing", 1024); ok {
 		t.Fatal("expected SetDownloadRateLimit to report missing download")
@@ -270,8 +240,7 @@ func TestWorkerPool_RateLimit_UnknownDownloadDoesNotCreateLimiter(t *testing.T) 
 // TestWorkerPool_RateLimit_SetGlobalHonorsWaiter verifies that
 // SetGlobalRateLimit wakes any goroutine blocked on the global limiter.
 func TestWorkerPool_RateLimit_SetGlobalHonorsWaiter(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 1)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	// 1 byte/s so WaitN blocks on a 100-byte request
 	pool.SetGlobalRateLimit(1)
@@ -282,8 +251,8 @@ func TestWorkerPool_RateLimit_SetGlobalHonorsWaiter(t *testing.T) {
 	}()
 
 	select {
-	case <-done:
-		t.Fatal("global limiter waiter should be blocked")
+	case err := <-done:
+		t.Fatalf("global limiter waiter should be blocked; returned %v", err)
 	case <-time.After(100 * time.Millisecond):
 		// expected
 	}
@@ -304,8 +273,7 @@ func TestWorkerPool_RateLimit_SetGlobalHonorsWaiter(t *testing.T) {
 // TestWorkerPool_RateLimit_SetDownloadHonorsWaiter verifies that
 // SetDownloadRateLimit wakes any waiter blocked on the per-download limiter.
 func TestWorkerPool_RateLimit_SetDownloadHonorsWaiter(t *testing.T) {
-	ch := make(chan types.DownloadEvent, 10)
-	pool := New(ch, 1)
+	pool := newTestSchedulerWithoutWorkers(nil)
 
 	id := "dl-waiter-test"
 	cfg := types.DownloadRecord{
@@ -314,19 +282,20 @@ func TestWorkerPool_RateLimit_SetDownloadHonorsWaiter(t *testing.T) {
 		RateLimit:    10000,
 		RateLimitSet: true,
 	}
-	pool.ensureLimiterForConfigLocked(&cfg)
-	pool.mu.Lock()
-	pool.queued[id] = &queuedTask{cfg: cfg}
-	pool.mu.Unlock()
+	t.Cleanup(pool.GracefulShutdown)
+	if !pool.Add(cfg) {
+		t.Fatal("queue admission refused")
+	}
 
+	limiter := pool.queued[id].cfg.Limiter
 	done := make(chan error, 1)
 	go func() {
-		done <- cfg.Limiter.WaitN(context.Background(), 20000)
+		done <- limiter.WaitN(context.Background(), 20000)
 	}()
 
 	select {
-	case <-done:
-		t.Fatal("per-download limiter waiter should be blocked")
+	case err := <-done:
+		t.Fatalf("per-download limiter waiter should be blocked; returned %v", err)
 	case <-time.After(100 * time.Millisecond):
 		// expected
 	}
@@ -342,10 +311,6 @@ func TestWorkerPool_RateLimit_SetDownloadHonorsWaiter(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("per-download limiter waiter was not woken on rate increase")
 	}
-
-	pool.mu.Lock()
-	delete(pool.queued, id)
-	pool.mu.Unlock()
 }
 
 // TestWorkerPool_RateLimit_MultiLimiterComposition verifies that the
@@ -362,8 +327,8 @@ func TestWorkerPool_RateLimit_MultiLimiterComposition(t *testing.T) {
 	}()
 
 	select {
-	case <-done:
-		t.Fatal("multi limiter waiter should be blocked")
+	case err := <-done:
+		t.Fatalf("multi limiter waiter should be blocked; returned %v", err)
 	case <-time.After(100 * time.Millisecond):
 		// expected
 	}
@@ -372,8 +337,8 @@ func TestWorkerPool_RateLimit_MultiLimiterComposition(t *testing.T) {
 	global.SetRate(20000, 20000)
 
 	select {
-	case <-done:
-		t.Fatal("multi limiter should still be blocked (per-dl not satisfied)")
+	case err := <-done:
+		t.Fatalf("multi limiter should still be blocked (per-dl not satisfied); returned %v", err)
 	case <-time.After(100 * time.Millisecond):
 		// expected
 	}
@@ -388,5 +353,59 @@ func TestWorkerPool_RateLimit_MultiLimiterComposition(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("multi limiter waiter was not woken when all limiters satisfied")
+	}
+}
+
+func TestRateLimitChangesSurviveWorkerRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override bool
+		rate     int64
+	}{
+		{"explicit", true, 4096},
+		{"unlimited", true, 0},
+		{"cleared", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ch := make(chan types.DownloadEvent, 2)
+				pool := New(ch, 1)
+				defer pool.GracefulShutdown()
+				const id = "rate-retry"
+				pool.SetDefaultDownloadRateLimit(1024)
+				// Change the rate while this attempt still owns the active slot.
+				gate := func() {
+					if tc.override {
+						pool.SetDownloadRateLimit(id, tc.rate)
+					} else {
+						pool.ClearDownloadRateLimit(id)
+					}
+				}
+				pool.workerDoneGate.Store(&gate)
+				if !pool.Add(types.DownloadRecord{
+					ID: id, Filename: "invalid\x00.bin", ProgressState: progress.New(id, 0),
+					RateLimit: 512, RateLimitSet: !tc.override,
+				}) {
+					t.Fatal("admission refused")
+				}
+				synctest.Wait()
+				event := <-ch
+				want := tc.rate
+				if !tc.override {
+					want = 1024
+				}
+				if event.Type != types.EventQueued || event.RateLimit != want || event.RateLimitSet != tc.override {
+					t.Fatalf("retry event: rate=%d explicit=%v type=%v", event.RateLimit, event.RateLimitSet, event.Type)
+				}
+				pool.SetDefaultDownloadRateLimit(8192)
+				if !tc.override {
+					want = 8192
+				}
+				status := pool.GetStatus(id)
+				if status == nil || status.RateLimit != want || status.RateLimitSet != tc.override || pool.downloadLimiters[id].Rate() != want {
+					t.Fatalf("retry after default update: %+v, want rate=%d explicit=%v", status, want, tc.override)
+				}
+			})
+		})
 	}
 }

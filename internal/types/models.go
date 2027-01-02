@@ -3,6 +3,7 @@ package types
 import (
 	"encoding/binary"
 	"fmt"
+	"time"
 )
 
 // Task represents a byte range to download.
@@ -30,9 +31,43 @@ func (t *Task) GobDecode(data []byte) error {
 	return nil
 }
 
+// Interrupted distinguishes crash recovery from a deliberate pause. Reusing
+// partial bytes after a crash requires an explicit resume.
+const Interrupted = "interrupted"
+
+// HTTPValidator retains the original metadata and the selected strong
+// validator, if any, for one source URL.
+type HTTPValidator struct {
+	ETag         string
+	LastModified string
+	IfRange      string
+}
+
+// SourceValidators is populated before dispatch and read-only for workers.
+type SourceValidators map[string]HTTPValidator
+
+// Pin preserves the first validator across retries and renewed probes.
+func (v *SourceValidators) Pin(url string, validator HTTPValidator) {
+	if validator == (HTTPValidator{}) {
+		return
+	}
+	if *v == nil {
+		*v = make(SourceValidators)
+	}
+	if _, exists := (*v)[url]; !exists {
+		(*v)[url] = validator
+	}
+}
+
 // DownloadRecord is the canonical representation of a download's static configuration,
 // persistent state, and runtime options. It replaces DownloadState, DownloadEntry, and DownloadConfig.
 type DownloadRecord struct {
+	Artifact            ArtifactPolicy `json:"artifact,omitzero"`
+	ErrorCode           string         `json:"error_code,omitempty"`
+	CategoryMoveError   string         `json:"category_move_error,omitempty"`
+	PendingCategoryMove string         `json:"pending_category_move,omitempty"`
+	CategoryAssigned    bool           `json:"category_assigned,omitempty"`
+	CategoryOverride    *string        `json:"category_override,omitempty"`
 	// Identity & Core Info
 	ID         string `json:"id"`
 	URLHash    string `json:"url_hash"`
@@ -62,21 +97,33 @@ type DownloadRecord struct {
 	FileHash        string `json:"file_hash,omitempty"`
 
 	// Configuration Options (Persistent)
-	Mirrors      []string `json:"mirrors,omitempty"`
-	RateLimit    int64    `json:"rate_limit,omitempty"`
-	RateLimitSet bool     `json:"rate_limit_set,omitempty"`
-	Workers      int      `json:"workers,omitempty"`
-	MinChunkSize int64    `json:"min_chunk_size,omitempty"`
+	Validators   SourceValidators `json:"-"`
+	Mirrors      []string         `json:"mirrors,omitempty"`
+	RateLimit    int64            `json:"rate_limit,omitempty"`
+	RateLimitSet bool             `json:"rate_limit_set,omitempty"`
+	Workers      int              `json:"workers,omitempty"`
+	MinChunkSize int64            `json:"min_chunk_size,omitempty"`
 
-	// Runtime / Transient Configuration (Not persisted)
-	IsResume           bool                 `json:"-" gob:"-"`
-	ProgressCh         chan<- DownloadEvent `json:"-" gob:"-"`
-	ProgressState      interface{}          `json:"-" gob:"-"` // typically *progress.DownloadProgress
-	Runtime            *RuntimeConfig       `json:"-" gob:"-"`
-	Headers            map[string]string    `json:"-" gob:"-"`
-	Limiter            ByteLimiter          `json:"-" gob:"-"`
-	IsExplicitCategory bool                 `json:"-" gob:"-"`
-	SupportsRange      bool                 `json:"-" gob:"-"`
+	// Execution & Throttle State (Transient across retries)
+	ThrottleEpisodeStart time.Time `json:"-"`
+
+	// Runtime / Transient Configuration. The store controls persistence with
+	// explicit projections because encoding/gob ignores struct tags. Headers are
+	// retained only in per-download detail state for authenticated resumes.
+	IsResume           bool                 `json:"-"`
+	ProgressCh         chan<- DownloadEvent `json:"-"`
+	ProgressState      interface{}          `json:"-"` // typically *progress.DownloadProgress
+	Runtime            *RuntimeConfig       `json:"-"`
+	Headers            map[string]string    `json:"-"`
+	Limiter            ByteLimiter          `json:"-"`
+	IsExplicitCategory bool                 `json:"-"`
+	SupportsRange      bool                 `json:"-"`
+}
+
+// IsRecoveryCheckpoint identifies a live or fully synced crash snapshot.
+// A later network error can replace the history entry's interruption code.
+func (r *DownloadRecord) IsRecoveryCheckpoint() bool {
+	return r != nil && (r.Status == "downloading" || r.Status == "verifying")
 }
 
 // MasterList holds all tracked downloads.
@@ -84,25 +131,40 @@ type MasterList struct {
 	Downloads []DownloadRecord `json:"downloads"`
 }
 
+const (
+	PhaseRemovalCleanup = "removal_cleanup"
+	PhasePurgeCleanup   = "purge_cleanup"
+)
+
 // DownloadStatus is the transient view returned to the TUI and API clients.
 type DownloadStatus struct {
-	ID           string  `json:"id"`
-	URL          string  `json:"url"`
-	Filename     string  `json:"filename"`
-	DestPath     string  `json:"dest_path,omitempty"`
-	TotalSize    int64   `json:"total_size"`
-	Downloaded   int64   `json:"downloaded"`
-	Progress     float64 `json:"progress"`
-	Speed        float64 `json:"speed"`
-	Status       string  `json:"status"`
-	Error        string  `json:"error,omitempty"`
-	ETA          int64   `json:"eta"`
-	Connections  int     `json:"connections"`
-	AddedAt      int64   `json:"added_at"`
-	TimeTaken    int64   `json:"time_taken"`
-	AvgSpeed     float64 `json:"avg_speed"`
-	RateLimit    int64   `json:"rate_limit,omitempty"`
-	RateLimitSet bool    `json:"rate_limit_set,omitempty"`
+	Phase            string         `json:"phase,omitempty"`
+	MaxConnections   int            `json:"max_connections,omitempty"`
+	Artifact         ArtifactPolicy `json:"artifact,omitzero"`
+	ErrorCode        string         `json:"error_code,omitempty"`
+	Processing       bool           `json:"processing,omitempty"`
+	Processed        bool           `json:"processed,omitempty"`
+	HookError        string         `json:"hook_error,omitempty"`
+	Moving           bool           `json:"moving,omitempty"`
+	FileMissing      bool           `json:"file_missing,omitempty"`
+	CategoryOverride *string        `json:"category_override,omitempty"`
+	ID               string         `json:"id"`
+	URL              string         `json:"url"`
+	Filename         string         `json:"filename"`
+	DestPath         string         `json:"dest_path,omitempty"`
+	TotalSize        int64          `json:"total_size"`
+	Downloaded       int64          `json:"downloaded"`
+	Progress         float64        `json:"progress"`
+	Speed            float64        `json:"speed"`
+	Status           string         `json:"status"`
+	Error            string         `json:"error,omitempty"`
+	ETA              int64          `json:"eta"`
+	Connections      int            `json:"connections"`
+	AddedAt          int64          `json:"added_at"`
+	TimeTaken        int64          `json:"time_taken"`
+	AvgSpeed         float64        `json:"avg_speed"`
+	RateLimit        int64          `json:"rate_limit,omitempty"`
+	RateLimitSet     bool           `json:"rate_limit_set,omitempty"`
 }
 
 // CancelResult carries enough metadata for callers to emit lifecycle events
