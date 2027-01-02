@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -88,5 +89,49 @@ func TestHandleClipboardPaste_CancelCurlThenStandardFlow(t *testing.T) {
 
 	if m3.pendingHeaders != nil {
 		t.Fatalf("expected headers to be cleared, got %v", m3.pendingHeaders)
+	}
+}
+
+func TestSubmitClipboardDownload(t *testing.T) {
+	const imported = "https://example.org/it's.zip,https://other.example/file"
+	const command = `curl "` + imported + `" -H 'Cookie: session=test'`
+	for _, tt := range []struct {
+		name, paste, edit string
+		wantURL           string
+		wantMirrors       []string
+		wantCookie        string
+	}{
+		{"quoted curl URL", command, "", imported, nil, "session=test"},
+		{"same origin edit", command, "https://example.org:443/new", "https://example.org:443/new", nil, "session=test"},
+		{"different origin edit", command, "https://other.example/file", "https://other.example/file", nil, ""},
+		{"manual mirrors", "https://example.org/file,https://other.example/file", "", "https://example.org/file", []string{"https://other.example/file"}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			m := RootModel{
+				inputs:   newInputModels(),
+				Settings: config.DefaultSettings(),
+				list:     NewDownloadList(80, 20),
+				Service: &updateMockService{addFunc: func(url, _, _ string, mirrors []string, headers map[string]string, _ bool, _ int, _ int64) (string, error) {
+					called = true
+					if url != tt.wantURL || !slices.Equal(mirrors, tt.wantMirrors) || headers["Cookie"] != tt.wantCookie {
+						t.Errorf("submitted URL %q, mirrors %q, cookie %q", url, mirrors, headers["Cookie"])
+					}
+					return "test-id", nil
+				}},
+			}
+			updated, _ := m.handleClipboardPaste(tt.paste)
+			m = updated.(RootModel)
+			if m.hideMirrors {
+				m.inputs[1].SetValue("https://hidden.example/file")
+			}
+			if tt.edit != "" {
+				m.inputs[0].SetValue(tt.edit)
+			}
+			m.submitInputForm()
+			if !called {
+				t.Fatal("expected a download submission")
+			}
+		})
 	}
 }

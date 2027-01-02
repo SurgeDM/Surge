@@ -429,6 +429,9 @@ func (m RootModel) handleClipboardPaste(text string) (tea.Model, tea.Cmd) {
 
 	m.pendingHeaders = headers
 	m.hideMirrors = isCurl
+	if isCurl {
+		m.pendingURL = url
+	}
 	m.state = InputState
 	m.focusedInput = 0
 	m.inputs[0].Focus()
