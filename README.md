@@ -9,6 +9,7 @@
 [![License](https://img.shields.io/badge/License-MIT-grey.svg?style=flat-square)](LICENSE)
 [![BuyMeACoffee](https://raw.githubusercontent.com/pachadotdev/buymeacoffee-badges/main/bmc-violet.svg)](https://www.buymeacoffee.com/surge.downloader)
 [![Stars](https://img.shields.io/github/stars/SurgeDM/Surge?style=social)](https://github.com/SurgeDM/Surge/stargazers)
+[![Surge on The Terminal Index](https://cli.masoko.net/badge/surge.svg)](https://cli.masoko.net/tools/surge/)
 
 [Documentation](docs/README.md) • [Installation](#installation) • [Usage](#usage) • [Themes](docs/guides/customize-surge.md) • [Fonts](docs/guides/customize-surge.md) • [Benchmarks](#benchmarks) • [Extension](#browser-extension) • [Settings](docs/SETTINGS.md) • [CLI Reference](docs/reference/cli.md)
 
