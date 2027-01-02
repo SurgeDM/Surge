@@ -148,8 +148,7 @@ func readCSVURLs(r io.Reader, addURL func(string)) error {
 		fileLine, _ := reader.FieldPos(0)
 		line := fileLine + skipped
 		isQuoted := func(i int) bool {
-			fieldLine, column := reader.FieldPos(i)
-			return lines[fieldLine-1][column-1] == '"'
+			return isQuotedCSV(reader, lines, i)
 		}
 
 		// A quoted "#2" is a value, not a comment.
@@ -298,8 +297,8 @@ func firstSeparatedURL(data []byte, lines [][]byte, comma rune) int {
 		if err != nil {
 			return 0
 		}
-		line, column := reader.FieldPos(0)
-		quoted := lines[line-1][column-1] == '"'
+		line, _ := reader.FieldPos(0)
+		quoted := isQuotedCSV(reader, lines, 0)
 		if !quoted && strings.HasPrefix(strings.TrimSpace(record[0]), "#") {
 			continue
 		}
@@ -307,6 +306,13 @@ func firstSeparatedURL(data []byte, lines [][]byte, comma rune) int {
 			return line
 		}
 	}
+}
+
+// isQuotedCSV reports whether a field of the last record was quoted. An empty
+// field can start at the very end of its line.
+func isQuotedCSV(reader *csv.Reader, lines [][]byte, field int) bool {
+	line, column := reader.FieldPos(field)
+	return bytes.HasPrefix(lines[line-1][min(column-1, len(lines[line-1])):], []byte{'"'})
 }
 
 func isBlankCSV(fields []string) bool {
