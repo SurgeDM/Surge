@@ -27,6 +27,7 @@ type ConcurrentDownloader struct {
 	ProgressChan      chan<- types.DownloadEvent // Channel for events (start/complete/error)
 	ID                string                     // Download ID
 	State             *progress.DownloadProgress // Shared state for TUI polling
+	recovering        bool                       // preserve crash-recovery safeguards in pause and retry snapshots
 	activeTasks       map[int]*ActiveTask
 	activeMu          sync.Mutex
 	URL               string // For pause/resume
@@ -302,6 +303,7 @@ func (d *ConcurrentDownloader) Download(ctx context.Context, rawurl string, cand
 		return fmt.Errorf("load download checkpoint: %w", err)
 	}
 	isResume := savedState != nil && len(savedState.Tasks) > 0
+	d.recovering = isResume && savedState.IsRecoveryCheckpoint()
 	if isResume && (savedState.DestPath != destPath || savedState.TotalSize != fileSize) {
 		return errors.New("download checkpoint does not match destination or file size")
 	}
@@ -828,6 +830,11 @@ func (d *ConcurrentDownloader) saveStateSnapshot(outFile *os.File, destPath stri
 	totalElapsed := d.State.FinalizePauseSession(computedDownloaded)
 
 	s := d.resumeRecord(destPath, fileSize, computedDownloaded, remainingTasks, candidateMirrors, totalElapsed)
+	// A worker failure replaces the periodic detail and clears the history
+	// error code. The saved ranges must still require a probe on every retry.
+	if d.recovering {
+		s.Status = "downloading"
+	}
 	s.ChunkBitmap = bitmap
 	s.ActualChunkSize = chunkSize
 

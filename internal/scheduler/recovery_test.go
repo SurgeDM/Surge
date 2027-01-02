@@ -71,7 +71,6 @@ func TestInterruptedTransferProbesBeforeChoosingStrategy(t *testing.T) {
 				cfg.Tasks = []types.Task{{Offset: 4, Length: size - 4}}
 			}
 			if tt.rejectWorker {
-				cfg.ErrorCode = ""
 				cfg.Status = "downloading"
 				cfg.Downloaded = 4
 				testutil.SeedMasterList(t, types.DownloadRecord{ID: cfg.ID, URL: cfg.URL, DestPath: dest, Status: "error"})
@@ -81,14 +80,32 @@ func TestInterruptedTransferProbesBeforeChoosingStrategy(t *testing.T) {
 				if err := os.Truncate(path, size); err != nil {
 					t.Fatal(err)
 				}
+
+				// A failed attempt replaces the history error code. Rebuild
+				// the second request from the actual detail left by the worker.
+				for attempt := 1; attempt <= 2; attempt++ {
+					before := ranges.Load()
+					if err := RunDownload(t.Context(), &cfg); !errors.Is(err, types.ErrRangeUnsupported) || ranges.Load() == before {
+						t.Fatalf("attempt %d: expected worker rejection, got %v", attempt, err)
+					}
+					saved, err := store.LoadStateByID(cfg.ID)
+					if err != nil || saved == nil || !saved.IsRecoveryCheckpoint() || len(saved.Tasks) == 0 || saved.Downloaded != 4 {
+						t.Fatalf("attempt %d lost the recovery marker or saved ranges: %v", attempt, err)
+					}
+					data, err := testutil.ReadFileChunk(path, 0, 4)
+					if err != nil || string(data) != "keep" {
+						t.Fatalf("attempt %d damaged saved bytes: %v", attempt, err)
+					}
+					cfg.Status, cfg.ErrorCode = saved.Status, ""
+					cfg.Tasks = saved.Tasks
+					cfg.ProgressState = progress.New(cfg.ID, size)
+				}
+				return
 			}
 			err := RunDownload(context.Background(), &cfg)
 			if tt.partial {
 				if err == nil {
 					t.Fatal("reused partial download with incompatible source")
-				}
-				if tt.rejectWorker && ranges.Load() == 0 {
-					t.Fatal("expected a worker request after the retry probe")
 				}
 				if got, readErr := os.ReadFile(path); readErr != nil || len(got) < 4 || string(got[:4]) != "keep" {
 					t.Fatalf("lost working file: %v", readErr)
