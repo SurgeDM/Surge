@@ -1596,3 +1596,17 @@ func TestUpdate_TerminalEventsClearTransferTransitions(t *testing.T) {
 		})
 	}
 }
+
+func TestPasteAcceptsMixedCaseURLScheme(t *testing.T) {
+	for text, want := range map[string]string{
+		"HTTPS://example.com/file.zip": "HTTPS://example.com/file.zip",
+		"ftp://example.com/file.zip":   "",
+		"abc":                          "",
+	} {
+		m := InitialRootModel(0, "test", nil, nil, config.DefaultSettings(), false)
+		updated, _ := m.handleClipboardPaste(text)
+		if got := updated.(RootModel).inputs[0].Value(); got != want {
+			t.Errorf("paste %q filled %q, want %q", text, got, want)
+		}
+	}
+}

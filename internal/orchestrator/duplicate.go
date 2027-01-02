@@ -22,13 +22,13 @@ type DuplicateResult struct {
 // responsibility. This separation is required so that headless mode can always
 // distinguish duplicates from new downloads, even when WarnOnDuplicate is off.
 func CheckForDuplicate(url string, activeDownloads func() map[string]*types.DownloadRecord) *DuplicateResult {
-	normalizedInputURL := strings.TrimRight(url, "/")
+	normalizedInputURL := comparableURL(url)
 
 	// Check active downloads
 	if activeDownloads != nil {
 		active := activeDownloads()
 		for _, d := range active {
-			normalizedExistingURL := strings.TrimRight(d.URL, "/")
+			normalizedExistingURL := comparableURL(d.URL)
 			if normalizedExistingURL == normalizedInputURL {
 				isActive := false
 				if d.ProgressState != nil && !progress.CfgProgress(d).Done.Load() {
@@ -55,4 +55,14 @@ func CheckForDuplicate(url string, activeDownloads func() map[string]*types.Down
 	}
 
 	return nil
+}
+
+// comparableURL ignores trailing slashes and the case of the scheme. The rest
+// of a URL can be case-sensitive.
+func comparableURL(url string) string {
+	url = strings.TrimRight(url, "/")
+	if scheme, rest, ok := strings.Cut(url, "://"); ok {
+		return strings.ToLower(scheme) + "://" + rest
+	}
+	return url
 }

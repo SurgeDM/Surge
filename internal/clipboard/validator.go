@@ -14,13 +14,9 @@ func ExtractURL(text string) string {
 		return ""
 	}
 
-	// Must start with http:// or https://
-	if !strings.HasPrefix(text, "http://") && !strings.HasPrefix(text, "https://") {
-		return ""
-	}
-
 	parsed, err := url.Parse(text)
-	if err != nil || parsed.Host == "" {
+	// url.Parse lower-cases the scheme, so HTTPS:// is accepted too.
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return ""
 	}
 
