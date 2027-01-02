@@ -13,6 +13,7 @@ import (
 
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/orchestrator"
+	"github.com/SurgeDM/Surge/internal/progress"
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/testutil"
@@ -786,6 +787,15 @@ func TestLiveStatusKeepsReceivedBytes(t *testing.T) {
 	got := liveDownloadStatus(types.DownloadRecord{ID: "job"}, &types.DownloadStatus{Status: "downloading", ReceivedBytes: true})
 	if !got.ReceivedBytes {
 		t.Fatal("list snapshot lost the transfer flag")
+	}
+
+	// Bytes that arrive after the scheduler status was read count too.
+	state := progress.New("job", 100)
+	state.Bytes.Downloaded.Store(40)
+	state.Bytes.VerifiedProgress.Store(40)
+	got = liveDownloadStatus(types.DownloadRecord{ID: "job", ProgressState: state}, &types.DownloadStatus{Status: "downloading"})
+	if got.Downloaded != 40 || !got.ReceivedBytes {
+		t.Fatalf("downloaded = %d, received = %t", got.Downloaded, got.ReceivedBytes)
 	}
 }
 

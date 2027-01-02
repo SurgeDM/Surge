@@ -264,6 +264,7 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		// A retry overwrites the file from byte zero, including after range fallback.
 		if d.State.Bytes.VerifiedProgress.Load() > 0 {
 			d.State.ResetCoverage()
+			d.State.SyncSessionStart()
 		}
 		progressReader := newProgressReader(reader, d.State, types.WorkerBatchSize, types.WorkerBatchInterval)
 		written, err = io.CopyBuffer(outFile, progressReader, buf)

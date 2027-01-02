@@ -482,6 +482,8 @@ func liveDownloadStatus(cfg types.DownloadRecord, current *types.DownloadStatus)
 	downloaded, totalSize, _, sessionElapsed, connections, sessionStart := cp.GetProgress()
 	status.TotalSize = totalSize
 	status.Downloaded = downloaded
+	// Use the same reading as Downloaded, or the two could disagree.
+	status.ReceivedBytes = downloaded > sessionStart
 	if dp := cp.GetDestPath(); dp != "" {
 		status.DestPath = dp
 	}

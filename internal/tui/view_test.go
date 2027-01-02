@@ -108,6 +108,7 @@ func TestRenderHeaderBox_CompactLocalModeStaysEmptyWhenServerDisabled(t *testing
 }
 
 func TestStatusSnapshotDistinguishesConnectingFromTransferHistory(t *testing.T) {
+	InitializeTUI()
 	for _, tc := range []struct {
 		status types.DownloadStatus
 		want   string

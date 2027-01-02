@@ -327,6 +327,7 @@ func TestSingleDownloader_RetryAfterRangeFallback(t *testing.T) {
 			w.Header().Set("Content-Length", "1024")
 			_, _ = w.Write(make([]byte, prefix))
 		}))
+		state.SyncSessionStart() // Resume starts the session at the saved count.
 		d := NewSingleDownloader(state.ID, nil, state, &types.RuntimeConfig{})
 		err := d.Download(t.Context(), server.URL, dest, size, "retry.bin")
 		server.Close()
@@ -334,7 +335,10 @@ func TestSingleDownloader_RetryAfterRangeFallback(t *testing.T) {
 			t.Fatalf("after %d bytes: got %v, want unexpected EOF", prefix, err)
 		}
 
-		downloaded, _, _, _, _, _ := state.GetProgress()
+		downloaded, _, _, _, _, sessionStart := state.GetProgress()
+		if sessionStart != 0 {
+			t.Fatalf("after %d bytes: session starts at %d, want 0", prefix, sessionStart)
+		}
 		event := types.DownloadEvent{Downloaded: downloaded}
 		state.Bitmap.FillChunkSnapshot(&event)
 		if downloaded != int64(prefix) || event.Downloaded != downloaded {
