@@ -152,7 +152,8 @@ func readCSVURLs(r io.Reader, addURL func(string)) error {
 			return lines[fieldLine-1][column-1] == '"'
 		}
 
-		hash := strings.HasPrefix(strings.TrimSpace(record[0]), "#")
+		// A quoted "#2" is a value, not a comment.
+		hash := strings.HasPrefix(strings.TrimSpace(record[0]), "#") && !isQuoted(0)
 		if hash && len(header) <= 1 {
 			continue // an indented comment
 		}
@@ -297,12 +298,12 @@ func firstSeparatedURL(data []byte, lines [][]byte, comma rune) int {
 		if err != nil {
 			return 0
 		}
-		if strings.HasPrefix(strings.TrimSpace(record[0]), "#") {
+		line, column := reader.FieldPos(0)
+		quoted := lines[line-1][column-1] == '"'
+		if !quoted && strings.HasPrefix(strings.TrimSpace(record[0]), "#") {
 			continue
 		}
-		line, column := reader.FieldPos(0)
-		quoted := len(record) > 1 && hasHTTPScheme(record[0]) && lines[line-1][column-1] == '"'
-		if quoted || slices.ContainsFunc(record[1:], hasHTTPScheme) {
+		if (quoted && len(record) > 1 && hasHTTPScheme(record[0])) || slices.ContainsFunc(record[1:], hasHTTPScheme) {
 			return line
 		}
 	}

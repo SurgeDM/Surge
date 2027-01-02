@@ -58,6 +58,8 @@ func TestReadURLsFromFileStructuredFormats(t *testing.T) {
 		{name: "later comma before URL in semicolon file", file: "u.csv", body: "one;" + a + "\ntwo;" + b + ",https://e.com/c\n", want: []string{a, b + ",https://e.com/c"}},
 		{name: "two possible delimiters", file: "u.csv", body: "# list\none;" + a + "," + b + "\n", wantErr: "line 2"},
 		{name: "empty tab column", file: "u.csv", body: "name\turl\tmirror\n\t" + a + "\t" + b + "\n", want: []string{a}},
+		{name: "quoted number sign", file: "u.csv", body: "\"#1\"," + a + "\n\"#2\"," + b + "\n", want: []string{a, b}},
+		{name: "quoted number sign with semicolons", file: "u.csv", body: "\"#1\";" + a + "\n \"#2\";" + b + "\n", want: []string{a, b}},
 		{name: "only comments", file: "u.csv", body: "# a\n# b", wantErr: "no valid URLs"},
 
 		{name: "URL and list", file: "u.json", body: `{"url":"https://e.com/page","downloads":["` + a + `","` + b + `"]}`, want: []string{"https://e.com/page", a, b}},
