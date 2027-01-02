@@ -240,6 +240,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 
 	case types.EventStarted:
 		if d := m.FindDownloadByID(msg.DownloadID); d != nil {
+			d.phase = ""
 			d.done = false
 			d.err = nil
 			d.Filename = msg.Filename
@@ -386,6 +387,7 @@ func (m RootModel) handleDownloadEvent(msg types.DownloadEvent) (tea.Model, tea.
 			d.started = false
 			d.Speed = 0
 			d.Connections = 0
+			d.phase = ""
 			d.done = false
 			d.err = nil
 			d.paused = false

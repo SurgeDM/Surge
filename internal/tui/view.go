@@ -10,6 +10,7 @@ import (
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/tui/colors"
 	"github.com/SurgeDM/Surge/internal/tui/components"
+	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 
 	"charm.land/bubbles/v2/textinput"
@@ -793,6 +794,9 @@ func renderFocusedDetails(d *DownloadModel, w int, spinnerView string) string {
 		etaStr = "--"
 	} else if d.paused {
 		speedStr = "Paused"
+		if d.phase == types.Interrupted {
+			speedStr = "Interrupted"
+		}
 		if d.RateLimitSet && d.RateLimit > 0 {
 			speedStr += fmt.Sprintf(" (Limit: %s)", utils.FormatRateLimitDisplay(d.RateLimit))
 		}

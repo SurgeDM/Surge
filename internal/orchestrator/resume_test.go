@@ -290,3 +290,46 @@ func TestBuildResumeConfig_RestoresPersistedHeaders(t *testing.T) {
 		t.Fatalf("resumed headers alias saved state: %q", cfg.Headers["Cookie"])
 	}
 }
+
+func TestBuildResumeConfigInterrupted(t *testing.T) {
+	entry := &types.DownloadRecord{
+		ID: "job", URL: "https://example.org/file", DestPath: filepath.Join(t.TempDir(), "file"),
+		Status: "paused", ErrorCode: types.Interrupted, TotalSize: 100, Workers: 4,
+	}
+	snapshot := &types.DownloadRecord{
+		ID: entry.ID, URL: entry.URL, DestPath: entry.DestPath, TotalSize: 100, Downloaded: 65,
+		Status: "downloading", Elapsed: int64(7 * time.Second),
+		Tasks: []types.Task{{Offset: 10, Length: 5}, {Offset: 70, Length: 30}},
+	}
+	cfg := buildResumeConfig(entry.ID, "", entry, snapshot, config.DefaultSettings())
+	if cfg.ErrorCode != types.Interrupted || cfg.Status != snapshot.Status || !cfg.SupportsRange ||
+		len(cfg.Tasks) != 2 || cfg.Runtime.Workers != 4 || cfg.DestPath != entry.DestPath {
+		t.Fatalf("incorrect resume configuration: %+v", cfg)
+	}
+	state := progress.CfgProgress(&cfg)
+	got, total, elapsed, _, _, _ := state.GetProgress()
+	if got != 65 || total != 100 || elapsed < 7*time.Second {
+		t.Fatalf("recovered %d/%d in %s", got, total, elapsed)
+	}
+}
+
+func TestRecoveryAfterTransientError(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(dest+types.IncompleteSuffix, []byte("keep...."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry := &types.DownloadRecord{
+		ID: "job", URL: "https://example.org/file", DestPath: dest, Status: "error", Error: "probe failed", TotalSize: 8,
+	}
+	saved := *entry
+	saved.Status = "downloading"
+	saved.Downloaded = 4
+	saved.Tasks = []types.Task{{Offset: 4, Length: 4}}
+	if err := store.ValidateRecovery(entry, &saved); err != nil {
+		t.Fatalf("transient failure prevented retry: %v", err)
+	}
+	cfg := buildResumeConfig(entry.ID, "", entry, &saved, config.DefaultSettings())
+	if !cfg.IsResume || !cfg.IsRecoveryCheckpoint() || !cfg.SupportsRange || len(cfg.Tasks) != 1 {
+		t.Fatal("failed probe lost range recovery state")
+	}
+}
