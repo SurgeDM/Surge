@@ -238,7 +238,7 @@ func readProbeResponse(resp *http.Response, rawurl, filenameHint string) (*Probe
 	// downloader must fall back to a single sequential stream.
 	switch resp.StatusCode {
 	case http.StatusPartialContent: // 206
-		size, err := transport.ValidateContentRange(resp, 0, 0, 0)
+		size, _, err := transport.ValidateContentRange(resp, 0, 0, 0)
 		if err != nil {
 			return nil, err
 		}

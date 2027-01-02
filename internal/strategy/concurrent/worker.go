@@ -428,8 +428,11 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 		return fmt.Errorf("unexpected status: %d", resp.StatusCode)
 	}
 
+	// Keep StopAt intact so finishTask requeues any unserved suffix.
+	responseEnd := task.Offset + task.Length
 	if resp.StatusCode == http.StatusPartialContent {
-		if _, err := transport.ValidateContentRange(resp, task.Offset, task.Offset+task.Length-1, totalSize); err != nil {
+		_, responseEnd, err = transport.ValidateContentRange(resp, task.Offset, responseEnd-1, totalSize)
+		if err != nil {
 			return err
 		}
 	}
@@ -479,9 +482,8 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 	offset := task.Offset
 	for {
 		// Check if we should stop
-		stopAt := activeTask.StopAt.Load()
+		stopAt := min(activeTask.StopAt.Load(), responseEnd)
 		if offset >= stopAt {
-			// Stealing happened, stop here
 			return nil
 		}
 
@@ -622,9 +624,9 @@ func (d *ConcurrentDownloader) downloadTask(ctx context.Context, rawurl string, 
 		}
 	}
 
-	// Clean io.EOF with offset still short of StopAt is a truncated body,
+	// Clean io.EOF before the expected response boundary is a truncated body,
 	// not success. UnexpectedEOF stays on the read-error path above.
-	stopAt := activeTask.StopAt.Load()
+	stopAt := min(activeTask.StopAt.Load(), responseEnd)
 	if offset < stopAt {
 		return fmt.Errorf("early EOF: read up to %d, expected %d", offset, stopAt)
 	}

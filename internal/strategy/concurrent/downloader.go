@@ -958,7 +958,7 @@ func (d *ConcurrentDownloader) bootstrapMetadata(ctx context.Context, client *ht
 		return 0, fmt.Errorf("concurrent bootstrap requires 206 response, got %d", resp.StatusCode)
 	}
 
-	fileSize, err := transport.ValidateContentRange(resp, 0, 0, 0)
+	fileSize, _, err := transport.ValidateContentRange(resp, 0, 0, 0)
 	if err != nil {
 		return 0, fmt.Errorf("concurrent bootstrap: %w", err)
 	}
