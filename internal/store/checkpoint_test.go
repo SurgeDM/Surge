@@ -66,6 +66,14 @@ func TestRecoverInterruptedDownload(t *testing.T) {
 				if err := atomicWrite(path, detail); err != nil {
 					t.Fatal(err)
 				}
+				// A URL refresh must not repair an invalid checksum.
+				if err := UpdateURL(record.ID, "https://example.org/new"); err == nil {
+					t.Fatal("accepted a corrupt checkpoint during URL replacement")
+				}
+				entry, err := GetDownload(record.ID)
+				if err != nil || entry == nil || entry.URL != record.URL {
+					t.Fatalf("failed replacement changed history: %v", err)
+				}
 				wantStatus, wantBytes = "error", 0
 			case "short file":
 				if err := os.Truncate(working, 1); err != nil {
@@ -106,5 +114,47 @@ func TestRecoverInterruptedDownload(t *testing.T) {
 				t.Fatalf("second startup: %d, %v", n, err)
 			}
 		})
+	}
+}
+
+func TestUpdateURLPreservesInterruptedCheckpoint(t *testing.T) {
+	dir := setupTestDB(t)
+	const replacement = "https://example.org/file?token=fresh"
+	job := types.DownloadRecord{
+		ID: "renew", URL: "https://example.org/file?token=expired", DestPath: filepath.Join(dir, "file"),
+		Status: "downloading", TotalSize: 8,
+	}
+	if err := AddToMasterList(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(job.DestPath+types.IncompleteSuffix, []byte("keep...."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	job.Downloaded = 4
+	job.Tasks = []types.Task{{Offset: 4, Length: 4}}
+	if err := SaveCheckpoint(&job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NormalizeStaleDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateURL(job.ID, replacement); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := GetDownload(job.ID)
+	if err != nil || entry == nil || entry.URL != replacement || entry.URLHash != URLHash(replacement) {
+		t.Fatalf("history URL was not updated: %v", err)
+	}
+	saved, err := LoadStateByID(job.ID)
+	if err != nil || saved == nil || saved.URL != replacement || saved.URLHash != entry.URLHash ||
+		len(saved.Tasks) != 1 || saved.Tasks[0] != job.Tasks[0] {
+		t.Fatalf("replacement lost checkpoint identity or coverage: %v", err)
+	}
+	if err := ValidateRecovery(entry, saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.DestPath += ".other"
+	if err := ValidateRecovery(entry, saved); err == nil {
+		t.Fatal("accepted another destination after URL replacement")
 	}
 }

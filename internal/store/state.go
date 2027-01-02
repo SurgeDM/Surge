@@ -381,6 +381,18 @@ func loadStateByID(dir, id string) (*types.DownloadRecord, error) {
 	if err != nil {
 		return nil, err
 	}
+	detail, err := readDetail(path, id)
+	if err != nil {
+		return nil, err
+	}
+	state := fromPersistedDetail(detail.State)
+	if state != nil && state.ChunkBitmap == nil {
+		state.ChunkBitmap = []byte{}
+	}
+	return state, nil
+}
+
+func readDetail(path, id string) (*DetailState, error) {
 	var detail DetailState
 	if err := loadGob(path, &detail); err != nil {
 		return nil, fmt.Errorf("failed to load detail state: %w", err)
@@ -393,11 +405,7 @@ func loadStateByID(dir, id string) (*types.DownloadRecord, error) {
 			return nil, err
 		}
 	}
-	state := fromPersistedDetail(detail.State)
-	if state != nil && state.ChunkBitmap == nil {
-		state.ChunkBitmap = []byte{}
-	}
-	return state, nil
+	return &detail, nil
 }
 
 func LoadStates(ids []string) (map[string]*types.DownloadRecord, error) {
@@ -855,19 +863,44 @@ func UpdateURL(id string, newURL string) error {
 	if err != nil {
 		return err
 	}
-	found := false
-	for i, e := range list.Downloads {
-		if e.ID == id {
-			list.Downloads[i].URL = newURL
-			list.Downloads[i].URLHash = URLHash(newURL)
-			found = true
-			break
+	for i := range list.Downloads {
+		entry := &list.Downloads[i]
+		if entry.ID != id {
+			continue
 		}
+		path, err := getDetailPath(baseDir, id)
+		if err != nil {
+			return err
+		}
+		detail, err := readDetail(path, id)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		entry.URL, entry.URLHash = newURL, URLHash(newURL)
+		if detail == nil || detail.State == nil {
+			return saveMasterListLocked(list)
+		}
+
+		// Keep the original detail for rollback if the history write fails.
+		updated := *detail
+		next := *detail.State
+		next.URL, next.URLHash = entry.URL, entry.URLHash
+		updated.State = &next
+		if updated.Version == checkpointVersion {
+			updated.Checksum, err = updated.checksum()
+			if err != nil {
+				return err
+			}
+		}
+		if err := atomicWrite(path, updated); err != nil {
+			return err
+		}
+		if err := saveMasterListLocked(list); err != nil {
+			return errors.Join(err, atomicWrite(path, detail))
+		}
+		return nil
 	}
-	if !found {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-	return saveMasterListLocked(list)
+	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
 }
 
 func ListAllDownloads() ([]types.DownloadRecord, error) {
@@ -1033,8 +1066,7 @@ func NormalizeStaleDownloads() (int, error) {
 		}
 		saved, err := loadStateByID(baseDir, entry.ID)
 		// The start event may still be in flight when a helper commits.
-		started := saved != nil && (saved.Status == "downloading" || saved.Status == "verifying")
-		if entry.Status == "queued" && !started && (err == nil || errors.Is(err, os.ErrNotExist)) {
+		if entry.Status == "queued" && !saved.IsRecoveryCheckpoint() && (err == nil || errors.Is(err, os.ErrNotExist)) {
 			continue
 		}
 		entry.Status = "paused"
