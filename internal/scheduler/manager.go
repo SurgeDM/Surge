@@ -106,6 +106,21 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		return cfg.RateLimit, cfg.RateLimitSet
 	}
 
+	// A crash before the first checkpoint leaves no tasks, even on a
+	// range-capable origin. Probe in the scheduled job so Resume stays quick.
+	verifyOnly := cfg.ErrorCode == types.Interrupted && cfg.Status == "verifying"
+	if cfg.ErrorCode == types.Interrupted && !verifyOnly {
+		result, err := probe.ProbeServerWithProxy(ctx, cfg.URL, finalFilename, cfg.Headers, cfg.Runtime)
+		if err != nil {
+			return fmt.Errorf("probe interrupted download: %w", err)
+		}
+		if len(cfg.Tasks) > 0 && (!result.SupportsRange || result.FileSize != cfg.TotalSize) {
+			return errors.New("source size or range support changed, restart the download")
+		}
+		cfg.SupportsRange = result.SupportsRange
+		cfg.TotalSize = result.FileSize
+	}
+
 	// Send download started message
 	if cfg.ProgressCh != nil {
 		rateLimit, rateLimitSet := currentRateLimit()
@@ -142,7 +157,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 	var downloadErr error
 	useConcurrent := cfg.SupportsRange
 
-	if useConcurrent {
+	if !verifyOnly && useConcurrent {
 		utils.Debug("Using concurrent downloader")
 
 		mirrors := append([]string(nil), cfg.Mirrors...)
@@ -186,6 +201,9 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		}
 
 		if shouldFallbackToSingle(downloadErr) {
+			if cfg.ErrorCode == types.Interrupted && len(cfg.Tasks) > 0 {
+				return fmt.Errorf("server rejected recovery ranges, restart the download: %w", downloadErr)
+			}
 			utils.Debug("Concurrent download failed: %v - falling back to single-threaded", downloadErr)
 			useConcurrent = false // Trigger sequential block below
 			if err := resetForSingle(cfg, finalDestPath); err != nil {
@@ -194,7 +212,7 @@ func runDownload(ctx context.Context, cfg *types.DownloadRecord, beforeComplete 
 		}
 	}
 
-	if !useConcurrent {
+	if !verifyOnly && !useConcurrent {
 		// Fallback to single-threaded downloader
 		utils.Debug("Using single-threaded downloader")
 		d := single.NewSingleDownloader(cfg.ID, cfg.ProgressCh, progState, cfg.Runtime)
@@ -309,6 +327,7 @@ func resetForSingle(cfg *types.DownloadRecord, finalDestPath string) error {
 		return fmt.Errorf("load range checkpoint for fallback: %w", err)
 	}
 	if checkpoint != nil {
+		checkpoint.Status = ""
 		checkpoint.Tasks = nil
 		checkpoint.ChunkBitmap = nil
 		checkpoint.ActualChunkSize = 0

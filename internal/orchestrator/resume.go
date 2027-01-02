@@ -97,6 +97,11 @@ func (mgr *LifecycleManager) resumeFromRecords(id string, entry, snapshot *types
 	if entry != nil && entry.Status == "completed" {
 		return types.ErrCompleted
 	}
+	if entry != nil && entry.ErrorCode == types.Interrupted {
+		if err := store.ValidateRecovery(entry, snapshot); err != nil {
+			return err
+		}
+	}
 	outputPath := cmp.Or(config.Resolve[string](settings.General.DefaultDownloadDir), ".")
 	cfg := buildResumeConfig(id, outputPath, entry, snapshot, settings)
 	return mgr.scheduleResume(id, cfg)
@@ -264,6 +269,7 @@ func buildResumeConfig(id, outputPath string, entry *types.DownloadRecord, saved
 		Filename:      identity.Filename,
 		TotalSize:     identity.TotalSize,
 		IsResume:      true,
+		ErrorCode:     identity.ErrorCode,
 		ProgressState: state,
 		Runtime:       runtime,
 		RateLimit:     rateLimit,
@@ -288,6 +294,13 @@ func buildResumeConfig(id, outputPath string, entry *types.DownloadRecord, saved
 			}
 			cfg.Mirrors = append([]string(nil), savedState.Mirrors...)
 			state.SetMirrors(mirrors)
+		}
+	}
+	if identity.ErrorCode == types.Interrupted {
+		cfg.Status = snapshot.Status
+		cfg.TotalSize = cmp.Or(snapshot.TotalSize, identity.TotalSize)
+		if len(snapshot.Mirrors) == 0 {
+			cfg.Mirrors = append([]string(nil), identity.Mirrors...)
 		}
 	}
 	if entry != nil && entry.Artifact != (types.ArtifactPolicy{}) {
