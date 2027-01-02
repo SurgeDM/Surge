@@ -92,21 +92,21 @@ func readActivePort() int {
 func ParseURLArg(arg string) (string, []string) {
 	parts := strings.Split(arg, ",")
 	var urls []string
-	skipped := ""
+	skipped := 0
 	for _, p := range parts {
 		trimmed := strings.TrimSpace(p)
 		if trimmed == "" {
-			skipped += ","
+			skipped++
 			continue
 		}
-		emptySegments := skipped
-		skipped = ""
+		commas := skipped + 1
+		skipped = 0
 		// Only an http(s) URL starts a new mirror. A segment without a
 		// scheme means the comma lived inside the previous URL (e.g. the
 		// "formats=PNG,ITEM TILE,LOG" query in an archive.org compress link),
 		// so glue it back instead of treating it as a separate mirror.
 		if len(urls) > 0 && !startsNewMirror(trimmed) {
-			urls[len(urls)-1] += emptySegments + "," + trimmed
+			urls[len(urls)-1] += strings.Repeat(",", commas) + trimmed
 			continue
 		}
 		urls = append(urls, trimmed)
