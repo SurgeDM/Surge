@@ -204,6 +204,7 @@ func (m RootModel) updateDashboard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if err := m.Service.Resume(d.ID); err != nil {
 					m.addStyledLogEntry(logError, "\u2717 Resume failed: "+err.Error())
 				} else {
+					d.phase = ""
 					d.done = false
 					d.err = nil
 					d.paused = false
