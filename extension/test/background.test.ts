@@ -61,6 +61,25 @@ describe('background auth persistence', () => {
     delete (globalThis as typeof globalThis & { browser?: unknown }).browser;
   });
 
+  it('falls back to browserAction for Firefox toolbar badges', () => {
+    const browserMock = (globalThis as typeof globalThis & { browser: Record<string, unknown> }).browser;
+    delete browserMock.action;
+    const browserAction = {
+      setBadgeText: vi.fn(),
+      setBadgeBackgroundColor: vi.fn(),
+    };
+    browserMock.browserAction = browserAction;
+
+    __test__.syncActiveDownloadBadge([
+      { id: 'active-1', status: 'downloading' },
+    ] as DownloadStatus[]);
+    expect(browserAction.setBadgeText).toHaveBeenLastCalledWith({ text: '1' });
+    expect(browserAction.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: '#2563EB' });
+
+    __test__.syncActiveDownloadBadge([]);
+    expect(browserAction.setBadgeText).toHaveBeenLastCalledWith({ text: '' });
+  });
+
   it('waits for persisted state hydration before continuing', async () => {
     const authToken = createDeferred<Record<string, string>>();
     const serverUrl = createDeferred<Record<string, string>>();
