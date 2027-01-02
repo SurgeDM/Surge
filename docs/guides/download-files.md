@@ -26,6 +26,9 @@ per line from a file, use `--batch`:
 surge add --batch urls.txt
 ```
 
+Batch imports ignore trailing path slashes when checking for duplicates.
+Query strings and fragments remain distinct, including any trailing slashes.
+
 ## Inspect downloads
 
 List downloads with their IDs:
