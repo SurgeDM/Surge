@@ -30,7 +30,7 @@ func TestHandlePause_Normal(t *testing.T) {
 
 	remaining := []types.Task{{Offset: 500, Length: 500}}
 
-	err := downloader.handlePause(destPath, fileSize, remaining, nil)
+	err := downloader.handlePause(nil, destPath, fileSize, remaining, nil)
 	if !errors.Is(err, types.ErrPaused) {
 		t.Fatalf("Expected ErrPaused, got %v", err)
 	}
@@ -51,7 +51,7 @@ func TestHandlePause_PersistsWithoutLifecycleConsumer(t *testing.T) {
 	}
 	remaining := []types.Task{{Offset: 500, Length: 500}}
 
-	if err := download.handlePause(destPath, 1000, remaining, nil); !errors.Is(err, types.ErrPaused) {
+	if err := download.handlePause(nil, destPath, 1000, remaining, nil); !errors.Is(err, types.ErrPaused) {
 		t.Fatalf("handlePause = %v, want ErrPaused", err)
 	}
 	if snapshot := state.TakePendingResumeState(); snapshot == nil {
@@ -81,7 +81,7 @@ func TestHandlePause_UsesLiveRateLimitFromState(t *testing.T) {
 
 	remaining := []types.Task{{Offset: 500, Length: 500}}
 
-	err := downloader.handlePause(destPath, fileSize, remaining, nil)
+	err := downloader.handlePause(nil, destPath, fileSize, remaining, nil)
 	if !errors.Is(err, types.ErrPaused) {
 		t.Fatalf("Expected ErrPaused, got %v", err)
 	}
@@ -289,7 +289,7 @@ func TestSaveStateSnapshot_PersistsReturnedAndStolenRangesOnce(t *testing.T) {
 		t.Fatalf("worker received a task after dispatch stopped: %+v", task)
 	}
 
-	err := downloader.saveStateSnapshot(destPath, fileSize, queue.DrainRemaining(), nil, false)
+	err := downloader.saveStateSnapshot(nil, destPath, fileSize, queue.DrainRemaining(), nil, false)
 	if err != nil {
 		t.Fatalf("saveStateSnapshot failed: %v", err)
 	}

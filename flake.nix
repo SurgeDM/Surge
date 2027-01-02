@@ -39,10 +39,19 @@
         {
           options.programs.surge = {
             enable = lib.mkEnableOption "Surge download manager";
+            package = lib.mkOption {
+              type = lib.types.package;
+              description = "The Surge package to install.";
+              default =
+                if pkgs ? surge-downloader && lib.versionAtLeast (lib.getVersion pkgs.surge-downloader) "0.12.3"
+                then pkgs.surge-downloader
+                else pkgs.callPackage ./package.nix { };
+              defaultText = lib.literalMD "`pkgs.surge-downloader` (0.12.3 or newer), or the compatibility package.";
+            };
             systemd.enable = lib.mkEnableOption "legacy system service";
           };
           config = lib.mkIf config.programs.surge.enable {
-            environment.systemPackages = [ (pkgs.callPackage ./package.nix { }) ];
+            environment.systemPackages = [ config.programs.surge.package ];
             assertions = [
               {
                 assertion = !config.programs.surge.systemd.enable;

@@ -3,7 +3,6 @@ package selfupdate
 
 import (
 	"archive/tar"
-	"archive/zip"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -16,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/SurgeDM/Surge/internal/version"
 )
@@ -46,27 +46,12 @@ func Update(ctx context.Context, opts Options) (*version.UpdateInfo, error) {
 		opts.GOARCH = runtime.GOARCH
 	}
 	if opts.GOOS == "windows" {
-		return nil, fmt.Errorf("%w: Windows cannot replace a running executable yet", ErrUnsupportedPlatform)
+		return nil, fmt.Errorf("%w: use Windows Setup to update", ErrUnsupportedPlatform)
 	}
 
-	updater := opts.VersionUpdater
-	if updater == nil {
-		updater = version.New()
-	}
-
-	release, err := updater.LatestRelease()
+	release, info, err := latestUpdate(opts)
 	if err != nil {
-		return nil, err
-	}
-
-	info := &version.UpdateInfo{
-		CurrentVersion:  opts.CurrentVersion,
-		LatestVersion:   release.TagName,
-		ReleaseURL:      release.HTMLURL,
-		UpdateAvailable: isUpdateAvailable(release.TagName, opts.CurrentVersion),
-	}
-	if !info.UpdateAvailable {
-		return info, ErrNoUpdate
+		return info, err
 	}
 
 	asset, ok := selectReleaseAsset(release.Assets, opts.GOOS, opts.GOARCH)
@@ -78,10 +63,7 @@ func Update(ctx context.Context, opts Options) (*version.UpdateInfo, error) {
 		return info, fmt.Errorf("release is missing %s", checksumsAssetName)
 	}
 
-	client := opts.Client
-	if client == nil {
-		client = &http.Client{Timeout: version.RequestTimeout}
-	}
+	client := opts.assetClient(ctx)
 
 	tmpDir, err := os.MkdirTemp("", "surge-update-*")
 	if err != nil {
@@ -104,11 +86,6 @@ func Update(ctx context.Context, opts Options) (*version.UpdateInfo, error) {
 		return info, err
 	}
 
-	binaryPath := filepath.Join(tmpDir, binaryName(opts.GOOS))
-	if err := extractBinary(archivePath, binaryName(opts.GOOS), binaryPath); err != nil {
-		return info, err
-	}
-
 	target := opts.ExecutablePath
 	if target == "" {
 		target, err = os.Executable()
@@ -116,15 +93,32 @@ func Update(ctx context.Context, opts Options) (*version.UpdateInfo, error) {
 			return info, err
 		}
 	}
-	if err := installBinary(binaryPath, target); err != nil {
+	if err := installArchive(archivePath, target); err != nil {
 		return info, err
 	}
 
 	return info, nil
 }
 
-func isUpdateAvailable(latest, current string) bool {
-	return version.IsNewerVersion(latest, current)
+func latestUpdate(opts Options) (*version.GitHubRelease, *version.UpdateInfo, error) {
+	updater := opts.VersionUpdater
+	if updater == nil {
+		updater = version.New()
+	}
+	release, err := updater.LatestRelease()
+	if err != nil {
+		return nil, nil, err
+	}
+	info := &version.UpdateInfo{
+		CurrentVersion:  opts.CurrentVersion,
+		LatestVersion:   release.TagName,
+		ReleaseURL:      release.HTMLURL,
+		UpdateAvailable: version.IsNewerVersion(release.TagName, opts.CurrentVersion),
+	}
+	if !info.UpdateAvailable {
+		return release, info, ErrNoUpdate
+	}
+	return release, info, nil
 }
 
 func safeAssetFileName(name string) string {
@@ -136,15 +130,11 @@ func safeAssetFileName(name string) string {
 }
 
 func selectReleaseAsset(assets []version.GitHubAsset, goos, goarch string) (version.GitHubAsset, bool) {
-	wantExt := ".tar.gz"
-	if goos == "windows" {
-		wantExt = ".zip"
-	}
 	for _, asset := range assets {
 		name := strings.ToLower(asset.Name)
 		if strings.Contains(name, strings.ToLower(goos)) &&
-			assetNameHasArchToken(name, goarch) &&
-			strings.HasSuffix(name, wantExt) {
+			strings.HasSuffix(name, ".tar.gz") &&
+			assetNameHasArchToken(name, goarch) {
 			return asset, true
 		}
 	}
@@ -153,7 +143,6 @@ func selectReleaseAsset(assets []version.GitHubAsset, goos, goarch string) (vers
 
 func assetNameHasArchToken(name, goarch string) bool {
 	name = strings.TrimSuffix(name, ".tar.gz")
-	name = strings.TrimSuffix(name, ".zip")
 	for _, token := range strings.Split(name, "_") {
 		if token == strings.ToLower(goarch) {
 			return true
@@ -171,11 +160,15 @@ func findAsset(assets []version.GitHubAsset, name string) (version.GitHubAsset, 
 	return version.GitHubAsset{}, false
 }
 
-func binaryName(goos string) string {
-	if goos == "windows" {
-		return "surge.exe"
+func (opts Options) assetClient(ctx context.Context) *http.Client {
+	if opts.Client != nil {
+		return opts.Client
 	}
-	return "surge"
+	// The TUI sets a deadline for the whole update, including asset transfers.
+	if _, ok := ctx.Deadline(); ok {
+		return http.DefaultClient
+	}
+	return &http.Client{Timeout: 2 * time.Minute}
 }
 
 func download(ctx context.Context, client *http.Client, url, dest string) error {
@@ -246,14 +239,7 @@ func checksumForAsset(checksumPath, assetName string) (string, error) {
 	return "", fmt.Errorf("checksum not found for %s", assetName)
 }
 
-func extractBinary(archivePath, name, dest string) error {
-	if strings.HasSuffix(strings.ToLower(archivePath), ".zip") {
-		return extractBinaryFromZip(archivePath, name, dest)
-	}
-	return extractBinaryFromTarGz(archivePath, name, dest)
-}
-
-func extractBinaryFromTarGz(archivePath, name, dest string) error {
+func installArchive(archivePath, target string) error {
 	file, err := os.Open(archivePath)
 	if err != nil {
 		return err
@@ -278,59 +264,15 @@ func extractBinaryFromTarGz(archivePath, name, dest string) error {
 		if err != nil {
 			return err
 		}
-		if h.FileInfo().IsDir() || filepath.Base(h.Name) != name {
+		if h.FileInfo().IsDir() || filepath.Base(h.Name) != "surge" {
 			continue
 		}
-		return writeExtractedBinary(dest, tr, h.FileInfo().Mode())
+		return installBinary(tr, target)
 	}
-	return fmt.Errorf("%s not found in archive", name)
+	return errors.New("surge not found in archive")
 }
 
-func extractBinaryFromZip(archivePath, name, dest string) error {
-	zr, err := zip.OpenReader(archivePath)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = zr.Close()
-	}()
-
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || filepath.Base(f.Name) != name {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		err = writeExtractedBinary(dest, rc, f.FileInfo().Mode())
-		if closeErr := rc.Close(); err == nil {
-			err = closeErr
-		}
-		return err
-	}
-	return fmt.Errorf("%s not found in archive", name)
-}
-
-func writeExtractedBinary(dest string, src io.Reader, mode os.FileMode) error {
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, src); err != nil {
-		_ = out.Close()
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	if mode != 0 {
-		return os.Chmod(dest, mode|0o755)
-	}
-	return nil
-}
-
-func installBinary(src, target string) error {
+func installBinary(src io.Reader, target string) error {
 	info, err := os.Stat(target)
 	if err != nil {
 		return err
@@ -348,17 +290,7 @@ func installBinary(src, target string) error {
 		}
 	}()
 
-	srcFile, err := os.Open(src)
-	if err != nil {
-		_ = staged.Close()
-		return err
-	}
-	if _, err := io.Copy(staged, srcFile); err != nil {
-		_ = srcFile.Close()
-		_ = staged.Close()
-		return err
-	}
-	if err := srcFile.Close(); err != nil {
+	if _, err := io.Copy(staged, src); err != nil {
 		_ = staged.Close()
 		return err
 	}

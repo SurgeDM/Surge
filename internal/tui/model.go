@@ -154,6 +154,7 @@ type RootModel struct {
 	hideMirrors       bool
 	purgeTargetID     string
 	removeTargetID    string
+	pendingRemovals   map[string]bool
 	// Service Interface
 	// Core
 	Service      downloadservice.DownloadService
@@ -190,7 +191,16 @@ type RootModel struct {
 	lastSpeedHistoryUpdate time.Time // Last time SpeedHistory was updated (for 0.5s sampling)
 	cachedTotalSpeed       int64     // Cached total speed (bytes/s), updated once per progress batch
 	graphRenderer          *GraphRenderer
-	lastResizeTime         time.Time
+	// Dashboard render caches are pointers because View() has a value receiver:
+	// an inline value would be copied and the write discarded every frame.
+	chunkMapCache    *renderCache[chunkMapRenderKey]
+	graphBoxCache    *graphBoxCache
+	headerBoxCache   *renderCache[headerBoxRenderKey]
+	logBoxCache      *renderCache[logBoxRenderKey]
+	listBoxCache     *listBoxCache
+	detailsPaneCache *renderCache[detailsPaneRenderKey]
+	logRenderVersion uint64
+	lastResizeTime   time.Time
 
 	// Notification log system
 	logViewport        viewport.Model // Scrollable log viewport
@@ -291,7 +301,8 @@ type RootModel struct {
 	enqueueCtx       context.Context
 	cancelEnqueue    context.CancelFunc
 	shuttingDown     bool
-	RestartRequested bool // Flag to signal process re-exec after TUI shutdown
+	RestartRequested bool   // Flag to signal process re-exec after TUI shutdown
+	WindowsSetupPath string // Verified installer to launch after TUI shutdown
 
 	autoShutdownArmed     bool
 	autoShutdownTriggered bool
@@ -507,7 +518,8 @@ func initialRootModel(serverPort int, currentVersion string, service downloadser
 	// avoiding the CPU and redraw overhead of independent per-item spinners on
 	// large download lists.
 	s := spinner.New()
-	s.Spinner = spinner.MiniDot
+	// Use frames present in the recommended font without Braille fallback.
+	s.Spinner = spinner.Line
 
 	m := RootModel{
 		downloads:             downloads,
@@ -529,6 +541,12 @@ func initialRootModel(serverPort int, currentVersion string, service downloadser
 		SettingsFocusedPane:   1,
 		SpeedHistory:          make([]float64, GraphHistoryPoints), // 60 points of history (60s at 1s interval)
 		graphRenderer:         NewGraphRenderer(),
+		chunkMapCache:         &renderCache[chunkMapRenderKey]{},
+		graphBoxCache:         &graphBoxCache{},
+		headerBoxCache:        &renderCache[headerBoxRenderKey]{},
+		logBoxCache:           &renderCache[logBoxRenderKey]{},
+		listBoxCache:          &listBoxCache{},
+		detailsPaneCache:      &renderCache[detailsPaneRenderKey]{},
 		logViewport:           viewport.New(viewport.WithWidth(40), viewport.WithHeight(5)), // Default size, will be resized
 		logEntries:            make([]string, 0),
 		SettingsInput:         settingsInput,
@@ -818,6 +836,24 @@ func (m *RootModel) refreshThemeCaches() {
 	m.spinner.Style = lipgloss.NewStyle().Foreground(colors.Pink())
 	m.refreshLogViewportContent()
 	m.logoCache = ""
+	if m.headerBoxCache != nil {
+		m.headerBoxCache.Invalidate()
+	}
+	if m.logBoxCache != nil {
+		m.logBoxCache.Invalidate()
+	}
+	if m.listBoxCache != nil {
+		m.listBoxCache.Invalidate()
+	}
+	if m.graphBoxCache != nil {
+		m.graphBoxCache.Invalidate()
+	}
+	if m.chunkMapCache != nil {
+		m.chunkMapCache.Invalidate()
+	}
+	if m.detailsPaneCache != nil {
+		m.detailsPaneCache.Invalidate()
+	}
 	if m.graphRenderer != nil {
 		m.graphRenderer.InvalidateCache()
 	}
@@ -910,11 +946,10 @@ func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadM
 		dm.pausing = true
 		dm.started = true
 	case "paused":
-		if autoResume {
-			dm.resuming = true
-			dm.paused = true // Will update when resume event received
-		} else {
-			dm.paused = true
+		dm.paused = true
+		dm.resuming = autoResume && s.ErrorCode != types.Interrupted
+		if s.ErrorCode == types.Interrupted {
+			dm.phase = types.Interrupted
 		}
 		dm.started = true
 	case "queued":
@@ -926,7 +961,6 @@ func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadM
 		dm.started = true
 		dm.receivedBytes = s.ReceivedBytes
 	}
-	dm.receivedBytes = dm.receivedBytes || dm.phase == "verifying" || dm.phase == "finalizing"
 
 	if s.TotalSize > 0 {
 		dm.progress.SetPercent(s.Progress / 100.0)

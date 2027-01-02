@@ -2,11 +2,9 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/SurgeDM/Surge/internal/config"
@@ -17,7 +15,7 @@ import (
 	"github.com/SurgeDM/Surge/internal/utils"
 )
 
-func completedSpeedBps(entry types.DownloadRecord) float64 {
+func completedSpeedBps(entry *types.DownloadStatus) float64 {
 	if entry.Status != "completed" {
 		return 0
 	}
@@ -31,8 +29,9 @@ func completedSpeedBps(entry types.DownloadRecord) float64 {
 }
 
 type LocalDownloadService struct {
-	lifecycle  *orchestrator.LifecycleManager
-	settingsMu sync.Mutex
+	lifecycle       *orchestrator.LifecycleManager
+	settingsMu      sync.Mutex
+	rateSyncPending bool // guarded by settingsMu
 }
 
 func NewLocalDownloadService(lifecycle *orchestrator.LifecycleManager) *LocalDownloadService {
@@ -83,20 +82,21 @@ func (s *LocalDownloadService) reloadSettings(settings *config.Settings) error {
 		return nil
 	}
 	pool.SetGlobalRateLimit(globalRate)
-	if settings.Network.DefaultDownloadRateLimit.Value == previous.Network.DefaultDownloadRateLimit.Value {
+	if !s.rateSyncPending && settings.Network.DefaultDownloadRateLimit.Value == previous.Network.DefaultDownloadRateLimit.Value {
 		return nil
 	}
-	pool.SetDefaultDownloadRateLimit(defaultRate)
-	var dbErrs []string
+	inherited := make(map[string]struct{})
 	for _, cfg := range pool.GetAll() {
 		if !cfg.RateLimitSet {
-			if err := store.UpdateDefaultRateLimit(cfg.ID, defaultRate); err != nil {
-				dbErrs = append(dbErrs, fmt.Sprintf("%s: %v", cfg.ID, err))
-			}
+			inherited[cfg.ID] = struct{}{}
 		}
 	}
-	if len(dbErrs) > 0 {
-		return fmt.Errorf("failed to update default rate limit in DB for some downloads: %s", strings.Join(dbErrs, "; "))
+	// The live snapshot already includes the edit. Retry failed persistence
+	// even when the next reload supplies the same default.
+	err = store.UpdateDefaultRateLimits(inherited, defaultRate)
+	s.rateSyncPending = err != nil
+	if err != nil {
+		return fmt.Errorf("default rate limit is live but could not be saved for inherited downloads: %w", err)
 	}
 	return nil
 }
@@ -317,7 +317,7 @@ func (s *LocalDownloadService) Delete(id string) error {
 	if s.lifecycle == nil {
 		return types.ErrServiceUnavailable
 	}
-	return s.lifecycle.Cancel(id)
+	return s.lifecycle.CancelAndWait(id)
 }
 
 func (s *LocalDownloadService) Purge(id string) error {
@@ -326,62 +326,40 @@ func (s *LocalDownloadService) Purge(id string) error {
 		return changeErr
 	}
 	defer finish()
-	destPath := ""
-	status, err := s.GetStatus(id)
-	if err == nil && status != nil {
-		destPath = filepath.Clean(status.DestPath)
-	} else {
-		history, err := s.History()
-		if err == nil {
-			for _, entry := range history {
-				if entry.ID == id {
-					destPath = filepath.Clean(entry.DestPath)
-					break
-				}
-			}
-		}
+	if s.lifecycle == nil {
+		return types.ErrServiceUnavailable
 	}
-	if err := s.Delete(id); err != nil {
-		return err
-	}
-	if destPath != "" && destPath != "." {
-		var errs []string
-		if err := utils.RemoveFile(destPath); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err.Error())
-		}
-		if err := utils.RemoveFile(destPath + types.IncompleteSuffix); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err.Error())
-		}
-		if len(errs) > 0 {
-			return fmt.Errorf("failed to delete files: %s", strings.Join(errs, ", "))
-		}
-	}
-	return nil
+	return s.lifecycle.PurgeAndWait(id)
 }
 
 func (s *LocalDownloadService) GetStatus(id string) (*types.DownloadStatus, error) {
 	if id == "" {
 		return nil, fmt.Errorf("missing id")
 	}
+	if s.lifecycle != nil {
+		if status, ok := s.lifecycle.RemovalFailure(id); ok {
+			return &status, nil
+		}
+	}
 	if s.lifecycle != nil && s.lifecycle.GetScheduler() != nil {
 		if status := s.lifecycle.GetScheduler().GetStatus(id); status != nil {
 			if entry, err := store.GetDownload(id); err == nil && entry != nil {
-				status.CategoryOverride = entry.CategoryOverride
-				if entry.Status == "completed" {
-					status.DestPath = entry.DestPath
-				}
+				mergePersistedMetadata(status, *entry)
 			}
-			s.attachPostDownloadState(status)
+			s.attachPostDownloadState(status, false)
 			return status, nil
 		}
 	}
 	entry, err := store.GetDownload(id)
-	if err == nil && entry != nil {
-		status := statusFromDownloadRecord(*entry)
-		s.attachPostDownloadState(&status)
-		return &status, nil
+	if err != nil {
+		return nil, err
 	}
-	return nil, types.ErrNotFound
+	if entry == nil {
+		return nil, types.ErrNotFound
+	}
+	status := statusFromDownloadRecord(*entry)
+	s.attachPostDownloadState(&status, false)
+	return &status, nil
 }
 
 func (s *LocalDownloadService) History() ([]types.DownloadRecord, error) {
@@ -395,70 +373,17 @@ func (s *LocalDownloadService) ClearFailed() (int64, error) {
 }
 
 func (s *LocalDownloadService) SetRateLimit(id string, rate int64) error {
-	finish, changeErr := store.BeginDownloadChange(id)
-	if changeErr != nil {
-		return changeErr
-	}
-	defer finish()
-	if rate < 0 {
-		return fmt.Errorf("rate limit must be non-negative")
-	}
-	if s.lifecycle == nil || s.lifecycle.GetScheduler() == nil {
+	if s.lifecycle == nil {
 		return types.ErrPoolNotInit
 	}
-
-	entry, err := store.GetDownload(id)
-	if err != nil && !errors.Is(err, types.ErrNotFound) {
-		return err
-	}
-
-	poolStatus := s.lifecycle.GetScheduler().GetStatus(id)
-	if poolStatus == nil && (entry == nil || entry.Status == "completed") {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-
-	err = store.UpdateRateLimit(id, rate)
-	if err != nil && !errors.Is(err, types.ErrNotFound) {
-		return err
-	}
-
-	foundInPool := s.lifecycle.GetScheduler().SetDownloadRateLimit(id, rate)
-	if err != nil && !foundInPool {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-	return nil
+	return s.lifecycle.SetRateLimit(id, rate)
 }
 
 func (s *LocalDownloadService) ClearRateLimit(id string) error {
-	finish, changeErr := store.BeginDownloadChange(id)
-	if changeErr != nil {
-		return changeErr
-	}
-	defer finish()
-	if s.lifecycle == nil || s.lifecycle.GetScheduler() == nil {
+	if s.lifecycle == nil {
 		return types.ErrPoolNotInit
 	}
-
-	entry, err := store.GetDownload(id)
-	if err != nil && !errors.Is(err, types.ErrNotFound) {
-		return err
-	}
-
-	poolStatus := s.lifecycle.GetScheduler().GetStatus(id)
-	if poolStatus == nil && (entry == nil || entry.Status == "completed") {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-
-	err = store.ClearRateLimit(id)
-	if err != nil && !errors.Is(err, types.ErrNotFound) {
-		return err
-	}
-
-	foundInPool := s.lifecycle.GetScheduler().ClearDownloadRateLimit(id)
-	if err != nil && !foundInPool {
-		return fmt.Errorf("%w: %s", types.ErrNotFound, id)
-	}
-	return nil
+	return s.lifecycle.ClearRateLimit(id)
 }
 
 func (s *LocalDownloadService) SetGlobalRateLimit(rate int64) error {
@@ -493,135 +418,136 @@ func (s *LocalDownloadService) SetDefaultRateLimit(rate int64) error {
 
 func (s *LocalDownloadService) List() ([]types.DownloadStatus, error) {
 	var statuses []types.DownloadStatus
+	active := make(map[string]int)
 	if s.lifecycle != nil && s.lifecycle.GetScheduler() != nil {
-		activeConfigs := s.lifecycle.GetScheduler().GetAll()
-		for _, cfg := range activeConfigs {
-			statusStr := "downloading"
-			var errStr string
-			if st := s.lifecycle.GetScheduler().GetStatus(cfg.ID); st != nil {
-				statusStr = st.Status
-				errStr = st.Error
-			}
-			status := types.DownloadStatus{
-				ID:           cfg.ID,
-				URL:          cfg.URL,
-				Filename:     cfg.Filename,
-				Status:       statusStr,
-				Error:        errStr,
-				RateLimit:    cfg.RateLimit,
-				RateLimitSet: cfg.RateLimitSet,
-			}
-			if cfg.ProgressState != nil {
-				cp := progress.CfgProgress(&cfg)
-				if cp != nil {
-					downloaded, totalSize, _, sessionElapsed, connections, sessionStart := cp.GetProgress()
-					status.TotalSize = totalSize
-					status.Downloaded = downloaded
-					if dp := cp.GetDestPath(); dp != "" {
-						status.DestPath = dp
-					}
-					if status.TotalSize > 0 {
-						status.Progress = float64(status.Downloaded) * 100 / float64(status.TotalSize)
-					}
-					status.Connections = int(connections)
-					if cp.IsPausing() {
-						status.Status = "pausing"
-					} else if cp.IsPaused() {
-						status.Status = "paused"
-					} else if cp.Done.Load() {
-						status.Status = "completed"
-					}
-					// GetStatus and metric reads are separate snapshots; recheck errors
-					// so a worker failure between those reads is not reported as downloading.
-					if err := cp.GetError(); err != nil {
-						status.Status = "error"
-						status.Error = err.Error()
-					}
-					if status.Status == "downloading" {
-						sessionDownloaded := downloaded - sessionStart
-						if sessionElapsed.Seconds() > 0 && sessionDownloaded > 0 {
-							status.Speed = float64(sessionDownloaded) / sessionElapsed.Seconds()
-							remaining := status.TotalSize - status.Downloaded
-							if remaining > 0 && status.Speed > 0 {
-								status.ETA = int64(float64(remaining) / status.Speed)
-							}
-						}
-					}
-				}
-			}
-			statuses = append(statuses, status)
+		pool := s.lifecycle.GetScheduler()
+		for _, cfg := range pool.GetAll() {
+			active[cfg.ID] = len(statuses)
+			statuses = append(statuses, liveDownloadStatus(cfg, pool.GetStatus(cfg.ID)))
 		}
 	}
-	dbDownloads, err := store.ListAllDownloads()
-	if err == nil {
-		existingIDs := make(map[string]bool)
-		for _, s := range statuses {
-			existingIDs[s.ID] = true
-		}
-		for _, d := range dbDownloads {
-			if existingIDs[d.ID] {
-				continue
-			}
-			if d.Status == "completed" {
-				if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
-					d.TotalSize = info.Size()
-					d.Downloaded = info.Size()
-				}
-			}
-			var progress float64
-			if d.TotalSize > 0 {
-				progress = float64(d.Downloaded) * 100 / float64(d.TotalSize)
-			} else if d.Status == "completed" {
-				progress = 100.0
-			}
-			statuses = append(statuses, types.DownloadStatus{
-				CategoryOverride: d.CategoryOverride,
-				ID:               d.ID,
-				URL:              d.URL,
-				Filename:         d.Filename,
-				DestPath:         d.DestPath,
-				Status:           d.Status,
-				Error:            d.Error,
-				TotalSize:        d.TotalSize,
-				Downloaded:       d.Downloaded,
-				Progress:         progress,
-				Speed:            completedSpeedBps(d),
-				Connections:      0,
-				TimeTaken:        d.TimeTaken,
-				AvgSpeed:         d.AvgSpeed,
-				RateLimit:        d.RateLimit,
-				RateLimitSet:     d.RateLimitSet,
-			})
-		}
+	liveCount := len(statuses)
+	records, err := store.ListAllDownloads()
+	if err != nil {
+		return nil, err
 	}
-	persisted := make(map[string]types.DownloadRecord, len(dbDownloads))
-	for _, entry := range dbDownloads {
-		persisted[entry.ID] = entry
-	}
-	for i := range statuses {
-		if entry, ok := persisted[statuses[i].ID]; ok {
-			statuses[i].CategoryOverride = entry.CategoryOverride
-			if entry.Status == "completed" {
-				statuses[i].DestPath = entry.DestPath
-			}
+	for _, entry := range records {
+		if i, ok := active[entry.ID]; ok {
+			mergePersistedMetadata(&statuses[i], entry)
+			continue
 		}
+		statuses = append(statuses, statusFromDownloadRecord(entry))
 	}
 
+	var cleanupFailures map[string]types.DownloadStatus
+	if s.lifecycle != nil {
+		cleanupFailures = s.lifecycle.RemovalFailures()
+	}
 	for i := range statuses {
-		s.attachPostDownloadState(&statuses[i])
+		if failure, ok := cleanupFailures[statuses[i].ID]; ok {
+			statuses[i] = failure
+			delete(cleanupFailures, failure.ID)
+		} else {
+			s.attachPostDownloadState(&statuses[i], i >= liveCount)
+		}
+	}
+	for _, failure := range cleanupFailures {
+		statuses = append(statuses, failure)
 	}
 	return statuses, nil
 }
 
-func (s *LocalDownloadService) attachPostDownloadState(status *types.DownloadStatus) {
+func liveDownloadStatus(cfg types.DownloadRecord, current *types.DownloadStatus) types.DownloadStatus {
+	status := types.DownloadStatus{
+		ID:           cfg.ID,
+		URL:          cfg.URL,
+		Filename:     cfg.Filename,
+		Status:       "downloading",
+		RateLimit:    cfg.RateLimit,
+		RateLimitSet: cfg.RateLimitSet,
+	}
+	if current != nil {
+		status.Status, status.Error = current.Status, current.Error
+		status.Phase = current.Phase
+		status.MaxConnections = current.MaxConnections
+		status.ReceivedBytes = current.ReceivedBytes
+	}
+	if cfg.ProgressState == nil {
+		return status
+	}
+	cp := progress.CfgProgress(&cfg)
+	if cp == nil {
+		return status
+	}
+	downloaded, totalSize, _, sessionElapsed, connections, sessionStart := cp.GetProgress()
+	status.TotalSize = totalSize
+	status.Downloaded = downloaded
+	if dp := cp.GetDestPath(); dp != "" {
+		status.DestPath = dp
+	}
+	if status.TotalSize > 0 {
+		status.Progress = float64(status.Downloaded) * 100 / float64(status.TotalSize)
+	}
+	status.Connections = int(connections)
+	if cp.IsPausing() {
+		status.Status = "pausing"
+	} else if cp.IsPaused() {
+		status.Status = "paused"
+	} else if cp.Done.Load() {
+		status.Status = "completed"
+	}
+	// GetStatus and metric reads are separate snapshots; recheck errors
+	// so a worker failure between those reads is not reported as downloading.
+	if err := cp.GetError(); err != nil {
+		status.Status = "error"
+		status.Error = err.Error()
+	}
+	if status.Status == "downloading" {
+		sessionDownloaded := downloaded - sessionStart
+		if sessionElapsed.Seconds() > 0 && sessionDownloaded > 0 {
+			status.Speed = float64(sessionDownloaded) / sessionElapsed.Seconds()
+			remaining := status.TotalSize - status.Downloaded
+			if remaining > 0 && status.Speed > 0 {
+				status.ETA = int64(float64(remaining) / status.Speed)
+			}
+		}
+	}
+	return status
+}
+
+func mergePersistedMetadata(status *types.DownloadStatus, entry types.DownloadRecord) {
+	status.CategoryOverride = entry.CategoryOverride
+	status.Artifact = entry.Artifact
+	if entry.Status == status.Status {
+		status.ErrorCode = entry.ErrorCode
+	}
+	if entry.Status == "completed" {
+		status.DestPath = entry.DestPath
+	}
+}
+
+func (s *LocalDownloadService) attachPostDownloadState(status *types.DownloadStatus, useFileSize bool) {
 	if s.lifecycle != nil && s.lifecycle.GetScheduler() != nil &&
 		s.lifecycle.GetScheduler().IsFinalizing(status.ID) {
 		status.Phase = "finalizing"
 	}
+	attachProcessingState(status)
+	if status.Status != "completed" || status.DestPath == "" {
+		return
+	}
+	info, err := os.Stat(status.DestPath)
+	// Permission and temporary I/O errors do not establish that a file is missing.
+	status.FileMissing = os.IsNotExist(err)
+	if useFileSize && err == nil && info.Mode().IsRegular() {
+		status.TotalSize, status.Downloaded, status.Progress = info.Size(), info.Size(), 100
+		status.Speed = completedSpeedBps(status)
+	}
+}
+
+func attachProcessingState(status *types.DownloadStatus) {
 	status.Moving = store.IsMoving(status.ID)
 	hook := store.GetHookState(status.ID)
 	status.Processing, status.Processed, status.HookError = hook.Running, hook.Processed, hook.Error
-	status.FileMissing = completedFileMissing(status.Status, status.DestPath)
 }
 
 func (s *LocalDownloadService) AssignCategory(id, category string, move bool) error {
@@ -677,15 +603,6 @@ func (s *LocalDownloadService) AssignCategory(id, category string, move bool) er
 	return err
 }
 
-// Permission and temporary I/O errors do not establish that a file is missing.
-func completedFileMissing(status, path string) bool {
-	if status != "completed" || path == "" {
-		return false
-	}
-	_, err := os.Stat(path)
-	return os.IsNotExist(err)
-}
-
 func statusFromDownloadRecord(entry types.DownloadRecord) types.DownloadStatus {
 	var progress float64
 	if entry.TotalSize > 0 {
@@ -693,14 +610,10 @@ func statusFromDownloadRecord(entry types.DownloadRecord) types.DownloadStatus {
 	} else if entry.Status == "completed" {
 		progress = 100.0
 	}
-	hook := store.GetHookState(entry.ID)
-	return types.DownloadStatus{Artifact: entry.Artifact, ErrorCode: entry.ErrorCode,
-		Moving:           store.IsMoving(entry.ID),
-		Processing:       hook.Running,
-		HookError:        hook.Error,
-		Processed:        hook.Processed,
+	status := types.DownloadStatus{
+		Artifact:         entry.Artifact,
+		ErrorCode:        entry.ErrorCode,
 		CategoryOverride: entry.CategoryOverride,
-		FileMissing:      completedFileMissing(entry.Status, entry.DestPath),
 		ID:               entry.ID,
 		URL:              entry.URL,
 		Filename:         entry.Filename,
@@ -708,7 +621,6 @@ func statusFromDownloadRecord(entry types.DownloadRecord) types.DownloadStatus {
 		TotalSize:        entry.TotalSize,
 		Downloaded:       entry.Downloaded,
 		Progress:         progress,
-		Speed:            completedSpeedBps(entry),
 		Status:           entry.Status,
 		Error:            entry.Error,
 		TimeTaken:        entry.TimeTaken,
@@ -716,6 +628,8 @@ func statusFromDownloadRecord(entry types.DownloadRecord) types.DownloadStatus {
 		RateLimit:        entry.RateLimit,
 		RateLimitSet:     entry.RateLimitSet,
 	}
+	status.Speed = completedSpeedBps(&status)
+	return status
 }
 
 func (s *LocalDownloadService) SupportsArtifactPolicies() bool { return s.lifecycle != nil }

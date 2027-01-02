@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/SurgeDM/Surge/internal/clipboard"
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/selfupdate"
 	"github.com/SurgeDM/Surge/internal/utils"
@@ -14,6 +15,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 )
+
+var writeClipboard = clipboard.Write
 
 func (m RootModel) updatePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	if m.state == DashboardState {
@@ -156,6 +159,8 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
+	case removalResultMsg:
+		return m.finishRemoval(msg)
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -213,18 +218,24 @@ func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case selfUpdateResultMsg:
 		if errors.Is(msg.err, selfupdate.ErrNoUpdate) {
-			m.addStyledLogEntry(logComplete, "\u2714 Surge is already up to date")
+			m.addStyledLogEntry(logComplete, "\u2713 Surge is already up to date")
 			return m, nil
 		}
 		if msg.err != nil {
-			m.addStyledLogEntry(logError, fmt.Sprintf("\u2716 Update failed: %s", msg.err.Error()))
+			m.addStyledLogEntry(logError, fmt.Sprintf("\u2717 Update failed: %s", msg.err.Error()))
 			return m, nil
+		}
+		if msg.setupPath != "" {
+			m.WindowsSetupPath = msg.setupPath
+			m.addStyledLogEntry(logComplete, "Verified Windows Setup. Closing Surge...")
+			m.shuttingDown = true
+			return m, shutdownCmd(m.Service)
 		}
 		versionLabel := "latest version"
 		if msg.Info != nil && msg.Info.LatestVersion != "" {
 			versionLabel = msg.Info.LatestVersion
 		}
-		m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2714 Installed Surge %s. Restarting...", versionLabel))
+		m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2713 Installed Surge %s. Restarting...", versionLabel))
 		m.RestartRequested = true
 		m.shuttingDown = true
 		return m, shutdownCmd(m.Service)

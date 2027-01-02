@@ -22,7 +22,27 @@ import (
 	"github.com/SurgeDM/Surge/internal/service"
 	"github.com/SurgeDM/Surge/internal/tui/components"
 	"github.com/SurgeDM/Surge/internal/types"
+	"github.com/SurgeDM/Surge/internal/version"
 )
+
+func TestUpdateReleasePageLogsMissingURL(t *testing.T) {
+	for name, info := range map[string]*version.UpdateInfo{
+		"missing update info": nil,
+		"empty release URL":   {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := RootModel{state: UpdateAvailableState, keys: config.DefaultKeyMap(), UpdateInfo: info}
+			updated, cmd := m.updateUpdateAvailable(tea.KeyPressMsg{Code: 'o', Text: "o"})
+			got := updated.(RootModel)
+			if got.state != DashboardState || got.UpdateInfo != nil || cmd != nil {
+				t.Fatal("expected the update prompt to close")
+			}
+			if !strings.Contains(strings.Join(got.logEntries, "\n"), "release URL is unavailable") {
+				t.Fatalf("expected an error log for the missing release URL, got %v", got.logEntries)
+			}
+		})
+	}
+}
 
 type updateMockService struct {
 	service.DownloadService
@@ -260,6 +280,8 @@ func TestUpdate_PauseResumeEventsNormalizeFlags(t *testing.T) {
 		t.Fatalf("Expected paused=true and others false after DownloadPausedMsg, got paused=%v pausing=%v resuming=%v", d.paused, d.pausing, d.resuming)
 	}
 
+	// An explicit pause can follow resume before any progress event.
+	d.phase = types.Interrupted
 	updated, _ = m2.Update(types.DownloadEvent{
 		Type:       types.EventResumed,
 		DownloadID: "id-1",
@@ -267,8 +289,16 @@ func TestUpdate_PauseResumeEventsNormalizeFlags(t *testing.T) {
 	})
 	m3 := updated.(RootModel)
 	d = m3.downloads[0]
+	if d.phase == types.Interrupted {
+		t.Fatal("resumed transfer still displays Interrupted")
+	}
 	if d.paused || d.pausing || !d.resuming {
 		t.Fatalf("Expected paused/pausing cleared and resuming=true after DownloadResumedMsg, got paused=%v pausing=%v resuming=%v", d.paused, d.pausing, d.resuming)
+	}
+	updated, _ = m3.Update(types.DownloadEvent{Type: types.EventPaused, DownloadID: d.ID})
+	d = updated.(RootModel).downloads[0]
+	if !d.paused || d.phase == types.Interrupted {
+		t.Fatal("explicit pause before progress displayed an interruption")
 	}
 }
 
@@ -1540,6 +1570,7 @@ func TestUpdate_TerminalEventsClearTransferTransitions(t *testing.T) {
 	}{
 		{"complete", types.DownloadEvent{Type: types.EventComplete, Total: 100}, "Completed"},
 		{"error", types.DownloadEvent{Type: types.EventError, Err: errors.New("transfer failed")}, "Error"},
+		{"disk full", types.DownloadEvent{Type: types.EventError, Err: types.ErrInsufficientDiskSpace}, "Error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := NewDownloadModel("job", "", "file.bin", 100)

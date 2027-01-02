@@ -240,12 +240,10 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		}
 	}()
 
-	preallocated := false
 	if fileSize > 0 {
 		if err := preallocate(outFile, fileSize); err != nil {
 			return fmt.Errorf("failed to preallocate file: %w", err)
 		}
-		preallocated = true
 	}
 
 	start := time.Now()
@@ -263,6 +261,10 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 	if d.State == nil {
 		written, err = io.CopyBuffer(outFile, reader, buf)
 	} else {
+		// A retry overwrites the file from byte zero, including after range fallback.
+		if d.State.Bytes.VerifiedProgress.Load() > 0 {
+			d.State.ResetCoverage()
+		}
 		progressReader := newProgressReader(reader, d.State, types.WorkerBatchSize, types.WorkerBatchInterval)
 		written, err = io.CopyBuffer(outFile, progressReader, buf)
 		progressReader.Flush()
@@ -278,10 +280,9 @@ func (d *SingleDownloader) download(ctx context.Context, rawurl, destPath string
 		return fmt.Errorf("copy error: %w", err)
 	}
 
-	if preallocated && written != fileSize {
-		if err := outFile.Truncate(written); err != nil {
-			return fmt.Errorf("truncate error: %w", err)
-		}
+	// Drop unused preallocation and any longer tail left by an earlier attempt.
+	if err := outFile.Truncate(written); err != nil {
+		return fmt.Errorf("truncate error: %w", err)
 	}
 
 	if err := outFile.Sync(); err != nil {

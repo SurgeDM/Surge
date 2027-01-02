@@ -7,6 +7,23 @@ import (
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
+func TestDelayedStartPreservesLiveSize(t *testing.T) {
+	d := NewDownloadModel("late", "https://example.com/file", "file", 0)
+	m := RootModel{downloads: []*DownloadModel{d}, list: NewDownloadList(80, 20)}
+	started := types.DownloadEvent{
+		Type: types.EventStarted, DownloadID: d.ID, Filename: d.Filename,
+		State: &types.DownloadRecord{ProgressState: d.state},
+	}
+
+	// The engine learned the size while the start event was queued.
+	d.state.SetTotalSize(65536)
+	d.state.InitBitmap(65536, 4096)
+	m.handleDownloadEvent(started)
+	if got := d.state.Bytes.TotalSize.Load(); got != 65536 {
+		t.Fatalf("live total = %d, want 65536", got)
+	}
+}
+
 func TestProgressSnapshotPreservesExactRanges(t *testing.T) {
 	for _, live := range []bool{false, true} {
 		t.Run(map[bool]string{false: "remote", true: "local"}[live], func(t *testing.T) {

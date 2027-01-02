@@ -26,6 +26,10 @@ Download `fonts.zip` from the latest GitHub release.
 
 ### Windows
 
+In Windows Setup, select **Set up the recommended font for Surge**. Setup installs the fonts for your account and sets **JetBrainsMono Nerd Font Mono** on the dedicated **Surge** Windows Terminal profile. With the Windows Terminal app alias enabled, the installed Surge shortcuts use this profile. Direct launches from another terminal use that terminal’s font settings. Restart an already-open Windows Terminal if it has yet to pick up the profile or fonts. The fonts remain available after uninstall for other apps and profiles.
+
+For a manual install:
+
 1. Unzip `fonts.zip`.
 2. Right-click each TTF file and choose Install.
 3. Set your terminal font to `JetBrainsMono Nerd Font Mono`.

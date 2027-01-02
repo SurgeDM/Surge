@@ -132,6 +132,7 @@ func TestConcurrentDownloader_DefaultUserAgent(t *testing.T) {
 		w.Header().Set("Content-Length", "32768")
 		w.Header().Set("Accept-Ranges", "bytes")
 		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-32767/32768")
 			w.WriteHeader(http.StatusPartialContent)
 		}
 		data := make([]byte, fileSize)
@@ -196,6 +197,7 @@ func TestConcurrentDownloader_RangeHeaderNotOverridden(t *testing.T) {
 		w.Header().Set("Content-Length", "32768")
 		w.Header().Set("Accept-Ranges", "bytes")
 		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-32767/32768")
 			w.WriteHeader(http.StatusPartialContent)
 		}
 		data := make([]byte, fileSize)
@@ -269,6 +271,7 @@ func TestConcurrentDownloader_HeadersForwardedOnRedirect(t *testing.T) {
 		w.Header().Set("Content-Length", "32768")
 		w.Header().Set("Accept-Ranges", "bytes")
 		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-32767/32768")
 			w.WriteHeader(http.StatusPartialContent)
 		}
 		data := make([]byte, fileSize)
@@ -317,5 +320,47 @@ func TestConcurrentDownloader_HeadersForwardedOnRedirect(t *testing.T) {
 	// Verify file was created
 	if err := testutil.VerifyFileSize(destPath+types.IncompleteSuffix, fileSize); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestDownloadTaskScopesHeadersToPrimaryOrigin(t *testing.T) {
+	received := make(chan http.Header, 2)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r.Header
+		w.Header().Set("Content-Range", "bytes 0-0/1")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
+	})
+	primary := testutil.NewHTTPServerT(t, handler)
+	defer primary.Close()
+	mirror := testutil.NewHTTPServerT(t, handler)
+	defer mirror.Close()
+
+	d := NewConcurrentDownloader("header-scope", nil, nil, &types.RuntimeConfig{})
+	d.URL = primary.URL
+	d.Headers = map[string]string{"Authorization": "Bearer test", "Cookie": "session=test", "X-API-Key": "test-key"}
+	file, err := os.CreateTemp(t.TempDir(), "range")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	for _, target := range []string{primary.URL + "/file", mirror.URL} {
+		task := &ActiveTask{Task: types.Task{Length: 1}}
+		task.StopAt.Store(1)
+		if err := d.downloadTask(t.Context(), target, file, task, make([]byte, 1), primary.Client(), 1); err != nil {
+			t.Fatal(err)
+		}
+		got := <-received
+		for key, value := range d.Headers {
+			if target == mirror.URL {
+				value = ""
+			}
+			if got.Get(key) != value {
+				t.Errorf("%s at %s = %q, want %q", key, target, got.Get(key), value)
+			}
+		}
+		if got.Get("Range") != "bytes=0-0" || got.Get("Accept-Encoding") != "identity" {
+			t.Errorf("unexpected transfer headers %v", got)
+		}
 	}
 }

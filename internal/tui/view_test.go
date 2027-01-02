@@ -124,6 +124,20 @@ func TestStatusSnapshotDistinguishesConnectingFromTransferHistory(t *testing.T) 
 	}
 }
 
+func TestVerifyingWithoutTransferIsNotConnecting(t *testing.T) {
+	m := InitialRootModel(0, "test", nil, nil, config.DefaultSettings(), false)
+	for _, event := range []types.DownloadEvent{
+		{Type: types.EventStarted, DownloadID: "job", Filename: "file.bin", Total: 100},
+		{Type: types.EventSystem, DownloadID: "job", Artifact: types.ArtifactPolicy{Verification: "verifying"}},
+	} {
+		updated, _ := m.Update(event)
+		m = updated.(RootModel)
+	}
+	if got := getDownloadStatus(m.FindDownloadByID("job"), ""); strings.Contains(got, "Connecting") {
+		t.Fatalf("status = %q", got)
+	}
+}
+
 func TestGetDownloadStatus(t *testing.T) {
 	spinnerView := "⠋"
 
@@ -410,6 +424,29 @@ func TestView_NetworkActivityShowsFiveAxisLabelsWhenTall(t *testing.T) {
 	}
 }
 
+func TestDashboardPaneCachesInvalidateProgress(t *testing.T) {
+	m := fullBenchModel(1)
+	_ = m.View()
+	if m.listBoxCache == nil || !m.listBoxCache.valid {
+		t.Fatal("expected the dashboard list pane to be cached")
+	}
+
+	before := m.listBoxCache.render
+	d := m.downloads[0]
+	m.processProgressMsg(types.DownloadEvent{
+		DownloadID: d.ID,
+		Downloaded: d.Downloaded + 50*1024*1024,
+		Total:      d.Total,
+		Speed:      d.Speed,
+		Elapsed:    time.Second,
+	})
+
+	_ = m.View()
+	if m.listBoxCache.render == before {
+		t.Fatal("progress did not refresh the cached list pane")
+	}
+}
+
 func BenchmarkLogoGradient(b *testing.B) {
 	logoText := `
    _______  ___________ ____ 
@@ -635,7 +672,7 @@ func TestFooter_GlyphsAlwaysPresent(t *testing.T) {
 	m.height = 35
 
 	last := footerLine(m)
-	for _, glyph := range []string{"\u2B07", "\u26A1", "\u23fb"} {
+	for _, glyph := range []string{"\u2193", "\u26A1", "\u23fb"} {
 		if !strings.Contains(last, glyph) {
 			t.Errorf("footer missing glyph %q, got: %q", glyph, last)
 		}
@@ -746,7 +783,7 @@ func TestFooter_HidesHelpAtNarrowWidth(t *testing.T) {
 
 	last := footerLine(m)
 	// Speed/limit/version glyphs must still appear
-	for _, glyph := range []string{"\u2B07", "\u26A1", "\u23fb"} {
+	for _, glyph := range []string{"\u2193", "\u26A1", "\u23fb"} {
 		if !strings.Contains(last, glyph) {
 			t.Errorf("narrow footer missing glyph %q, got: %q", glyph, last)
 		}

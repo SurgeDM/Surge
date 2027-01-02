@@ -33,6 +33,14 @@ func TestPostDownloadCategorySelection(t *testing.T) {
 	}
 }
 
+func runPostDownload(command, destPath string) error {
+	cmd, err := postDownloadProcess(command, destPath)
+	if err != nil {
+		return err
+	}
+	return cmd.Run()
+}
+
 func TestPostDownloadCommandWorkingDirectoryAndVariables(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell assertion")

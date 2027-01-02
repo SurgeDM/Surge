@@ -9,14 +9,12 @@ import (
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/SurgeDM/Surge/internal/bugreport"
-	"github.com/SurgeDM/Surge/internal/clipboard"
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/types"
 	"github.com/SurgeDM/Surge/internal/utils"
 )
 
 var openBugReportBrowser = utils.OpenBrowser
-var writeBugReportClipboard = clipboard.Write
 
 func (m RootModel) updateSpeedLimits(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.speedLimitsIsEditing {
@@ -58,7 +56,7 @@ func (m RootModel) updateSpeedLimits(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				oldStr := strings.ReplaceAll(fmt.Sprintf("%v", oldVal), "\u221E", "0 MiB/s")
 				newStr := strings.ReplaceAll(fmt.Sprintf("%v", newVal), "\u221E", "0 MiB/s")
 
-				m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2714 %s updated: %s \u2192 %s", meta.Label, oldStr, newStr))
+				m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2713 %s updated: %s \u2192 %s", meta.Label, oldStr, newStr))
 			}
 			m.speedLimitsIsEditing = false
 			m.SettingsInput.Blur()
@@ -148,7 +146,7 @@ func (m RootModel) updateSpeedLimits(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			oldVal := oldValues[meta.Key]
 
 			if err := m.resetSpeedLimitToDefault(meta.Key, config.DefaultSettings()); err != nil {
-				m.addStyledLogEntry(logError, "\u2716 Reset failed: "+err.Error())
+				m.addStyledLogEntry(logError, "\u2717 Reset failed: "+err.Error())
 			} else {
 				newValues := m.getSpeedLimitsValues()
 				newVal := newValues[meta.Key]
@@ -156,7 +154,7 @@ func (m RootModel) updateSpeedLimits(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				oldStr := strings.ReplaceAll(fmt.Sprintf("%v", oldVal), "\u221E", "0 MiB/s")
 				newStr := strings.ReplaceAll(fmt.Sprintf("%v", newVal), "\u221E", "0 MiB/s")
 
-				m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2714 %s reset: %s \u2192 %s", meta.Label, oldStr, newStr))
+				m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2713 %s reset: %s \u2192 %s", meta.Label, oldStr, newStr))
 			}
 		}
 		return m, nil
@@ -285,9 +283,9 @@ func (m RootModel) updateBatchConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 		}
 
 		if skipped > 0 {
-			m.addStyledLogEntry(logStarted, fmt.Sprintf("\u2b07 Added %d downloads from batch (%d duplicates skipped)", added, skipped))
+			m.addStyledLogEntry(logStarted, fmt.Sprintf("\u2193 Added %d downloads from batch (%d duplicates skipped)", added, skipped))
 		} else {
-			m.addStyledLogEntry(logStarted, fmt.Sprintf("\u2b07 Added %d downloads from batch", added))
+			m.addStyledLogEntry(logStarted, fmt.Sprintf("\u2193 Added %d downloads from batch", added))
 		}
 		m.pendingBatchURLs = nil
 		m.pendingBatchRequests = nil
@@ -320,9 +318,9 @@ func (m RootModel) updateURLUpdate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if newURL != "" {
 			if d := m.GetSelectedDownload(); d != nil {
 				if err := m.Service.UpdateURL(d.ID, newURL); err != nil {
-					m.addStyledLogEntry(logError, fmt.Sprintf("\u2716 Failed to update URL: %s", err.Error()))
+					m.addStyledLogEntry(logError, fmt.Sprintf("\u2717 Failed to update URL: %s", err.Error()))
 				} else {
-					m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2714 URL Updated: %s", d.Filename))
+					m.addStyledLogEntry(logComplete, fmt.Sprintf("\u2713 URL Updated: %s", d.Filename))
 					d.URL = newURL
 				}
 			}
@@ -340,15 +338,16 @@ func (m RootModel) updateURLUpdate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m RootModel) updateUpdateAvailable(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, m.keys.Update.Install) {
-		m.addStyledLogEntry(logStarted, "\u2b06 Installing Surge update...")
+		m.addStyledLogEntry(logStarted, "\u2191 Installing Surge update...")
 		m.state = DashboardState
 		m.UpdateInfo = nil
 		return m, selfUpdateCmd(m.CurrentVersion)
 	}
 	if key.Matches(msg, m.keys.Update.OpenGitHub) {
-		// Open the release page in browser
-		if m.UpdateInfo != nil && m.UpdateInfo.ReleaseURL != "" {
-			_ = openWithSystem(m.UpdateInfo.ReleaseURL)
+		if m.UpdateInfo == nil || m.UpdateInfo.ReleaseURL == "" {
+			m.addStyledLogEntry(logError, "Could not open the release page: release URL is unavailable")
+		} else if err := utils.OpenBrowser(m.UpdateInfo.ReleaseURL); err != nil {
+			m.addStyledLogEntry(logError, fmt.Sprintf("Could not open the release page: %s", err))
 		}
 		m.state = DashboardState
 		m.UpdateInfo = nil
@@ -505,17 +504,17 @@ func (m RootModel) buildCoreBugReportURL() string {
 
 func (m RootModel) tryOpenBugReportURL(reportURL string) RootModel {
 	if reportURL == "" {
-		m.addStyledLogEntry(logError, "\u2716 Could not open browser. Try running surge bug-report from your terminal instead.")
+		m.addStyledLogEntry(logError, "\u2717 Could not open browser. Try running surge bug-report from your terminal instead.")
 		return m
 	}
 
 	if err := openBugReportBrowser(reportURL); err != nil {
-		if err := writeBugReportClipboard(reportURL); err == nil {
-			m.addStyledLogEntry(logError, "\u2716 Could not open browser. URL copied to clipboard.")
+		if err := writeClipboard(reportURL); err == nil {
+			m.addStyledLogEntry(logError, "\u2717 Could not open browser. URL copied to clipboard.")
 			return m
 		}
 
-		m.addStyledLogEntry(logError, "\u2716 Could not open browser. Try running surge bug-report from your terminal instead.")
+		m.addStyledLogEntry(logError, "\u2717 Could not open browser. Try running surge bug-report from your terminal instead.")
 		return m
 	}
 
@@ -570,52 +569,7 @@ func (m RootModel) updatePurgeConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 		m.quitConfirmFocused = 0
 		m.state = DashboardState
 
-		if m.Service == nil {
-			m.addStyledLogEntry(logError, "\u2716 Service unavailable")
-			return m, nil
-		}
-
-		filename := ""
-		if d := m.FindDownloadByID(targetID); d != nil {
-			filename = d.Filename
-		}
-		if filename == "" {
-			if status, err := m.Service.GetStatus(targetID); err == nil && status != nil {
-				filename = status.Filename
-			}
-			if filename == "" {
-				if history, err := m.Service.History(); err == nil {
-					for _, entry := range history {
-						if entry.ID == targetID {
-							filename = entry.Filename
-							break
-						}
-					}
-				}
-			}
-		}
-
-		err := m.Service.Purge(targetID)
-
-		m.removeDownloadByID(targetID)
-		m.cachedTotalSpeed = m.calcTotalSpeedBps()
-		m.UpdateListItems()
-
-		if err != nil {
-			if !errors.Is(err, types.ErrNotFound) {
-				m.addStyledLogEntry(logError, "\u2716 Purge failed: "+err.Error())
-				return m, nil
-			}
-		}
-
-		if filename != "" {
-			m.addStyledLogEntry(logStarted, "\u2714 Purged: "+filename)
-		} else {
-			m.addStyledLogEntry(logStarted, "\u2714 Purged download")
-		}
-
-		m, autoCmd := m.refreshAutoShutdown()
-		return m, autoCmd
+		return m.removeDownload(targetID, true)
 	}
 
 	cancelPurge := func() (tea.Model, tea.Cmd) {
@@ -677,30 +631,83 @@ func (m RootModel) updateRemoveConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd)
 	return m, nil
 }
 
-func (m RootModel) deleteDownload(targetID string) (tea.Model, tea.Cmd) {
-	if targetID == "" {
+type removalResultMsg struct {
+	id       string
+	download *DownloadModel
+	filename string
+	purge    bool
+	err      error
+}
+
+func (m RootModel) deleteDownload(id string) (tea.Model, tea.Cmd) {
+	return m.removeDownload(id, false)
+}
+
+func (m RootModel) removeDownload(id string, purge bool) (tea.Model, tea.Cmd) {
+	if id == "" || m.pendingRemovals[id] {
 		return m, nil
 	}
-
 	if m.Service == nil {
-		m.addStyledLogEntry(logError, "\u2716 Service unavailable")
+		m.addStyledLogEntry(logError, "\u2717 Service unavailable")
 		return m, nil
 	}
 
-	if err := m.Service.Delete(targetID); err != nil {
-		// If the download is not found, it's already gone from the engine/DB.
-		// We still remove it from our local list to avoid it being "stuck".
-		if errors.Is(err, types.ErrNotFound) {
-			m.removeDownloadByID(targetID)
-		} else {
-			m.addStyledLogEntry(logError, "\u2716 Delete failed: "+err.Error())
-		}
-	} else {
-		m.removeDownloadByID(targetID)
+	if m.pendingRemovals == nil {
+		m.pendingRemovals = make(map[string]bool)
 	}
+	m.pendingRemovals[id] = true
+	service := m.Service
+	result := removalResultMsg{id: id, download: m.FindDownloadByID(id), purge: purge}
+	if result.download != nil {
+		result.filename = result.download.Filename
+	}
+	return m, func() tea.Msg {
+		if purge {
+			if result.filename == "" {
+				if status, err := service.GetStatus(id); err == nil && status != nil {
+					result.filename = status.Filename
+				}
+				if result.filename == "" {
+					if history, err := service.History(); err == nil {
+						for _, entry := range history {
+							if entry.ID == id {
+								result.filename = entry.Filename
+								break
+							}
+						}
+					}
+				}
+			}
+			result.err = service.Purge(id)
+		} else {
+			result.err = service.Delete(id)
+		}
+		return result
+	}
+}
 
+func (m RootModel) finishRemoval(result removalResultMsg) (tea.Model, tea.Cmd) {
+	delete(m.pendingRemovals, result.id)
+	if result.err != nil && !errors.Is(result.err, types.ErrNotFound) {
+		action := "Delete"
+		if result.purge {
+			action = "Purge"
+		}
+		m.addStyledLogEntry(logError, "\u2717 "+action+" failed: "+result.err.Error())
+		return m, nil
+	}
+	// The event stream may already have removed this row or replaced it.
+	if result.download != nil && m.FindDownloadByID(result.id) == result.download {
+		m.removeDownloadByID(result.id)
+	}
+	if result.purge {
+		if result.filename != "" {
+			m.addStyledLogEntry(logStarted, "\u2713 Purged: "+result.filename)
+		} else {
+			m.addStyledLogEntry(logStarted, "\u2713 Purged download")
+		}
+	}
 	m.cachedTotalSpeed = m.calcTotalSpeedBps()
 	m.UpdateListItems()
-	m, autoCmd := m.refreshAutoShutdown()
-	return m, autoCmd
+	return m.refreshAutoShutdown()
 }

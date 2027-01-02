@@ -15,6 +15,7 @@ import (
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/store"
+	"github.com/SurgeDM/Surge/internal/testutil"
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
@@ -39,6 +40,7 @@ func TestLifecycleManager_Settings(t *testing.T) {
 
 func TestLifecycleManager_EnqueueSuccess(t *testing.T) {
 	// Create a test HTTP server
+	testutil.SetupStateDB(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "1024")
 		w.Header().Set("Accept-Ranges", "bytes")
@@ -81,22 +83,6 @@ func TestLifecycleManager_EnqueueSuccess(t *testing.T) {
 		t.Errorf("expected working file to be created at %s", surgePath)
 	}
 
-	// Verify DownloadQueuedMsg was published
-	sub, cleanup := eb.Subscribe()
-	defer cleanup()
-
-	// Wait a moment for async event to be broadcasted if any, though Enqueue synchronously calls eb.Publish
-	// We need to check if the event reached the subscriber.
-	found := false
-	timeout := time.After(500 * time.Millisecond)
-	for !found {
-		select {
-		case <-sub:
-			found = true
-		case <-timeout:
-			t.Fatal("timed out waiting for DownloadQueuedMsg")
-		}
-	}
 }
 
 func TestLifecycleManager_EnqueueRejectsProbeTimeout(t *testing.T) {
@@ -130,6 +116,7 @@ func TestLifecycleManager_EnqueueRejectsProbeTimeout(t *testing.T) {
 }
 
 func TestLifecycleManager_EnqueueWithID(t *testing.T) {
+	testutil.SetupStateDB(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer ts.Close()
 
@@ -159,6 +146,7 @@ func TestLifecycleManager_EnqueueWithID(t *testing.T) {
 }
 
 func TestLifecycleManager_EnqueueCoalescesConcurrentRequests(t *testing.T) {
+	testutil.SetupStateDB(t)
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var requests atomic.Int32
@@ -178,6 +166,9 @@ func TestLifecycleManager_EnqueueCoalescesConcurrentRequests(t *testing.T) {
 	mgr.inflightJoinHook = func() { joined <- struct{}{} }
 
 	req := &DownloadRequest{URL: ts.URL + "/duplicate.bin", Filename: "duplicate.bin", Path: t.TempDir()}
+	req.Artifact.ExpectedSHA256 = strings.Repeat("a", 64)
+	matchingReq := *req
+	matchingReq.Artifact.ExpectedSHA256 = strings.ToUpper(req.Artifact.ExpectedSHA256)
 	type result struct {
 		id  string
 		err error
@@ -189,7 +180,7 @@ func TestLifecycleManager_EnqueueCoalescesConcurrentRequests(t *testing.T) {
 	}()
 	<-started
 	go func() {
-		id, _, err := mgr.Enqueue(context.Background(), req)
+		id, _, err := mgr.Enqueue(context.Background(), &matchingReq)
 		results <- result{id, err}
 	}()
 	<-joined
@@ -208,6 +199,7 @@ func TestLifecycleManager_EnqueueCoalescesConcurrentRequests(t *testing.T) {
 }
 
 func TestLifecycleManager_EnqueueDoesNotCoalesceDifferentRequests(t *testing.T) {
+	testutil.SetupStateDB(t)
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

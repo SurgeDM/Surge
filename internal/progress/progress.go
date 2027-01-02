@@ -201,10 +201,6 @@ func (ps *DownloadProgress) SetSavedElapsed(d time.Duration) {
 	ps.Session.SetSavedElapsed(d)
 }
 
-func (ps *DownloadProgress) GetSavedElapsed() time.Duration {
-	return ps.Session.GetSavedElapsed()
-}
-
 func (ps *DownloadProgress) FinalizeSession(downloaded int64) (time.Duration, time.Duration) {
 	if downloaded < 0 {
 		downloaded = ps.Bytes.VerifiedProgress.Load()
@@ -218,9 +214,15 @@ func (ps *DownloadProgress) FinalizeSession(downloaded int64) (time.Duration, ti
 	return sessionElapsed, totalElapsed
 }
 
-func (ps *DownloadProgress) SessionReset() {
+// ResetCoverage discards previous writes when a transfer restarts at byte zero.
+func (ps *DownloadProgress) ResetCoverage() {
 	ps.Bytes.Downloaded.Store(0)
 	ps.Bytes.VerifiedProgress.Store(0)
+	ps.Bitmap.Reset()
+}
+
+func (ps *DownloadProgress) SessionReset() {
+	ps.ResetCoverage()
 	ps.ActiveWorkers.Store(0)
 	ps.Done.Store(false)
 	ps.Paused.Store(false)
@@ -229,7 +231,6 @@ func (ps *DownloadProgress) SessionReset() {
 	ps.Error.Store(nil)
 
 	ps.Session.SessionReset()
-	ps.Bitmap.Reset()
 
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -283,14 +284,14 @@ func (ps *DownloadProgress) GetChunkState(index int) types.ChunkStatus {
 }
 
 func (ps *DownloadProgress) UpdateChunkStatus(offset, length int64, status types.ChunkStatus) {
-	increment := ps.Bitmap.UpdateChunkStatus(ps.Bytes.TotalSize.Load(), offset, length, status)
+	increment := ps.Bitmap.UpdateChunkStatus(offset, length, status)
 	if increment > 0 {
 		ps.Bytes.VerifiedProgress.Add(increment)
 	}
 }
 
 func (ps *DownloadProgress) RecalculateProgress(remainingTasks []types.Task) {
-	totalVerified := ps.Bitmap.RecalculateProgress(ps.Bytes.TotalSize.Load(), remainingTasks)
+	totalVerified := ps.Bitmap.RecalculateProgress(remainingTasks)
 	ps.Bytes.VerifiedProgress.Store(totalVerified)
 }
 
@@ -299,5 +300,5 @@ func (ps *DownloadProgress) GetBitmap() ([]byte, int, int64, int64, []int64) {
 }
 
 func (ps *DownloadProgress) GetBitmapSnapshot(includeProgress bool) ([]byte, int, int64, int64, []int64) {
-	return ps.Bitmap.GetBitmapSnapshot(ps.Bytes.TotalSize.Load(), includeProgress)
+	return ps.Bitmap.GetBitmapSnapshot(includeProgress)
 }

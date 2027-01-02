@@ -202,45 +202,18 @@ func (s *RemoteDownloadService) GetStatus(id string) (*types.DownloadStatus, err
 
 // Add queues a new download.
 func (s *RemoteDownloadService) Add(url string, path string, filename string, mirrors []string, headers map[string]string, isExplicitCategory bool, workers int, minChunkSize int64) (string, error) {
-	req := map[string]interface{}{
-		"url":                  url,
-		"path":                 path,
-		"filename":             filename,
-		"mirrors":              mirrors,
-		"headers":              headers,
-		"skip_approval":        true,
-		"is_explicit_category": isExplicitCategory,
-	}
-	if workers > 0 {
-		req["workers"] = workers
-	}
-	if minChunkSize > 0 {
-		req["min_chunk_size"] = minChunkSize
-	}
-
-	resp, err := s.doRequest("POST", "/download", req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
-
-	var result map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
-	}
-	return result["id"], nil
+	return s.AddWithID(url, path, filename, mirrors, headers, "", isExplicitCategory, workers, minChunkSize)
 }
 
 // AddWithID queues a new download with a caller-provided id.
-func (s *RemoteDownloadService) AddWithID(url string, path string, filename string, mirrors []string, headers map[string]string, id string, isExplicitCategory bool, workers int, minChunkSize int64) (string, error) {
+func (s *RemoteDownloadService) AddWithID(downloadURL string, path string, filename string, mirrors []string, headers map[string]string, id string, isExplicitCategory bool, workers int, minChunkSize int64) (string, error) {
 	req := map[string]interface{}{
-		"url":                  url,
+		"url":                  downloadURL,
 		"path":                 path,
 		"filename":             filename,
 		"mirrors":              mirrors,
 		"headers":              headers,
 		"skip_approval":        true,
-		"id":                   id,
 		"is_explicit_category": isExplicitCategory,
 	}
 	if workers > 0 {
@@ -250,7 +223,11 @@ func (s *RemoteDownloadService) AddWithID(url string, path string, filename stri
 		req["min_chunk_size"] = minChunkSize
 	}
 
-	resp, err := s.doRequest("POST", "/download", req)
+	endpoint := "/download"
+	if id != "" {
+		endpoint += "?id=" + url.QueryEscape(id)
+	}
+	resp, err := s.doRequest("POST", endpoint, req)
 	if err != nil {
 		return "", err
 	}
@@ -286,10 +263,56 @@ func (s *RemoteDownloadService) Resume(id string) error {
 // ResumeBatch resumes multiple paused downloads efficiently.
 func (s *RemoteDownloadService) ResumeBatch(ids []string) []error {
 	errs := make([]error, len(ids))
-	for i, id := range ids {
-		errs[i] = s.Resume(id)
+	if len(ids) == 0 {
+		return errs
+	}
+
+	resp, err := s.doRequest(http.MethodPost, "/resume/batch", map[string][]string{"ids": ids})
+	var apiErr *apiError
+	if errors.As(err, &apiErr) {
+		// Older daemons lack this route. Never replay an ambiguous batch failure.
+		switch apiErr.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			for i, id := range ids {
+				errs[i] = s.Resume(id)
+			}
+			return errs
+		}
+	}
+	if err == nil {
+		defer func() { _ = resp.Body.Close() }()
+		err = decodeResumeResults(resp.Body, ids, errs)
+	}
+	if err != nil {
+		for i := range errs {
+			errs[i] = err
+		}
 	}
 	return errs
+}
+
+func decodeResumeResults(body io.Reader, ids []string, errs []error) error {
+	var reply struct {
+		Results []struct {
+			ID    string `json:"id"`
+			Error string `json:"error"`
+		} `json:"results"`
+	}
+	if err := json.NewDecoder(body).Decode(&reply); err != nil {
+		return err
+	}
+	if len(reply.Results) != len(ids) {
+		return fmt.Errorf("resume batch: received %d results for %d downloads", len(reply.Results), len(ids))
+	}
+	for i, result := range reply.Results {
+		if result.ID != ids[i] {
+			return fmt.Errorf("resume batch: expected ID %q at position %d, got %q", ids[i], i, result.ID)
+		}
+		if result.Error != "" {
+			errs[i] = errors.New(result.Error)
+		}
+	}
+	return nil
 }
 
 // UpdateURL updates the URL of a paused or errored download via the remote API.
@@ -473,8 +496,13 @@ func (s *RemoteDownloadService) openSSE(ctx context.Context) (*http.Response, er
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
+		// Error responses can stall mid-message. Bound diagnostics without
+		// imposing a lifetime on a successfully established event stream.
+		timer := time.AfterFunc(time.Second, func() { _ = resp.Body.Close() })
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, utils.KiB))
+		if timer.Stop() {
+			_ = resp.Body.Close()
+		}
 		message := strings.TrimSpace(string(body))
 		detail := resp.Status
 		if message != "" {

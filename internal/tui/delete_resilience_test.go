@@ -51,6 +51,23 @@ func (m *mockService) ClearFailed() (int64, error) {
 func (m *mockService) SetRateLimit(id string, rate int64) error { return nil }
 func (m *mockService) ClearRateLimit(id string) error           { return nil }
 
+// Drive the command separately to verify the update handler never calls the service inline.
+func applyRemovalCommand(t *testing.T, model tea.Model, cmd tea.Cmd, svc *mockService) RootModel {
+	t.Helper()
+	if svc.deletedID != "" {
+		t.Fatal("removal service ran during model update")
+	}
+	if cmd == nil {
+		t.Fatal("no removal command returned")
+	}
+	result, ok := cmd().(removalResultMsg)
+	if !ok {
+		t.Fatal("command did not return a removal result")
+	}
+	model, _ = model.Update(result)
+	return model.(RootModel)
+}
+
 func TestUpdateDashboard_DeleteResilience(t *testing.T) {
 	// This test validates the TUI's defensive layer independently of the service
 	// implementation. Even though Service.Delete currently returns nil for missing
@@ -71,8 +88,8 @@ func TestUpdateDashboard_DeleteResilience(t *testing.T) {
 
 	// Simulate pressing 'x' (Delete)
 	msg := tea.KeyPressMsg{Code: 'x', Text: "x"}
-	updated, _ := m.updateDashboard(msg)
-	m2 := updated.(RootModel)
+	updated, cmd := m.updateDashboard(msg)
+	m2 := applyRemovalCommand(t, updated, cmd, svc)
 
 	if len(m2.downloads) != 0 {
 		t.Errorf("Expected download to be removed even on 'not found' error, but %d entries remain", len(m2.downloads))
@@ -98,8 +115,8 @@ func TestUpdateDashboard_DeleteSuccess(t *testing.T) {
 	m.list.Select(0)
 
 	msg := tea.KeyPressMsg{Code: 'x', Text: "x"}
-	updated, _ := m.updateDashboard(msg)
-	m2 := updated.(RootModel)
+	updated, cmd := m.updateDashboard(msg)
+	m2 := applyRemovalCommand(t, updated, cmd, svc)
 
 	if len(m2.downloads) != 0 {
 		t.Errorf("Expected download to be removed on success, but %d entries remain", len(m2.downloads))
@@ -141,8 +158,8 @@ func TestUpdateDashboard_DeleteOtherError(t *testing.T) {
 	m.list.Select(0)
 
 	msg := tea.KeyPressMsg{Code: 'x', Text: "x"}
-	updated, _ := m.updateDashboard(msg)
-	m2 := updated.(RootModel)
+	updated, cmd := m.updateDashboard(msg)
+	m2 := applyRemovalCommand(t, updated, cmd, svc)
 
 	if len(m2.downloads) != 1 {
 		t.Errorf("Expected download to REMAIN on non-not-found error, but %d entries remain", len(m2.downloads))
@@ -352,8 +369,8 @@ func TestRemoveConfirm_ConfirmShowsNextQueuedBatchRequest(t *testing.T) {
 	}
 	m.UpdateListItems()
 
-	updated, _ := m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
-	m2 := updated.(RootModel)
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	m2 := applyRemovalCommand(t, updated, cmd, svc)
 
 	if m2.state != BatchConfirmState {
 		t.Fatalf("expected queued batch to open batch confirmation, got %v", m2.state)
@@ -414,8 +431,8 @@ func TestRemoveConfirm_ConfirmDeletesDownload(t *testing.T) {
 	}
 	m.UpdateListItems()
 
-	updated, _ := m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
-	m2 := updated.(RootModel)
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	m2 := applyRemovalCommand(t, updated, cmd, svc)
 
 	if m2.state != DashboardState {
 		t.Fatalf("expected dashboard state after confirm, got %v", m2.state)
@@ -425,5 +442,54 @@ func TestRemoveConfirm_ConfirmDeletesDownload(t *testing.T) {
 	}
 	if svc.deletedID != "paused-id" {
 		t.Fatalf("expected Service.Delete paused-id, got %q", svc.deletedID)
+	}
+}
+
+func TestPurgeConfirm_KeepsRowOnFailure(t *testing.T) {
+	svc := &mockService{deleteErr: errors.New("file is locked")}
+	item := &DownloadModel{ID: "done", Filename: "done.bin", done: true}
+	m := RootModel{
+		state: PurgeConfirmState, purgeTargetID: item.ID, Service: svc,
+		downloads: []*DownloadModel{item}, list: NewDownloadList(80, 20),
+	}
+	m.UpdateListItems()
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	got := applyRemovalCommand(t, updated, cmd, svc)
+	if got.FindDownloadByID(item.ID) != item {
+		t.Fatal("failed purge removed the row")
+	}
+}
+
+func TestRemovalResultPreservesNewRowWithSameID(t *testing.T) {
+	old := &DownloadModel{ID: "reused", Filename: "old.bin"}
+	replacement := &DownloadModel{ID: old.ID, Filename: "new.bin"}
+	m := RootModel{downloads: []*DownloadModel{replacement}, list: NewDownloadList(80, 20)}
+	updated, _ := m.Update(removalResultMsg{id: old.ID, download: old})
+	gotModel := updated.(RootModel)
+	if got := gotModel.FindDownloadByID(old.ID); got != replacement {
+		t.Fatalf("late result deleted the replacement row: %+v", got)
+	}
+}
+
+func TestDashboardCanRetryPurgeAfterResync(t *testing.T) {
+	svc := &mockService{}
+	item := downloadModelFromStatus(types.DownloadStatus{
+		ID: "retry", Filename: "file.bin", Status: "error", Phase: types.PhasePurgeCleanup,
+	}, false)
+	m := RootModel{
+		state: DashboardState, activeTab: TabDone, downloads: []*DownloadModel{item},
+		Service: svc, keys: config.DefaultKeyMap(), list: NewDownloadList(80, 20),
+	}
+	m.UpdateListItems()
+	m.list.Select(0)
+	updated, _ := m.updateDashboard(tea.KeyPressMsg{Code: 'X', Text: "X"})
+	confirm := updated.(RootModel)
+	if confirm.state != PurgeConfirmState {
+		t.Fatalf("cleanup failure cannot be retried from the dashboard: %v", confirm.state)
+	}
+	updated, cmd := confirm.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	got := applyRemovalCommand(t, updated, cmd, svc)
+	if got.FindDownloadByID(item.ID) != nil {
+		t.Fatal("successful purge retry did not remove the row")
 	}
 }

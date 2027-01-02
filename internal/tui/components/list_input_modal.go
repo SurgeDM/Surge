@@ -122,7 +122,7 @@ func (m ListInputModal) RenderWithBtopBox(
 		errorLine = lipgloss.NewStyle().
 			Foreground(colors.StateError()).
 			Bold(true).
-			Render("  \u2716 " + m.Error)
+			Render("  \u2717 " + m.Error)
 		errorHeight = lipgloss.Height(errorLine)
 	}
 

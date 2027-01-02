@@ -42,13 +42,24 @@ func setupTestService(t *testing.T) (*LocalDownloadService, *httptest.Server, st
 
 	svc := NewLocalDownloadService(mgr)
 
-	// Mock event worker to handle EventRemoved
+	core, stopCore := eb.SubscribeLifecycle()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+	t.Cleanup(func() {
+		stopCore()
+		mgr.Shutdown()
+		<-workerDone
+	})
+
+	// Observe removal after the lifecycle worker applies it.
 	ch, cleanup := eb.Subscribe()
 	removed := make(chan string, 10)
 	go func() {
 		for e := range ch {
 			if e.Type == types.EventRemoved {
-				_ = store.DeleteState(e.DownloadID)
 				removed <- e.DownloadID
 			}
 		}
@@ -264,6 +275,23 @@ func TestLocalDownloadService_Purge(t *testing.T) {
 	}
 }
 
+func TestSnapshotReadFailure(t *testing.T) {
+	dir := testutil.SetupStateDB(t)
+	svc := NewLocalDownloadService(nil)
+	if _, err := svc.GetStatus("absent"); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("absent download: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "master.gob"), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.List(); err == nil {
+		t.Fatal("accepted an incomplete snapshot")
+	}
+	if _, err := svc.GetStatus("absent"); err == nil || errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("expected a store read error, got %v", err)
+	}
+}
+
 func TestLocalDownloadService_HistoryAndList(t *testing.T) {
 	svc, ts, tmpDir, _ := setupTestService(t)
 	defer ts.Close()
@@ -300,10 +328,12 @@ func TestLocalDownloadService_HistoryAndList(t *testing.T) {
 
 	// Seed an errored download to verify Error survives a DB round-trip via List/GetStatus.
 	testutil.SeedMasterList(t, types.DownloadRecord{
-		ID:       "db-error-id",
-		Status:   "error",
-		Error:    "connection reset by peer",
-		Filename: "failed.txt",
+		ErrorCode: "integrity_mismatch",
+		Artifact:  types.ArtifactPolicy{Verification: "failed"},
+		ID:        "db-error-id",
+		Status:    "error",
+		Error:     "connection reset by peer",
+		Filename:  "failed.txt",
 	})
 
 	list, err := svc.List()
@@ -325,6 +355,9 @@ func TestLocalDownloadService_HistoryAndList(t *testing.T) {
 	}
 	if errorFound == nil {
 		t.Fatal("errored download missing from list")
+	}
+	if errorFound.ErrorCode != "integrity_mismatch" || errorFound.Artifact.Verification != "failed" {
+		t.Fatalf("list lost error metadata: %+v", errorFound)
 	}
 	if errorFound.Status != "error" {
 		t.Errorf("error record status = %q, want %q", errorFound.Status, "error")
@@ -417,7 +450,7 @@ func TestSettingsReadDuringRateUpdates(t *testing.T) {
 }
 
 func TestUpdateSettingsAppliesInheritedRateLimit(t *testing.T) {
-	testutil.SetupStateDB(t)
+	stateDir := testutil.SetupStateDB(t)
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("APPDATA", dir)
@@ -442,9 +475,29 @@ func TestUpdateSettingsAppliesInheritedRateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool.Add(cfg)
+	// Simulate a failed master-list read after settings have been published.
+	master := filepath.Join(stateDir, "master.gob")
+	if err := os.Rename(master, master+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(master, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	settings.Network.DefaultDownloadRateLimit.Value = "1 KiB/s"
+	if err := svc.UpdateSettings(settings); err == nil {
+		t.Fatal("expected a persistence failure")
+	}
+	if err := os.Remove(master); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(master+".bak", master); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.UpdateSettings(settings); err != nil {
 		t.Fatal(err)
+	}
+	if record, err := store.GetDownload(cfg.ID); err != nil || record == nil || record.RateLimit != 1024 {
+		t.Fatalf("retry did not persist inherited rate: %+v, %v", record, err)
 	}
 	queued := pool.GetAll()
 	if len(queued) != 1 || queued[0].RateLimit != 1024 {
@@ -708,18 +761,57 @@ func TestCategoryAssignmentIsDurableAndExposedByService(t *testing.T) {
 }
 
 func TestCompletedFileMissingIsTransient(t *testing.T) {
+	svc := NewLocalDownloadService(nil)
 	path := filepath.Join(t.TempDir(), "file.bin")
-	if !completedFileMissing("completed", path) {
+	status := types.DownloadStatus{Status: "completed", DestPath: path}
+	svc.attachPostDownloadState(&status, true)
+	if !status.FileMissing {
 		t.Fatal("missing completed file not detected")
 	}
-	if completedFileMissing("paused", path) {
+	paused := types.DownloadStatus{Status: "paused", DestPath: path}
+	svc.attachPostDownloadState(&paused, true)
+	if paused.FileMissing {
 		t.Fatal("paused file treated as missing")
 	}
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if completedFileMissing("completed", path) {
+	svc.attachPostDownloadState(&status, true)
+	if status.FileMissing {
 		t.Fatal("restored file still missing")
+	}
+}
+
+func TestLiveStatusKeepsReceivedBytes(t *testing.T) {
+	got := liveDownloadStatus(types.DownloadRecord{ID: "job"}, &types.DownloadStatus{Status: "downloading", ReceivedBytes: true})
+	if !got.ReceivedBytes {
+		t.Fatal("list snapshot lost the transfer flag")
+	}
+}
+
+func TestListKeepsQueuedPhaseAndPersistedCategory(t *testing.T) {
+	testutil.SetupStateDB(t)
+	pool := scheduler.New(make(chan types.DownloadEvent, 10), 1)
+	mgr := orchestrator.NewLifecycleManager(pool, nil, config.DefaultSettings())
+	defer mgr.Shutdown()
+	svc := NewLocalDownloadService(mgr)
+	category := "Videos"
+	entry := types.DownloadRecord{ID: "pending", Status: "queued", CategoryOverride: &category}
+	testutil.SeedMasterList(t, entry)
+	// Hold the reservation while taking the snapshot, before any worker can start.
+	stop := errors.New("end reservation")
+	_, err := pool.AddWithBeforeStart(types.DownloadRecord{ID: entry.ID}, func() error {
+		list, err := svc.List()
+		if err != nil {
+			return err
+		}
+		if len(list) != 1 || list[0].Phase != "queued" || list[0].CategoryOverride == nil || *list[0].CategoryOverride != category {
+			t.Errorf("queued snapshot: %+v", list)
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("reservation: %v", err)
 	}
 }
 

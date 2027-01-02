@@ -902,7 +902,7 @@ func lifecycleErrorStatus(err error) int {
 	switch {
 	case errors.Is(err, types.ErrNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, types.ErrCompleted), errors.Is(err, types.ErrPausing), errors.Is(err, types.ErrAlreadyActive):
+	case errors.Is(err, types.ErrCompleted), errors.Is(err, types.ErrPausing), errors.Is(err, types.ErrAlreadyActive), errors.Is(err, types.ErrRemoving):
 		return http.StatusConflict
 	case errors.Is(err, types.ErrServiceUnavailable), errors.Is(err, types.ErrEngineNotInit), errors.Is(err, types.ErrPoolNotInit):
 		return http.StatusServiceUnavailable

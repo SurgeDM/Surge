@@ -83,11 +83,17 @@ func (m RootModel) submitInputForm() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	url, mirrors := parseURLInput(inputVal)
-
-	// Append mirrors from dedicated mirror input
-	if mirrorsVal := m.inputs[1].Value(); mirrorsVal != "" {
-		for _, part := range strings.Split(mirrorsVal, ",") {
+	url := strings.TrimSpace(inputVal)
+	var mirrors []string
+	headers := m.pendingHeaders
+	if m.hideMirrors {
+		// A copied cURL command has one URL. Commas are part of that URL.
+		if !utils.SameURLOrigin(m.pendingURL, url) {
+			headers = nil
+		}
+	} else {
+		url, mirrors = parseURLInput(inputVal)
+		for _, part := range strings.Split(m.inputs[1].Value(), ",") {
 			if cleaned := strings.TrimSpace(part); cleaned != "" {
 				mirrors = append(mirrors, cleaned)
 			}
@@ -108,9 +114,6 @@ func (m RootModel) submitInputForm() (tea.Model, tea.Cmd) {
 		path = m.defaultDownloadPath()
 	}
 	filename := m.inputs[3].Value()
-
-	// Check if pending headers were populated from cURL parser
-	headers := m.pendingHeaders
 
 	if d := m.checkForDuplicate(url); d != nil {
 		m.pendingDownloadID = ""

@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -96,4 +97,95 @@ func TestRateLimiter_SetRateDecreaseWakesWaiter(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("WaitN did not return after disabling rate limit")
 	}
+}
+
+func TestMultiLimiterCancellationRefundsOnlyChargedBuckets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		global := NewRateLimiter(0, 0)
+		download := NewRateLimiter(1, 10)
+		blocked := NewRateLimiter(1, 0)
+		limiter := NewMultiLimiter(global, download, blocked)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- limiter.WaitN(ctx, 10) }()
+		synctest.Wait() // The request has charged download and is waiting on blocked.
+		global.SetRate(1, 10)
+		cancel()
+		if err := <-done; err != context.Canceled {
+			t.Fatalf("WaitN returned %v, want context.Canceled", err)
+		}
+		if global.tokens != 0 || download.tokens != 10 {
+			t.Fatalf("after cancellation global=%d download=%d, want 0 and 10", global.tokens, download.tokens)
+		}
+	})
+}
+
+func TestMultiLimiterCancellationAfterRateChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		firstRate int64
+		want      int64
+	}{
+		{"disable then re-enable", 0, 0},
+		{"positive rate changes", 2, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				global := NewRateLimiter(1, 10)
+				download := NewRateLimiter(1, 0)
+				limiter := NewMultiLimiter(global, download)
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() { done <- limiter.WaitN(ctx, 10) }()
+				synctest.Wait() // The global charge is held while the download waits.
+				global.SetRate(tc.firstRate, tc.firstRate*10)
+				global.SetRate(3, 30)
+				cancel()
+				if err := <-done; err != context.Canceled {
+					t.Fatalf("WaitN returned %v, want context.Canceled", err)
+				}
+				if global.tokens != tc.want {
+					t.Fatalf("global tokens after cancellation = %d, want %d", global.tokens, tc.want)
+				}
+			})
+		})
+	}
+}
+
+func TestRateLimiterRefillAcrossRateChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limiter := NewRateLimiter(10, 2)
+		if err := limiter.WaitN(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+
+		// Settle half a second at the previous rate, then use the new capacity.
+		time.Sleep(500 * time.Millisecond)
+		limiter.SetRate(2, 10)
+		if limiter.tokens != 5 {
+			t.Fatalf("after rate change got %d tokens, want 5", limiter.tokens)
+		}
+
+		// A request larger than the new bucket must still finish at the new rate.
+		start := time.Now()
+		if err := limiter.WaitN(t.Context(), 12); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 3500*time.Millisecond {
+			t.Fatalf("waited %v, want 3.5s", elapsed)
+		}
+	})
+}
+
+func TestRateLimiterRefillSaturatesBeforeAdditionOverflows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const capacity = 1 << 62
+		limiter := NewRateLimiter(capacity, capacity)
+		time.Sleep(time.Second)
+		limiter.SetRate(capacity, capacity)
+		if limiter.tokens != capacity {
+			t.Fatalf("full bucket refilled to %d, want %d", limiter.tokens, capacity)
+		}
+	})
 }
